@@ -67,16 +67,21 @@ test "a failed transaction leaves nothing behind" {
   assert_eq(balance(database, 2), 50)
 }
 
-test "a committed transaction is whole and survives reopening" {
-  let path = "transactions-test.json"
-  let _ = fs.remove_file(path)
-  let _ = fs.remove_file("{path}.wal")
+// one run of the program: `db.open` holds the file while the database lives
+fn transfer(path: view String) {
   let database = bank(path)
   let moved = database.atomic(|tx| {
     let _ = add(tx, 1, -30)?
     return add(tx, 2, 30)
   })
   assert(moved.is_ok())
+}
+
+test "a committed transaction is whole and survives reopening" {
+  let path = "transactions-test.json"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.wal")
+  transfer(path)
   let again = db.open(path).unwrap()
   assert_eq(balance(again, 1), 70)
   assert_eq(balance(again, 2), 80)

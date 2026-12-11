@@ -26,23 +26,28 @@ fn clear(path: view String) {
 test "writes go to the log, survive reopening and are compacted" {
   let path = "/tmp/yurt_storage_test.json"
   clear(path)
-  let first = db.open(path).unwrap()
-  let _ = first.migrate(plan()).unwrap()
-  assert(first.insert("note", title("one")).unwrap() == 1)
-  assert(first.insert("note", title("two \"quoted\"\nline")).unwrap() == 2)
-  assert(first.update("note", 1, title("uno")).is_ok())
-  assert(first.delete("note", 2).unwrap())
-  assert(fs.exists("{path}.wal"))
+  // each block is one run of the program: `db.open` holds the file while the database lives
+  if true {
+    let first = db.open(path).unwrap()
+    let _ = first.migrate(plan()).unwrap()
+    assert(first.insert("note", title("one")).unwrap() == 1)
+    assert(first.insert("note", title("two \"quoted\"\nline")).unwrap() == 2)
+    assert(first.update("note", 1, title("uno")).is_ok())
+    assert(first.delete("note", 2).unwrap())
+    assert(fs.exists("{path}.wal"))
+  }
   // a crash in the middle of an append
   let whole = fs.file_size("{path}.wal").unwrap()
   let _ = fs.append("{path}.wal", "57 12").unwrap()
-  let again = db.open(path).unwrap()
-  assert(again.count("note") == 1 && again.get("note", 1).unwrap().text("title").eq("uno"))
-  assert(fs.file_size("{path}.wal").unwrap() == whole)
-  assert(again.insert("note", title("three")).unwrap() == 3)
-  again.compact_after(2)
-  assert(again.update("note", 3, title("tres")).is_ok())
-  assert(!fs.exists("{path}.wal"))
+  if true {
+    let again = db.open(path).unwrap()
+    assert(again.count("note") == 1 && again.get("note", 1).unwrap().text("title").eq("uno"))
+    assert(fs.file_size("{path}.wal").unwrap() == whole)
+    assert(again.insert("note", title("three")).unwrap() == 3)
+    again.compact_after(2)
+    assert(again.update("note", 3, title("tres")).is_ok())
+    assert(!fs.exists("{path}.wal"))
+  }
   assert(db.open(path).unwrap().count("note") == 2)
   clear(path)
 }

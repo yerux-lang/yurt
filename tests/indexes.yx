@@ -98,14 +98,19 @@ test "a rolled back transaction leaves the index as it was" {
   assert(ids(database.filter("book", "author", "1")).eq("1;3;"))
 }
 
-test "the index is rebuilt when the files are read again" {
-  let path = "/tmp/yurt-index-test.json"
-  let _ = fs.remove_file(path)
-  let _ = fs.remove_file("{path}.wal")
+fn write_and_close(path: view String) {
   let first = db.open(path).unwrap()
   seed(first)
   assert(first.compact().is_ok())
   assert(first.delete("book", 1).unwrap())
+}
+
+test "the index is rebuilt when the files are read again" {
+  let path = "/tmp/yurt-index-test.json"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.wal")
+  // written and closed: `db.open` holds the file while the database lives
+  write_and_close(path)
   let again = db.open(path).unwrap()
   assert(ids(again.filter("book", "author", "1")).eq("3;"))
   assert(again.insert("author", named("Bo")).is_err())

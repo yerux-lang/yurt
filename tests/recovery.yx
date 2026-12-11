@@ -106,11 +106,15 @@ test "the database goes on after recovering" {
   let log = "{String.from(PATH)}.wal"
   let bytes = fs.read_bytes(log).unwrap()
   put_log(bytes, bytes.len() - 3)
-  let database = db.open(PATH).unwrap()
-  assert_eq(picture(database), states.at(4).clone())
-  assert(database.insert("tag", value("name", "after")).is_ok())
+  var written = String.new()
+  if true {
+    let database = db.open(PATH).unwrap()
+    assert_eq(picture(database), states.at(4).clone())
+    assert(database.insert("tag", value("name", "after")).is_ok())
+    written = picture(database)
+  }
   let again = db.open(PATH).unwrap()
-  assert_eq(picture(again), picture(database))
+  assert_eq(picture(again), written)
   assert(again.filter("note", "title", "changed").len() == 1)
   clear()
 }
@@ -171,15 +175,19 @@ test "a damaged snapshot is refused" {
 test "the files of 0.6 are read and converted" {
   clear()
   let path = String.from(PATH)
-  let first = db.open(PATH).unwrap()
-  let _ = first.migrate(plan()).unwrap()
-  // 0.6 wrote the snapshot without a seal and one line per change
-  let _ = fs.write(path, first.dump()).unwrap()
-  let line = "{{\"g\":1,\"m\":\"tag\",\"id\":1,\"v\":[\"old\"]}}\n"
-  let _ = fs.write("{path}.log", "{line}{{\"g\":1,\"m").unwrap()
-  let database = db.open(PATH).unwrap()
-  assert(database.get("tag", 1).unwrap().text("name").eq("old"))
-  assert(!fs.exists("{path}.log"))
+  if true {
+    let first = db.open(PATH).unwrap()
+    let _ = first.migrate(plan()).unwrap()
+    // 0.6 wrote the snapshot without a seal and one line per change
+    let _ = fs.write(path, first.dump()).unwrap()
+    let line = "{{\"g\":1,\"m\":\"tag\",\"id\":1,\"v\":[\"old\"]}}\n"
+    let _ = fs.write("{path}.log", "{line}{{\"g\":1,\"m").unwrap()
+  }
+  if true {
+    let database = db.open(PATH).unwrap()
+    assert(database.get("tag", 1).unwrap().text("name").eq("old"))
+    assert(!fs.exists("{path}.log"))
+  }
   assert(db.open(PATH).unwrap().count("tag") == 1)
   clear()
 }

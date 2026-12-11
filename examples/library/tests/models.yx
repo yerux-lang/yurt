@@ -14,9 +14,12 @@ test "migrations run once and the data survives reopening" {
   let _ = fs.remove_file(path)
   let _ = fs.remove_file("{path}.log")
   let _ = fs.remove_file("{path}.wal")
-  let first = db.open(path).unwrap()
-  assert_eq(first.migrate(library.plan()).unwrap(), 3)
-  assert(first.insert("author", one("name", "Octavia")).is_ok())
+  // the first run, closed before the file is opened again
+  if true {
+    let first = db.open(path).unwrap()
+    assert_eq(first.migrate(library.plan()).unwrap(), 3)
+    assert(first.insert("author", one("name", "Octavia")).is_ok())
+  }
   let again = db.open(path).unwrap()
   assert_eq(again.migrate(library.plan()).unwrap(), 0)
   assert_eq(again.count("author"), 1)

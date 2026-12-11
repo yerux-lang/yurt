@@ -86,12 +86,14 @@ test "links go away with either end and survive reopening" {
   let path = "/tmp/yurt_query_test.json"
   let _ = fs.remove_file(path)
   let _ = fs.remove_file("{path}.wal")
-  let database = db.open(path).unwrap()
-  fill(database)
-  assert(database.unlink("product", "tags", 1, 1).unwrap() && !database.unlink("product", "tags", 1, 1).unwrap())
-  assert(database.delete("tag", 2).unwrap())
-  assert(database.count("product_tags") == 0)
-  assert(database.link("product", "tags", 3, 1).unwrap() && database.delete("product", 3).unwrap())
+  if true {
+    let database = db.open(path).unwrap()
+    fill(database)
+    assert(database.unlink("product", "tags", 1, 1).unwrap() && !database.unlink("product", "tags", 1, 1).unwrap())
+    assert(database.delete("tag", 2).unwrap())
+    assert(database.count("product_tags") == 0)
+    assert(database.link("product", "tags", 3, 1).unwrap() && database.delete("product", 3).unwrap())
+  }
   let again = db.open(path).unwrap()
   assert(again.count("product_tags") == 0 && again.count("product") == 2 && again.count("tag") == 1)
   assert(again.link("product", "tags", 2, 1).unwrap() && again.related("product", "tags", 2).len() == 1)
