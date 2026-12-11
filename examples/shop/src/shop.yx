@@ -526,16 +526,22 @@ fn new_product(state: view Shop, services: view yurt.Services, context: view yur
   if !may(context, "product.add") { return server.text(403, "forbidden") }
   var current = List<(String, String)>.new()
   var errors = validation.new()
+  let shown = names(["name", "category", "price", "stock", "description"])
   if request.method.eq("POST") {
     let sent = match forms.secure(request, services.accounts) {
       Ok(value) => { move value }
       Err(answer) => { return move answer }
     }
-    current = sent.fields.clone()
-    match services.database.insert("product", current) {
-      Ok(id) => {
-        state.pages.clear()
-        return yurt.redirect("/product/{id}/")
+    match forms.model_data(services.database, "product", shown, sent.fields) {
+      Ok(values) => {
+        current = move values
+        match services.database.insert("product", current) {
+          Ok(id) => {
+            state.pages.clear()
+            return yurt.redirect("/product/{id}/")
+          }
+          Err(found) => { errors = move found }
+        }
       }
       Err(found) => { errors = move found }
     }
@@ -545,7 +551,6 @@ fn new_product(state: view Shop, services: view yurt.Services, context: view yur
     Some(value) => { move value }
     None => { return server.text(503, "too many sessions") }
   }
-  let shown = names(["name", "category", "price", "stock", "description"])
   var data = base(state, language(state, request))
   data.put_str("form", forms.model_form(services.database, "product", shown, current, errors, token, "/staff/product/new/"))
   var answer = templates.html(services.templates, "new.html", data.value())

@@ -44,7 +44,7 @@ pub fn value(pairs: view List<(String, String)>, name: view String) -> String {
   return String.new()
 }
 
-/// A browser sends nothing for an unchecked box: say "false" for every boolean that is missing.
+/// Add "false" for an unchecked box and retain all submitted pairs. Use `model_data` to restrict fields.
 pub fn complete(fields: view List<db.Field>, pairs: view List<(String, String)>) -> List<(String, String)> {
   var result = pairs.clone()
   for i in 0..fields.len() {
@@ -176,8 +176,37 @@ fn options_of(database: view db.Database, target: view String) -> List<(String, 
   return move out
 }
 
+/// Bind only the schema fields listed in `include` (all when empty), using the same list as `model_form`.
+/// Ignore other submitted fields, reject duplicate selected fields and normalize unchecked boxes.
+pub fn model_data(database: view db.Database, model: view String, include: view List<String>, pairs: view List<(String, String)>) -> Result<List<(String, String)>, validation.Errors> {
+  let fields = database.fields(model)
+  var errors = validation.new()
+  var out = List<(String, String)>.new()
+  for i in 0..fields.len() {
+    let spec = fields.at(i)
+    if !include.is_empty() && !include.contains(spec.name) { continue }
+    var found = -1
+    for j in 0..pairs.len() {
+      if !pairs.at(j).0.eq(spec.name) { continue }
+      if found >= 0 {
+        validation.add(errors, spec.name, "submitted more than once")
+        break
+      }
+      found = j
+    }
+    if found >= 0 {
+      out.push((spec.name.clone(), pairs.at(found).1.clone()))
+    } else if spec.kind == db.Kind.Boolean {
+      out.push((spec.name.clone(), String.from("false")))
+    }
+  }
+  if !validation.is_empty(errors) { return Err(move errors) }
+  return Ok(move out)
+}
+
 /// A whole form generated from a model, as `ModelForm`: the fields named in `include` (all when empty), their
-/// current values and errors, and the CSRF token. Pass what comes back to `complete`, then `insert` or `update`.
+/// current values and errors, and the CSRF token. Bind the submission with `model_data` and the same `include` list,
+/// then pass the bound values to `insert` or `update`.
 pub fn model_form(database: view db.Database, model: view String, include: view List<String>, current: view List<(String, String)>, errors: view validation.Errors, token: view String, action: view String) -> String {
   var out = "<form method=\"post\" action=\"{template.escape(action)}\">"
   out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{template.escape(token)}\">")

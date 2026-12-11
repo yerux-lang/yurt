@@ -80,3 +80,26 @@ test "messages are shown once, in order" {
   assert(page.contains("&lt;b&gt;") && page.contains("later"))
   assert(messages.take(accounts, next).is_empty())
 }
+
+test "model form binding honors the displayed field list" {
+  let database = db.test_database()
+  var specs = List<db.Field>.new()
+  specs.push(db.text("title"))
+  specs.push(db.text("internal").with_default("pending"))
+  specs.push(db.boolean("listed").with_default("true"))
+  var operations = List<db.Op>.new()
+  operations.push(db.Op.CreateModel(String.from("offer"), move specs))
+  var plan = List<db.Migration>.new()
+  plan.push(db.migration("initial", move operations))
+  let _ = database.migrate(plan).unwrap()
+  var shown = List<String>.new()
+  shown.push(String.from("title"))
+  shown.push(String.from("listed"))
+  let values = forms.model_data(database, "offer", shown, row(["title", "Sample", "internal", "draft"])).unwrap()
+  let id = database.insert("offer", values).unwrap()
+  let saved = database.get("offer", id).unwrap()
+  assert(saved.text("title").eq("Sample"))
+  assert(saved.text("internal").eq("pending"))
+  assert(saved.text("listed").eq("false"))
+  assert(forms.model_data(database, "offer", shown, row(["title", "One", "title", "Two"])).is_err())
+}

@@ -284,6 +284,9 @@ impl < S > server.Handler for App<S> {
       let middleware = self.routes.after.at(self.routes.after.len() - i - 1)
       middleware(self.state, req, answer)
     }
+    if self.installed && (req.raw_path.starts_with("/accounts/") || req.raw_path.starts_with("/admin/") || req.raw_path.eq("/admin")) {
+      server.add_header(answer, "Cache-Control", "no-store")
+    }
     security.apply(self.headers, answer)
     return move answer
   }

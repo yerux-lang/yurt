@@ -321,3 +321,5 @@ The [shop](examples/shop/README.md) example uses all of these.
 | i18n | catalogues, plurals, negotiation | message extraction, template tags, localised formats, time zones |
 | Other contrib | pagination, messages, static files with hashed names, media served by a view | sitemaps, syndication, humanize, logging |
 | Docs | this README, example READMEs | tutorial, how-to and reference guides |
+
+See the [security policy](SECURITY.md) for deployment assumptions and private reporting.

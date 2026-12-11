@@ -117,6 +117,10 @@ fn layout(site: view Site, status: Int, title: view String, user: view auth.User
 
 fn may(user: view auth.User, permission: view String) -> Bool { return auth.allows(user.permissions, permission) }
 
+fn may_access_model(user: view auth.User, model: view String) -> Bool {
+  return !(model.eq("users") || model.eq("group")) || may(user, "*")
+}
+
 fn see_other(location: view String) -> server.Response {
   var answer = server.empty(303)
   server.add_header(answer, "Location", location)
@@ -185,7 +189,7 @@ fn index_page(site: view Site, database: view db.Database, user: view auth.User,
   var totals = List<(String, Int)>.new()
   for i in 0..site.models.len() {
     let name = site.models.at(i).model.clone()
-    if !may(user, "{name}.view") { continue }
+    if !may_access_model(user, name) || !may(user, "{name}.view") { continue }
     totals.push((forms.label(name), database.count(name)))
     body.push_str("<li><a href=\"/admin/{name}/\">{template.escape(forms.label(name))}</a></li>")
   }
@@ -194,7 +198,7 @@ fn index_page(site: view Site, database: view db.Database, user: view auth.User,
   body.push_str(bars("Rows", totals))
   for i in 0..site.charts.len() {
     let chart = site.charts.at(i)
-    if !may(user, "{chart.model}.view") { continue }
+    if !may_access_model(user, chart.model) || !may(user, "{chart.model}.view") { continue }
     let data = chart_data(database, chart)
     if !data.is_empty() { body.push_str(bars(chart.title, data)) }
   }
@@ -453,7 +457,10 @@ fn bulk(site: view Site, entry: view ModelAdmin, database: view db.Database, ses
     if !sent.fields.at(i).0.eq("ids") { continue }
     var id = 0
     let written = sent.fields.at(i).1.clone()
-    if written.parse_int(id) && id > 0 && !ids.contains(id) { ids.push(id) }
+    if written.parse_int(id) && id > 0 && !ids.contains(id) {
+      if ids.len() >= 500 { return server.text(413, "too many rows selected") }
+      ids.push(id)
+    }
   }
   if action.is_empty() || ids.is_empty() {
     return list_page(site, entry, database, user, token, request, 422, "<p class=\"errors\">Choose an action and at least one row.</p>")
@@ -544,11 +551,12 @@ fn edit(site: view Site, entry: view ModelAdmin, database: view db.Database, ses
   var permission = "{entry.model}.add"
   var title = "Add to {forms.label(entry.model)}"
   var values = List < (String, String) >.new()
+  if id != 0 { permission = "{entry.model}.change" }
+  if !may(user, permission) { return server.text(403, "permission {permission} required") }
   if id == 0 {
     let fields = database.fields(entry.model)
     for i in 0..fields.len() { values.push((fields.at(i).name.clone(), fields.at(i).initial.clone())) }
   } else {
-    permission = "{entry.model}.change"
     title = "Change {forms.label(entry.model)} {id}"
     match database.get(entry.model, id) {
       Some(row) => { values = row.pairs() }
@@ -560,7 +568,6 @@ fn edit(site: view Site, entry: view ModelAdmin, database: view db.Database, ses
       for k in 0..linked.len() { values.push((relations.at(i).0.clone(), "{linked.at(k).id}")) }
     }
   }
-  if !may(user, permission) { return server.text(403, "permission {permission} required") }
   if request.method.eq("GET") || request.method.eq("HEAD") {
     return form_page(site, entry, database, user, token, 200, title, values, validation.new())
   }
@@ -660,6 +667,10 @@ pub fn handle(site: view Site, database: view db.Database, sessions: view auth.A
   }
   if found < 0 { return server.text(404, "no such model") }
   let entry = site.models.at(found)
+  // Editing account rows or their groups can change any account's effective permissions.
+  if !may_access_model(user, entry.model) {
+    return server.text(403, "global administrator required for account models")
+  }
   if parts.len() == 1 {
     if !may(user, "{entry.model}.view") { return server.text(403, "permission {entry.model}.view required") }
     if request.method.eq("POST") { return bulk(site, entry, database, sessions, user, token, request) }

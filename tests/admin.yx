@@ -35,6 +35,7 @@ fn plan() -> List<db.Migration> {
   ops.push(db.Op.CreateRelation(String.from("post"), String.from("tags"), String.from("tag")))
   var out = List<db.Migration>.new()
   out.push(accounts.migration())
+  out.push(accounts.groups_migration())
   out.push(db.migration("0002_blog", move ops))
   return move out
 }
@@ -57,24 +58,48 @@ fn refuse_second(database: view db.Database, id: Int) -> Result<Bool, String> {
   return publish(database, id)
 }
 
-fn client(database: view db.Database) -> testing.Client<Nothing> {
+fn client_as(database: view db.Database, username: view String) -> testing.Client<Nothing> {
   let _ = database.migrate(plan()).unwrap()
   assert(accounts.create_user(database, "root", "correct horse battery", "superuser").is_ok())
+  assert(accounts.create_user(database, "member", "correct horse battery", "member").is_ok())
   assert(database.insert("tag", values("name", "sea")).is_ok())
   assert(database.insert("tag", values("name", "sky")).is_ok())
   assert(database.insert("post", values("title", "First")).is_ok())
   assert(database.insert("post", values("title", "Second")).is_ok())
   var admin = autoadmin.site("Test")
   admin.register("post", names("title", "status"))
+  admin.register("users", names("username", "roles"))
+  admin.register("group", names("name", "permissions"))
   admin.list_filter("post", names("status", "tags"))
   admin.action("post", "publish", "Publish", publish)
   admin.action("post", "half", "Publish some", refuse_second)
   let routes = yurt.router<Nothing>()
   var app = yurt.app(Nothing { name: String.new() }, auth.configure("test only; not a deployed session secret", server.session_config()).unwrap(), templates.registry(), move routes)
-  app.install(database.handle(), accounts.roles(), move admin)
+  var roles = accounts.roles()
+  var permits = names("post.view", "users.*")
+  permits.push(String.from("group.*"))
+  roles.define("member", move permits)
+  app.install(database.handle(), move roles, move admin)
   var browser = testing.client(move app)
-  assert(browser.login("root", "correct horse battery").unwrap())
+  assert(browser.login(username, "correct horse battery").unwrap())
   return move browser
+}
+
+fn client(database: view db.Database) -> testing.Client<Nothing> { return client_as(database, "root") }
+
+test "account administration requires global permissions and edits do not disclose row existence" {
+  let database = db.test_database()
+  var browser = client_as(database, "member")
+  let index = browser.get("/admin/").unwrap()
+  assert(index.status == 200 && !index.body.contains("/admin/users/") && !index.body.contains("/admin/group/"))
+  assert(testing.header(index, "Cache-Control").unwrap().eq("no-store"))
+  assert(browser.get("/admin/users/").unwrap().status == 403)
+  let token = testing.csrf_token(index).unwrap()
+  assert(browser.post("/admin/users/1/", "csrf_token={token}&username=Sample").unwrap().status == 403)
+  assert(database.get("users", 1).unwrap().text("username").eq("root"))
+  assert(browser.get("/admin/group/").unwrap().status == 403)
+  assert(browser.get("/admin/post/1/").unwrap().status == 403)
+  assert(browser.get("/admin/post/900/").unwrap().status == 403)
 }
 
 test "the change form ticks and saves many-to-many relations" {

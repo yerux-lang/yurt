@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1
+
+- Require global administration for account and group models in generated admin routes, charts and listings.
+- Add `forms.model_data` to bind the same field allowlist used to render the form.
+  Use it before writing submitted records.
+- Prevent caching built-in account and admin responses.
+- Check change permissions before row lookup and cap a bulk selection at 500 rows.
+
 ## 0.7.0
 
 - `app.on_auth`: signals of the account pages.
