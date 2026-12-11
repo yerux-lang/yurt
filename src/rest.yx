@@ -1,0 +1,1109 @@
+// A REST API over the models, in the manner of Django REST framework: a viewset turns a model into list, create,
+// retrieve, update and delete endpoints, with a serializer, permissions, filters, search, ordering, pagination
+// and throttling; the API describes itself (OpenAPI) and can be browsed with a web browser.
+import std.crypto
+import std.hash
+import std.http.server
+import std.json
+import std.validation
+import accounts
+import auth
+import channels
+import db
+import ratelimit
+import template_engine as template
+
+/// Who may use a viewset. `ModelPermissions` asks for "<model>.view", ".add", ".change" or ".delete".
+pub enum Permission { AllowAny, IsAuthenticatedOrReadOnly, IsAuthenticated, ModelPermissions, Has(String) }
+
+derive Clone for Permission
+
+/// What an extra action gets. `id` is 0 for an action on the collection.
+pub struct Call { database: db.Database, hub: channels.Hub, user: Option<auth.User>, id: Int }
+
+struct Action { name: String, detail: Bool, method: String, run: shared fn(view Call, view server.Request) -> server.Response }
+
+pub struct Viewset {
+  name: String,
+  model: String,
+  /// the fields that are serialized, all but passwords when empty
+  fields: List<String>,
+  fixed: List<String>,
+  hidden: List<String>,
+  /// (reference field, the fields of the referenced row to nest)
+  nested: List<(String, String)>,
+  permission: Permission,
+  writable: Bool,
+  filters: List<String>,
+  searched: List<String>,
+  sortable: List<String>,
+  order: String,
+  size: Int,
+  largest: Int,
+  by_cursor: Bool,
+  /// the field holding the name of the user a row belongs to
+  owner: String,
+  private: Bool,
+  limits: List<ratelimit.Limiter>,
+  /// the channel groups told of changes; "owner" is the group of the row's owner
+  groups: List<String>,
+  checks: List<shared fn(view db.Database, view List<(String, String)>, mut validation.Errors)>,
+  actions: List<Action>,
+}
+
+// the names of a comma separated list
+fn names(list: view String) -> List<String> {
+  var out = List<String>.new()
+  let parts = list.split(",")
+  for i in 0..parts.len() {
+    let name = String.from(parts.at(i).trim())
+    if !name.is_empty() { out.push(move name) }
+  }
+  return move out
+}
+
+/// The endpoints `<name>/` and `<name>/<id>/` over `model`: any signed-in user may read and write until
+/// `allow` says otherwise.
+pub fn viewset(name: view String, model: view String) -> Viewset {
+  return Viewset {
+    name: name.clone(), model: model.clone(), fields: List<String>.new(), fixed: List<String>.new(),
+    hidden: List<String>.new(), nested: List<(String, String)>.new(), permission: Permission.IsAuthenticated,
+    writable: true, filters: List<String>.new(), searched: List<String>.new(), sortable: List<String>.new(),
+    order: String.new(), size: 20, largest: 100, by_cursor: false, owner: String.new(), private: false,
+    limits: List<ratelimit.Limiter>.new(), groups: List<String>.new(),
+    checks: List<shared fn(view db.Database, view List<(String, String)>, mut validation.Errors)>.new(),
+    actions: List<Action>.new(),
+  }
+}
+
+impl Viewset {
+  fn allow(mut self, permission: Permission) { self.permission = move permission }
+
+  /// The serialized fields, comma separated. Passwords are never read back.
+  fn only(mut self, list: view String) { self.fields = names(list) }
+
+  /// Fields the client can read and not write.
+  fn read_only(mut self, list: view String) { self.fixed = names(list) }
+
+  /// Fields the client can write and not read.
+  fn write_only(mut self, list: view String) { self.hidden = names(list) }
+
+  /// Show the row a reference points at instead of its id, with the fields in `list` (all but passwords when
+  /// empty; only the name for "users").
+  fn nest(mut self, reference: view String, list: view String) { self.nested.push((reference.clone(), list.clone())) }
+
+  /// No POST, PUT, PATCH or DELETE on the rows.
+  fn reads_only(mut self) { self.writable = false }
+
+  /// Query parameters that filter, as `?status=open` or `?price__lte=10`.
+  fn filter_by(mut self, list: view String) { self.filters = names(list) }
+
+  /// The fields `?search=words` looks into: every word has to be in one of them.
+  fn search(mut self, list: view String) { self.searched = names(list) }
+
+  /// The fields `?ordering=-created` may sort by, and the order without that parameter.
+  fn ordering(mut self, list: view String, otherwise: view String) {
+    self.sortable = names(list)
+    self.order = otherwise.clone()
+  }
+
+  /// Rows per page and the most `?page_size=` may ask for (20 and 100).
+  fn page(mut self, size: Int, largest: Int) {
+    self.size = size
+    self.largest = largest
+  }
+
+  /// Cursor pagination (`?cursor=`) instead of page numbers.
+  fn cursor(mut self) { self.by_cursor = true }
+
+  /// Rows belong to the user named in `field`: it is set on creation, and only that user (or one with
+  /// "<model>.manage") changes or deletes the row.
+  fn owned_by(mut self, field: view String) { self.owner = field.clone() }
+
+  /// `owned_by`, and others do not see the row either.
+  fn private_to(mut self, field: view String) {
+    self.owner = field.clone()
+    self.private = true
+  }
+
+  fn throttle(mut self, limiter: ratelimit.Limiter) { self.limits.push(move limiter) }
+
+  /// Publish `{"event", "model", "id", "data"}` to a channel group after each change; "owner" stands for the
+  /// connections of the row's owner.
+  fn broadcast(mut self, group: view String) { self.groups.push(group.clone()) }
+
+  /// Further validation of the (field, value) pairs about to be saved.
+  fn check(mut self, rule: shared fn(view db.Database, view List<(String, String)>, mut validation.Errors)) {
+    self.checks.push(move rule)
+  }
+
+  /// An extra endpoint: `<name>/<action>/`, or `<name>/<id>/<action>/` when `detail`.
+  fn action(mut self, name: view String, detail: Bool, method: view String, run: shared fn(view Call, view server.Request) -> server.Response) {
+    self.actions.push(Action { name: name.clone(), detail: detail, method: method.clone(), run: move run })
+  }
+}
+
+pub struct Api {
+  prefix: String,
+  title: String,
+  version: String,
+  views: List<Viewset>,
+  limits: List<ratelimit.Limiter>,
+  /// the header a proxy puts the client's address in, to throttle anonymous visitors one by one
+  address_header: String,
+}
+
+/// An API under `prefix`, as "/api/".
+pub fn api(prefix: view String, title: view String) -> Api {
+  var base = prefix.clone()
+  if !base.ends_with("/") { base.push_str("/") }
+  return Api { prefix: move base, title: title.clone(), version: String.from("1.0.0"), views: List<Viewset>.new(), limits: List<ratelimit.Limiter>.new(), address_header: String.new() }
+}
+
+impl Api {
+  fn register(mut self, view_set: Viewset) { self.views.push(move view_set) }
+
+  /// A limit on the requests of each user, over all viewsets. Anonymous visitors share one count unless
+  /// `trust_proxy` says where their address is.
+  fn throttle(mut self, limiter: ratelimit.Limiter) { self.limits.push(move limiter) }
+
+  /// Only behind a proxy that sets `header` (as "x-forwarded-for"): the last address in it identifies an
+  /// anonymous visitor.
+  fn trust_proxy(mut self, header: view String) { self.address_header = header.to_lower() }
+
+  fn covers(view self, path: view String) -> Bool { return path.starts_with(self.prefix) }
+}
+
+// ---- tokens ----
+
+/// The model "api_token", for `Authorization: Token <key>`.
+pub fn tokens_migration() -> db.Migration {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("user").limit(64).indexed())
+  fields.push(db.text("digest").distinct().limit(64))
+  fields.push(db.text("label").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("api_token"), move fields))
+  return db.migration("rest_0001_tokens", move ops)
+}
+
+fn digest(token: view String) -> String { return hash.hmac_sha256(token, "yurt-api-token") }
+
+/// A new key for `username`. Only its digest is kept: show the key now, it cannot be read later.
+pub fn create_token(database: view db.Database, username: view String, label: view String) -> Result<String, String> {
+  if database.first("users", "username", username).is_none() { return Err("no user '{username}'") }
+  let token = match crypto.random_hex(24) {
+    Ok(value) => { move value }
+    Err(_) => { return Err("no random numbers") }
+  }
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("user"), username.clone()))
+  pairs.push((String.from("digest"), digest(token)))
+  pairs.push((String.from("label"), label.clone()))
+  match database.insert("api_token", pairs) {
+    Ok(_) => { return Ok(move token) }
+    Err(problems) => { return Err(validation.display(problems)) }
+  }
+}
+
+/// Remove every key of the user; how many there were.
+pub fn revoke_tokens(database: view db.Database, username: view String) -> Int {
+  let rows = database.filter("api_token", "user", username)
+  for i in 0..rows.len() { let _ = database.delete("api_token", rows.at(i).id) }
+  return rows.len()
+}
+
+fn token_user(database: view db.Database, roles: view accounts.Roles, token: view String) -> Option<auth.User> {
+  let found = database.first("api_token", "digest", digest(token))?
+  let name = found.text("user")
+  let row = database.first("users", "username", name)?
+  return Some(auth.User { name: move name, permissions: accounts.grants(database, roles, row) })
+}
+
+// ---- answers ----
+
+fn answer(status: Int, value: view json.Value) -> server.Response {
+  return server.json(status, json.to_string(value))
+}
+
+fn detail(status: Int, message: view String) -> server.Response {
+  var body = json.record()
+  body.put_str("detail", message)
+  return answer(status, body.value())
+}
+
+fn method_not_allowed(allow: view String) -> server.Response {
+  var refusal = detail(405, "method not allowed")
+  server.add_header(refusal, "Allow", allow)
+  return move refusal
+}
+
+// {"field": ["message", ...]}
+fn field_errors(problems: view validation.Errors) -> server.Response {
+  var keys = List<String>.new()
+  for i in 0..validation.len(problems) {
+    let field = validation.field_at(problems, i)
+    if !keys.contains(field) { keys.push(move field) }
+  }
+  var body = json.record()
+  for k in 0..keys.len() {
+    var messages = List<json.Value>.new()
+    for i in 0..validation.len(problems) {
+      if validation.field_at(problems, i).eq(keys.at(k)) { messages.push(json.Value.Str(validation.message_at(problems, i))) }
+    }
+    body.put(keys.at(k), json.Value.Arr(move messages))
+  }
+  return answer(400, body.value())
+}
+
+// ---- serializer ----
+
+fn find_field(fields: view List<db.Field>, name: view String) -> Int {
+  for i in 0..fields.len() {
+    if fields.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+fn secret(spec: view db.Field) -> Bool {
+  match spec.kind {
+    db.Kind.Password => { return true }
+    _ => { return false }
+  }
+}
+
+fn typed(spec: view db.Field, value: view String) -> json.Value {
+  match spec.kind {
+    db.Kind.Boolean => { return json.Value.Bool(value.eq("true")) }
+    db.Kind.Integer => {}
+    db.Kind.Reference => {}
+    _ => { return json.Value.Str(value.clone()) }
+  }
+  var number = 0
+  if !value.parse_int(number) { return json.Value.Null }
+  return json.Value.Int(number)
+}
+
+fn exposed(set: view Viewset, name: view String) -> Bool { return set.fields.is_empty() || set.fields.contains(name) }
+
+// the referenced row, with the fields asked for
+fn related(database: view db.Database, model: view String, id: Int, list: view String) -> json.Value {
+  let row = match database.get(model, id) {
+    Some(found) => { move found }
+    None => { return json.Value.Null }
+  }
+  var wanted = names(list)
+  if wanted.is_empty() && model.eq("users") { wanted.push(String.from("username")) }
+  var out = json.record()
+  out.put_int("id", row.id)
+  let specs = database.fields(model)
+  for i in 0..specs.len() {
+    let spec = specs.at(i)
+    if secret(spec) || (!wanted.is_empty() && !wanted.contains(spec.name)) { continue }
+    out.put(spec.name, typed(spec, row.text(spec.name)))
+  }
+  return out.value()
+}
+
+/// A row as the viewset shows it.
+pub fn serialize(database: view db.Database, set: view Viewset, row: view db.Row) -> json.Value {
+  var out = json.record()
+  out.put_int("id", row.id)
+  let specs = database.fields(set.model)
+  for i in 0..specs.len() {
+    let spec = specs.at(i)
+    if secret(spec) || !exposed(set, spec.name) || set.hidden.contains(spec.name) { continue }
+    var nested = false
+    for n in 0..set.nested.len() {
+      if set.nested.at(n).0.eq(spec.name) {
+        out.put(spec.name, related(database, spec.target, row.int(spec.name), set.nested.at(n).1))
+        nested = true
+        break
+      }
+    }
+    if !nested { out.put(spec.name, typed(spec, row.text(spec.name))) }
+  }
+  return out.value()
+}
+
+fn writable_field(set: view Viewset, spec: view db.Field) -> Bool {
+  return (exposed(set, spec.name) || set.hidden.contains(spec.name)) && !set.fixed.contains(spec.name) && !spec.name.eq(set.owner)
+}
+
+// The members of the request body, from a JSON object or a form.
+fn incoming(request: view server.Request) -> Result<List<json.Member>, server.Response> {
+  let declared = server.header(request, "content-type").unwrap_or(String.new()).to_lower()
+  if declared.starts_with("application/json") {
+    match json.parse(request.body) {
+      Ok(value) => {
+        match value {
+          json.Value.Obj(members) => { return Ok(members.clone()) }
+          _ => { return Err(detail(400, "the body must be a JSON object")) }
+        }
+      }
+      Err(problem) => { return Err(detail(400, "invalid JSON: {problem.message}")) }
+    }
+  }
+  var members = List<json.Member>.new()
+  if declared.starts_with("application/x-www-form-urlencoded") {
+    match server.form_urlencoded(request) {
+      Ok(pairs) => {
+        for i in 0..pairs.len() {
+          if pairs.at(i).0.eq("csrf_token") || pairs.at(i).0.eq("_method") { continue }
+          members.push(json.member(pairs.at(i).0, json.Value.Str(pairs.at(i).1.clone())))
+        }
+        return Ok(move members)
+      }
+      Err(problem) => { return Err(detail(400, problem)) }
+    }
+  }
+  if request.body.is_empty() { return Ok(move members) }
+  return Err(detail(415, "send application/json"))
+}
+
+// the text of a JSON value for a field, None when its type does not fit
+fn stored(spec: view db.Field, value: view json.Value) -> Option<String> {
+  match value {
+    json.Value.Str(text) => { return Some(String.from(text)) }
+    json.Value.Null => { return Some(String.new()) }
+    json.Value.Int(number) => {
+      match spec.kind {
+        db.Kind.Integer => { return Some("{number}") }
+        db.Kind.Reference => { return Some("{number}") }
+        _ => { return None }
+      }
+    }
+    json.Value.Bool(flag) => {
+      match spec.kind {
+        db.Kind.Boolean => { return Some("{flag}") }
+        _ => { return None }
+      }
+    }
+    _ => { return None }
+  }
+}
+
+// the pairs to save; unless `partial`, the writable fields that are missing get their default
+fn to_pairs(database: view db.Database, set: view Viewset, members: view List<json.Member>, partial: Bool, errors: mut validation.Errors) -> List<(String, String)> {
+  let specs = database.fields(set.model)
+  var pairs = List<(String, String)>.new()
+  var given = List<String>.new()
+  for i in 0..members.len() {
+    let key = members.at(i).key.clone()
+    if key.eq("id") { continue }
+    let at = find_field(specs, key)
+    if at < 0 || (!exposed(set, key) && !set.hidden.contains(key)) {
+      validation.add(errors, key, "unknown field")
+      continue
+    }
+    let spec = specs.at(at)
+    if !writable_field(set, spec) { continue }
+    if given.contains(key) {
+      validation.add(errors, key, "given twice")
+      continue
+    }
+    given.push(key.clone())
+    match stored(spec, members.at(i).value) {
+      Some(text) => { pairs.push((key.clone(), move text)) }
+      None => { validation.add(errors, key, "wrong type of value") }
+    }
+  }
+  if !partial {
+    for i in 0..specs.len() {
+      let spec = specs.at(i)
+      if writable_field(set, spec) && !given.contains(spec.name) { pairs.push((spec.name.clone(), spec.initial.clone())) }
+    }
+  }
+  return move pairs
+}
+
+// ---- permissions ----
+
+fn safe(method: view String) -> Bool { return method.eq("GET") || method.eq("HEAD") || method.eq("OPTIONS") }
+
+fn verb(method: view String) -> String {
+  if method.eq("POST") { return String.from("add") }
+  if method.eq("PUT") || method.eq("PATCH") { return String.from("change") }
+  if method.eq("DELETE") { return String.from("delete") }
+  return String.from("view")
+}
+
+fn refusal(user: view Option<auth.User>) -> server.Response {
+  match user {
+    Some(_) => { return detail(403, "you do not have permission to do this") }
+    None => {
+      var asked = detail(401, "authentication credentials were not provided")
+      server.add_header(asked, "WWW-Authenticate", "Token")
+      return move asked
+    }
+  }
+}
+
+// writing these changes what accounts may do, so only a global administrator reaches them, as in the admin
+fn account_model(model: view String) -> Bool {
+  return model.eq("users") || model.eq("group") || model.eq("users_groups") || model.eq("api_token")
+}
+
+fn permitted(set: view Viewset, user: view Option<auth.User>, method: view String) -> Bool {
+  if account_model(set.model) {
+    match user {
+      Some(account) => { if !auth.allows(account.permissions, "*") { return false } }
+      None => { return false }
+    }
+  }
+  match set.permission {
+    Permission.AllowAny => { return true }
+    Permission.IsAuthenticatedOrReadOnly => { return safe(method) || user.is_some() }
+    Permission.IsAuthenticated => { return user.is_some() }
+    Permission.ModelPermissions => {
+      match user {
+        Some(account) => { return auth.allows(account.permissions, "{set.model}.{verb(method)}") }
+        None => { return false }
+      }
+    }
+    Permission.Has(wanted) => {
+      match user {
+        Some(account) => { return auth.allows(account.permissions, wanted) }
+        None => { return false }
+      }
+    }
+  }
+}
+
+fn username(user: view Option<auth.User>) -> String {
+  match user {
+    Some(account) => { return account.name.clone() }
+    None => { return String.new() }
+  }
+}
+
+// whether the user may act on rows of others
+fn manages(set: view Viewset, user: view Option<auth.User>) -> Bool {
+  match user {
+    Some(account) => { return auth.allows(account.permissions, "{set.model}.manage") }
+    None => { return false }
+  }
+}
+
+fn owns(set: view Viewset, user: view Option<auth.User>, row: view db.Row) -> Bool {
+  if set.owner.is_empty() || manages(set, user) { return true }
+  let name = username(user)
+  return !name.is_empty() && row.text(set.owner).eq(name)
+}
+
+// ---- filtering and pagination ----
+
+fn lookup(word: view String) -> Bool {
+  let known = ["exact", "ne", "iexact", "contains", "icontains", "startswith", "endswith", "gt", "gte", "lt", "lte", "in", "isnull"]
+  for i in 0..known.len() {
+    if word.eq(String.from(known[i])) { return true }
+  }
+  return false
+}
+
+// whether the path of a query ends in a password, which must not be probed with lookups
+fn probes_secret(database: view db.Database, model: view String, path: view String) -> Bool {
+  var at = model.clone()
+  let parts = path.split("__")
+  for i in 0..parts.len() {
+    let specs = database.fields(at)
+    let found = find_field(specs, String.from(parts.at(i)))
+    if found < 0 { return false }
+    if secret(specs.at(found)) { return true }
+    at = specs.at(found).target.clone()
+  }
+  return false
+}
+
+fn parameter(params: view List<(String, String)>, name: view String) -> String {
+  for i in 0..params.len() {
+    if params.at(i).0.eq(name) { return params.at(i).1.clone() }
+  }
+  return String.new()
+}
+
+fn narrowed(database: view db.Database, set: view Viewset, user: view Option<auth.User>, params: view List<(String, String)>) -> db.Query {
+  var query = database.query(set.model)
+  if set.private && !manages(set, user) { query = query.filter(set.owner, username(user)) }
+  for i in 0..params.len() {
+    var path = params.at(i).0.clone()
+    let value = params.at(i).1.clone()
+    if path.eq("search") {
+      let words = value.split(" ")
+      for w in 0..words.len() {
+        let word = String.from(words.at(w))
+        if word.is_empty() || set.searched.is_empty() { continue }
+        var choices = List<(String, String)>.new()
+        for f in 0..set.searched.len() { choices.push(("{set.searched.at(f)}__icontains", word.clone())) }
+        query = query.filter_any(choices)
+      }
+      continue
+    }
+    var base = path.clone()
+    let parts = path.split("__")
+    if parts.len() > 1 {
+      let last = String.from(parts.at(parts.len() - 1))
+      if lookup(last) { base = path.slice(0, path.len() - last.len() - 2) }
+    }
+    if set.filters.contains(base) && !probes_secret(database, set.model, base) { query = query.filter(path, value) }
+  }
+  var order = List<String>.new()
+  let asked = names(parameter(params, "ordering"))
+  for i in 0..asked.len() {
+    var field = asked.at(i).clone()
+    if field.starts_with("-") { field = field.slice(1, field.len()) }
+    if set.sortable.contains(field) && !probes_secret(database, set.model, field) { order.push(asked.at(i).clone()) }
+  }
+  if !order.is_empty() { return query.order_by(order.join(",")) }
+  if !set.order.is_empty() { return query.order_by(set.order) }
+  return move query
+}
+
+// the address of another page of this listing, keeping the other parameters
+fn page_link(path: view String, params: view List<(String, String)>, name: view String, value: view String) -> json.Value {
+  var link = path.clone()
+  var sign = String.from("?")
+  for i in 0..params.len() {
+    if params.at(i).0.eq(name) { continue }
+    link.push_str("{sign}{template.quote(params.at(i).0)}={template.quote(params.at(i).1)}")
+    sign = String.from("&")
+  }
+  link.push_str("{sign}{name}={template.quote(value)}")
+  return json.Value.Str(move link)
+}
+
+fn listing(database: view db.Database, set: view Viewset, user: view Option<auth.User>, request: view server.Request) -> server.Response {
+  let params = match server.query_pairs(request) {
+    Ok(value) => { move value }
+    Err(problem) => { return detail(400, problem) }
+  }
+  var size = set.size
+  var wanted = 0
+  if parameter(params, "page_size").parse_int(wanted) && wanted > 0 {
+    size = if wanted > set.largest { set.largest } else { wanted }
+  }
+  let query = narrowed(database, set, user, params)
+  var body = json.record()
+  var results = List<json.Value>.new()
+  if set.by_cursor {
+    let found = match query.page_after(parameter(params, "cursor"), size) {
+      Ok(value) => { move value }
+      Err(problem) => { return detail(400, problem) }
+    }
+    if found.next.is_empty() { body.put("next", json.Value.Null) } else { body.put("next", page_link(request.raw_path, params, "cursor", found.next)) }
+    for i in 0..found.rows.len() { results.push(serialize(database, set, found.rows.at(i))) }
+  } else {
+    let rows = match query.all() {
+      Ok(value) => { move value }
+      Err(problem) => { return detail(400, problem) }
+    }
+    var page = 1
+    let text = parameter(params, "page")
+    if !text.is_empty() && (!text.parse_int(page) || page < 1 || page > rows.len() / size + 1) { return detail(404, "invalid page") }
+    let start = (page - 1) * size
+    if page > 1 && start >= rows.len() { return detail(404, "invalid page") }
+    var end = start + size
+    if end > rows.len() { end = rows.len() }
+    body.put_int("count", rows.len())
+    if end < rows.len() { body.put("next", page_link(request.raw_path, params, "page", "{page + 1}")) } else { body.put("next", json.Value.Null) }
+    if page > 1 { body.put("previous", page_link(request.raw_path, params, "page", "{page - 1}")) } else { body.put("previous", json.Value.Null) }
+    for i in start..end { results.push(serialize(database, set, rows.at(i))) }
+  }
+  body.put("results", json.Value.Arr(move results))
+  return answer(200, body.value())
+}
+
+// ---- writing ----
+
+fn announce(database: view db.Database, hub: view channels.Hub, set: view Viewset, event: view String, row: view db.Row) {
+  if set.groups.is_empty() { return }
+  var message = json.record()
+  message.put_str("event", event)
+  message.put_str("model", set.model)
+  message.put_int("id", row.id)
+  message.put("data", serialize(database, set, row))
+  let text = message.to_json()
+  for i in 0..set.groups.len() {
+    var group = set.groups.at(i).clone()
+    if group.eq("owner") { group = "user:{row.text(set.owner)}" }
+    let _ = hub.publish(group, text)
+  }
+}
+
+fn save(database: view db.Database, hub: view channels.Hub, set: view Viewset, user: view Option<auth.User>, id: Int, partial: Bool, request: view server.Request) -> server.Response {
+  let members = match incoming(request) {
+    Ok(value) => { move value }
+    Err(refused) => { return move refused }
+  }
+  var errors = validation.new()
+  var pairs = to_pairs(database, set, members, partial, errors)
+  for i in 0..set.checks.len() {
+    let rule = set.checks.at(i)
+    rule(database, pairs, errors)
+  }
+  if !validation.is_empty(errors) { return field_errors(errors) }
+  if id == 0 && !set.owner.is_empty() { pairs.push((set.owner.clone(), username(user))) }
+  let saved = if id == 0 { database.insert(set.model, pairs) } else { database.update(set.model, id, pairs) }
+  let at = match saved {
+    Ok(value) => { value }
+    Err(problems) => { return field_errors(problems) }
+  }
+  match database.get(set.model, at) {
+    Some(row) => {
+      let event = if id == 0 { "created" } else { "updated" }
+      announce(database, hub, set, event, row)
+      var done = answer(if id == 0 { 201 } else { 200 }, serialize(database, set, row))
+      if id == 0 {
+        let base = request.raw_path.clone()
+        let slash = if base.ends_with("/") { "" } else { "/" }
+        server.add_header(done, "Location", "{base}{slash}{at}/")
+      }
+      return move done
+    }
+    None => { return detail(404, "not found") }
+  }
+}
+
+fn collection(database: view db.Database, hub: view channels.Hub, set: view Viewset, user: view Option<auth.User>, method: view String, request: view server.Request) -> server.Response {
+  let allow = if set.writable { "GET, HEAD, POST" } else { "GET, HEAD" }
+  if method.eq("GET") || method.eq("HEAD") { return listing(database, set, user, request) }
+  if method.eq("POST") && set.writable {
+    if !set.owner.is_empty() && user.is_none() { return refusal(user) }
+    return save(database, hub, set, user, 0, false, request)
+  }
+  return method_not_allowed(allow)
+}
+
+// the row, if there is one the user may see
+fn visible(database: view db.Database, set: view Viewset, user: view Option<auth.User>, id: Int) -> Option<db.Row> {
+  let row = database.get(set.model, id)?
+  if set.private && !owns(set, user, row) { return None }
+  return Some(move row)
+}
+
+fn single(database: view db.Database, hub: view channels.Hub, set: view Viewset, user: view Option<auth.User>, id: Int, method: view String, request: view server.Request) -> server.Response {
+  let row = match visible(database, set, user, id) {
+    Some(found) => { move found }
+    None => { return detail(404, "not found") }
+  }
+  if method.eq("GET") || method.eq("HEAD") { return answer(200, serialize(database, set, row)) }
+  let allow = if set.writable { "GET, HEAD, PUT, PATCH, DELETE" } else { "GET, HEAD" }
+  if !set.writable || !(method.eq("PUT") || method.eq("PATCH") || method.eq("DELETE")) { return method_not_allowed(allow) }
+  if !owns(set, user, row) { return refusal(user) }
+  if method.eq("DELETE") {
+    match database.delete(set.model, id) {
+      Ok(_) => {
+        announce(database, hub, set, "deleted", row)
+        return server.empty(204)
+      }
+      Err(problem) => { return detail(409, problem) }
+    }
+  }
+  return save(database, hub, set, user, id, method.eq("PATCH"), request)
+}
+
+// ---- the description of the API ----
+
+fn object1(name: view String, value: json.Value) -> json.Value {
+  var out = json.record()
+  out.put(name, move value)
+  return out.value()
+}
+
+fn kind_schema(spec: view db.Field) -> json.Value {
+  var out = json.record()
+  match spec.kind {
+    db.Kind.Boolean => { out.put_str("type", "boolean") }
+    db.Kind.Integer => { out.put_str("type", "integer") }
+    db.Kind.Reference => {
+      out.put_str("type", "integer")
+      out.put_str("description", "id of a {spec.target}")
+    }
+    _ => {
+      out.put_str("type", "string")
+      out.put_int("maxLength", spec.max_length)
+    }
+  }
+  match spec.kind {
+    db.Kind.Email => { out.put_str("format", "email") }
+    db.Kind.Password => { out.put_str("format", "password") }
+    db.Kind.Choice => {
+      var values = List<json.Value>.new()
+      for i in 0..spec.choices.len() { values.push(json.Value.Str(spec.choices.at(i).clone())) }
+      out.put("enum", json.Value.Arr(move values))
+    }
+    _ => {}
+  }
+  return out.value()
+}
+
+fn model_schema(database: view db.Database, set: view Viewset) -> json.Value {
+  var properties = json.record()
+  var id = json.record()
+  id.put_str("type", "integer")
+  id.put_bool("readOnly", true)
+  properties.put("id", id.value())
+  var required = List<json.Value>.new()
+  let specs = database.fields(set.model)
+  for i in 0..specs.len() {
+    let spec = specs.at(i)
+    if !exposed(set, spec.name) && !set.hidden.contains(spec.name) { continue }
+    var members = List<json.Member>.new()
+    match kind_schema(spec) {
+      json.Value.Obj(found) => { members = found.clone() }
+      _ => {}
+    }
+    if set.hidden.contains(spec.name) || secret(spec) { members.push(json.member("writeOnly", json.Value.Bool(true))) }
+    if !writable_field(set, spec) { members.push(json.member("readOnly", json.Value.Bool(true))) }
+    if writable_field(set, spec) && spec.required && spec.initial.is_empty() { required.push(json.Value.Str(spec.name.clone())) }
+    properties.put(spec.name, json.Value.Obj(move members))
+  }
+  var out = json.record()
+  out.put_str("type", "object")
+  out.put("properties", properties.value())
+  if !required.is_empty() { out.put("required", json.Value.Arr(move required)) }
+  return out.value()
+}
+
+fn operation(set: view Viewset, summary: view String, status: view String, body: Bool) -> json.Value {
+  var out = json.record()
+  out.put_str("summary", summary)
+  var tags = List<json.Value>.new()
+  tags.push(json.Value.Str(set.name.clone()))
+  out.put("tags", json.Value.Arr(move tags))
+  var done = json.record()
+  done.put_str("description", "success")
+  out.put("responses", object1(status, done.value()))
+  if body {
+    var reference = json.record()
+    reference.put_str("$ref", "#/components/schemas/{set.model}")
+    var content = object1("application/json", object1("schema", reference.value()))
+    out.put("requestBody", object1("content", move content))
+  }
+  return out.value()
+}
+
+fn path_parameter() -> json.Value {
+  var id = json.record()
+  id.put_str("name", "id")
+  id.put_str("in", "path")
+  id.put_bool("required", true)
+  id.put("schema", object1("type", json.Value.Str(String.from("integer"))))
+  var list = List<json.Value>.new()
+  list.push(id.value())
+  return json.Value.Arr(move list)
+}
+
+/// The API as an OpenAPI 3 document.
+pub fn schema(database: view db.Database, api: view Api) -> json.Value {
+  var paths = json.record()
+  var schemas = json.record()
+  var seen = List<String>.new()
+  for v in 0..api.views.len() {
+    let set = api.views.at(v)
+    if !seen.contains(set.model) {
+      seen.push(set.model.clone())
+      schemas.put(set.model, model_schema(database, set))
+    }
+    var all = json.record()
+    all.put("get", operation(set, "list", "200", false))
+    if set.writable { all.put("post", operation(set, "create", "201", true)) }
+    paths.put("{api.prefix}{set.name}/", all.value())
+    var one = json.record()
+    one.put("parameters", path_parameter())
+    one.put("get", operation(set, "retrieve", "200", false))
+    if set.writable {
+      one.put("put", operation(set, "update", "200", true))
+      one.put("patch", operation(set, "partial update", "200", true))
+      one.put("delete", operation(set, "delete", "204", false))
+    }
+    paths.put("{api.prefix}{set.name}/{{id}}/", one.value())
+    for a in 0..set.actions.len() {
+      let extra = set.actions.at(a)
+      var item = json.record()
+      if extra.detail { item.put("parameters", path_parameter()) }
+      item.put(extra.method.to_lower(), operation(set, extra.name, "200", false))
+      let middle = if extra.detail { "{{id}}/" } else { "" }
+      paths.put("{api.prefix}{set.name}/{middle}{extra.name}/", item.value())
+    }
+  }
+  var info = json.record()
+  info.put_str("title", api.title)
+  info.put_str("version", api.version)
+  var token = json.record()
+  token.put_str("type", "apiKey")
+  token.put_str("in", "header")
+  token.put_str("name", "Authorization")
+  token.put_str("description", "Token <key>")
+  var components = json.record()
+  components.put("schemas", schemas.value())
+  components.put("securitySchemes", object1("token", token.value()))
+  var out = json.record()
+  out.put_str("openapi", "3.0.3")
+  out.put("info", info.value())
+  out.put("paths", paths.value())
+  out.put("components", components.value())
+  return out.value()
+}
+
+// ---- the browsable API ----
+
+fn form_fields(database: view db.Database, set: view Viewset, row: view Option<db.Row>) -> String {
+  let specs = database.fields(set.model)
+  var out = String.new()
+  for i in 0..specs.len() {
+    let spec = specs.at(i)
+    if !writable_field(set, spec) { continue }
+    var value = spec.initial.clone()
+    match row {
+      Some(found) => { if !secret(spec) && !set.hidden.contains(spec.name) { value = found.text(spec.name) } }
+      None => {}
+    }
+    let name = template.escape(spec.name)
+    out.push_str("<p><label>{name} ")
+    match spec.kind {
+      db.Kind.LongText => { out.push_str("<textarea name=\"{name}\" rows=\"4\" cols=\"60\">{template.escape(value)}</textarea>") }
+      db.Kind.Password => { out.push_str("<input type=\"password\" name=\"{name}\">") }
+      db.Kind.Boolean => {
+        let yes = if value.eq("true") { " selected" } else { "" }
+        out.push_str("<select name=\"{name}\"><option value=\"false\">false</option><option value=\"true\"{yes}>true</option></select>")
+      }
+      db.Kind.Choice => {
+        out.push_str("<select name=\"{name}\">")
+        for c in 0..spec.choices.len() {
+          let option = template.escape(spec.choices.at(c))
+          let chosen = if spec.choices.at(c).eq(value) { " selected" } else { "" }
+          out.push_str("<option{chosen}>{option}</option>")
+        }
+        out.push_str("</select>")
+      }
+      _ => { out.push_str("<input name=\"{name}\" value=\"{template.escape(value)}\">") }
+    }
+    out.push_str("</label></p>")
+  }
+  return move out
+}
+
+fn page(api: view Api, heading: view String, status: Int, body: view String, extra: view String) -> server.Response {
+  var shown = body.clone()
+  match json.parse(body) {
+    Ok(value) => { shown = json.to_pretty(value) }
+    Err(_) => {}
+  }
+  let html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>{template.escape(heading)} - {template.escape(api.title)}</title><body><p><a href=\"{template.escape(api.prefix)}\">{template.escape(api.title)}</a> | <a href=\"{template.escape(api.prefix)}schema/\">schema</a></p><h1>{template.escape(heading)}</h1><p>HTTP {status}</p><pre>{template.escape(shown)}</pre>{extra}</body></html>"
+  return server.response(status, "text/html; charset=utf-8", html)
+}
+
+// the data of an answer as a page, with the forms the user may use
+fn browse(api: view Api, database: view db.Database, sessions: view auth.Auth, set: view Viewset, user: view Option<auth.User>, id: Int, request: view server.Request, data: server.Response) -> server.Response {
+  var cookies = server.empty(200)
+  var hidden = String.new()
+  if user.is_some() {
+    match sessions.csrf(request, cookies) {
+      Some(token) => { hidden = "<input type=\"hidden\" name=\"csrf_token\" value=\"{template.escape(token)}\">" }
+      None => {}
+    }
+  }
+  var forms = String.new()
+  let here = template.escape(request.raw_path)
+  if set.writable && data.status < 300 {
+    if id == 0 {
+      if permitted(set, user, "POST") && (set.owner.is_empty() || user.is_some()) {
+        let blank: Option<db.Row> = None
+        forms = "<h2>Create</h2><form method=\"post\" action=\"{here}?format=api\">{hidden}{form_fields(database, set, blank)}<button>POST</button></form>"
+      }
+    } else {
+      match visible(database, set, user, id) {
+        Some(row) => {
+          if owns(set, user, row) && permitted(set, user, "PUT") {
+            forms = "<h2>Change</h2><form method=\"post\" action=\"{here}?format=api\">{hidden}<input type=\"hidden\" name=\"_method\" value=\"PATCH\">{form_fields(database, set, Some(row.clone()))}<button>PATCH</button></form>"
+          }
+          if owns(set, user, row) && permitted(set, user, "DELETE") {
+            forms.push_str("<form method=\"post\" action=\"{here}?format=api\">{hidden}<input type=\"hidden\" name=\"_method\" value=\"DELETE\"><button>DELETE</button></form>")
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  var shown = page(api, set.name, data.status, data.body, forms)
+  for i in 0..cookies.headers.len() { server.add_header(shown, cookies.headers.at(i).0, cookies.headers.at(i).1) }
+  return move shown
+}
+
+fn wants_page(request: view server.Request) -> Bool {
+  match server.query_param(request, "format") {
+    Some(format) => { return format.eq("api") }
+    None => {}
+  }
+  return server.header(request, "accept").unwrap_or(String.new()).contains("text/html")
+}
+
+fn root(api: view Api, request: view server.Request) -> server.Response {
+  var body = json.record()
+  for i in 0..api.views.len() {
+    body.put_str(api.views.at(i).name, "{api.prefix}{api.views.at(i).name}/")
+  }
+  if !wants_page(request) { return answer(200, body.value()) }
+  var links = String.from("<ul>")
+  for i in 0..api.views.len() {
+    let name = template.escape(api.views.at(i).name)
+    links.push_str("<li><a href=\"{template.escape(api.prefix)}{name}/\">{name}</a></li>")
+  }
+  links.push_str("</ul>")
+  return page(api, "Endpoints", 200, body.to_json(), links)
+}
+
+// the seconds to wait when one of the limits is reached, 0 otherwise
+fn throttled(limits: view List<ratelimit.Limiter>, key: view String) -> Int {
+  for i in 0..limits.len() {
+    let limiter = limits.at(i)
+    if !limiter.allow(key) { return limiter.wait_ms(key) / 1000 + 1 }
+  }
+  return 0
+}
+
+fn too_many(seconds: Int) -> server.Response {
+  var refused = detail(429, "request was throttled")
+  server.add_header(refused, "Retry-After", "{seconds}")
+  return move refused
+}
+
+fn client_key(api: view Api, user: view Option<auth.User>, request: view server.Request) -> String {
+  match user {
+    Some(account) => { return "user:{account.name}" }
+    None => {}
+  }
+  if !api.address_header.is_empty() {
+    var address = String.new()
+    for i in 0..request.headers.len() {
+      if request.headers.at(i).0.to_lower().eq(api.address_header) {
+        let parts = request.headers.at(i).1.split(",")
+        if parts.len() > 0 { address = String.from(parts.at(parts.len() - 1).trim()) }
+      }
+    }
+    return "anonymous:{address}"
+  }
+  return String.from("anonymous")
+}
+
+// the key of an "Authorization: Token ..." header, "" when there is none
+fn presented(request: view server.Request) -> String {
+  let header = server.header(request, "authorization").unwrap_or(String.new())
+  if header.len() > 6 && header.slice(0, 6).to_lower().eq("token ") { return String.from(header.slice(6, header.len()).trim()) }
+  return String.new()
+}
+
+fn digits(value: view String) -> Int {
+  var number = 0
+  if value.is_empty() || value.byte(0) == 45 || value.byte(0) == 43 || !value.parse_int(number) { return 0 }
+  return number
+}
+
+/// Answer a request under the prefix of the API. `signed` is the user of the session, if any: requests that
+/// change something with it need the CSRF token, in the X-CSRFToken header (sent back on every answer to a
+/// signed-in client) or the csrf_token field of a form. Requests with a token need neither.
+pub fn handle(api: view Api, database: view db.Database, roles: view accounts.Roles, sessions: view auth.Auth, hub: view channels.Hub, signed: view Option<auth.User>, request: view server.Request) -> server.Response {
+  let key = presented(request)
+  var user = signed.clone()
+  if !key.is_empty() {
+    user = token_user(database, roles, key)
+    if user.is_none() {
+      var refused = detail(401, "invalid token")
+      server.add_header(refused, "WWW-Authenticate", "Token")
+      return move refused
+    }
+  }
+  let wait = throttled(api.limits, client_key(api, user, request))
+  if wait > 0 { return too_many(wait) }
+
+  var method = request.method.clone()
+  let form = server.form_urlencoded(request)
+  var supplied = server.header(request, "x-csrftoken").unwrap_or(String.new())
+  match form {
+    Ok(pairs) => {
+      if supplied.is_empty() { supplied = parameter(pairs, "csrf_token") }
+      let override_to = parameter(pairs, "_method")
+      if method.eq("POST") && (override_to.eq("PUT") || override_to.eq("PATCH") || override_to.eq("DELETE")) { method = move override_to }
+    }
+    Err(_) => {}
+  }
+  if key.is_empty() && user.is_some() && !safe(method) && !sessions.csrf_valid(request, supplied) {
+    return detail(403, "CSRF token missing or wrong")
+  }
+
+  var done = route(api, database, sessions, hub, user, method, request)
+  // what one user was shown is not for a shared cache
+  if user.is_some() { server.add_header(done, "Cache-Control", "no-store") }
+  if key.is_empty() && user.is_some() && safe(method) {
+    match sessions.csrf(request, done) {
+      Some(token) => { server.add_header(done, "X-CSRFToken", token) }
+      None => {}
+    }
+  }
+  return move done
+}
+
+fn route(api: view Api, database: view db.Database, sessions: view auth.Auth, hub: view channels.Hub, user: view Option<auth.User>, method: view String, request: view server.Request) -> server.Response {
+  var rest = request.raw_path.slice(api.prefix.len(), request.raw_path.len())
+  if rest.ends_with("/") { rest = rest.slice(0, rest.len() - 1) }
+  if rest.is_empty() {
+    if !safe(method) { return method_not_allowed("GET, HEAD") }
+    return root(api, request)
+  }
+  if rest.eq("schema") {
+    if !safe(method) { return method_not_allowed("GET, HEAD") }
+    return answer(200, schema(database, api))
+  }
+  let parts = rest.split("/")
+  var at = -1
+  for i in 0..api.views.len() {
+    if api.views.at(i).name.eq(String.from(parts.at(0))) { at = i }
+  }
+  if at < 0 || parts.len() > 3 { return detail(404, "not found") }
+  let set = api.views.at(at)
+  var id = 0
+  var extra = String.new()
+  if parts.len() >= 2 {
+    id = digits(String.from(parts.at(1)))
+    if id <= 0 {
+      if parts.len() == 3 { return detail(404, "not found") }
+      extra = String.from(parts.at(1))
+    }
+  }
+  if parts.len() == 3 { extra = String.from(parts.at(2)) }
+
+  var allowed = permitted(set, user, method)
+  if !allowed { return refusal(user) }
+  let wait = throttled(set.limits, client_key(api, user, request))
+  if wait > 0 { return too_many(wait) }
+
+  if !extra.is_empty() {
+    var others = List<String>.new()
+    for i in 0..set.actions.len() {
+      let action = set.actions.at(i)
+      if !action.name.eq(extra) || action.detail != (id > 0) { continue }
+      if !action.method.eq(method) {
+        others.push(action.method.clone())
+        continue
+      }
+      if id > 0 && visible(database, set, user, id).is_none() { return detail(404, "not found") }
+      if id > 0 && !safe(method) {
+        let row = database.get(set.model, id)
+        match row {
+          Some(found) => { if !owns(set, user, found) { return refusal(user) } }
+          None => { return detail(404, "not found") }
+        }
+      }
+      let call = Call { database: database.handle(), hub: hub.handle(), user: user.clone(), id: id }
+      return action.run(call, request)
+    }
+    if others.is_empty() { return detail(404, "not found") }
+    return method_not_allowed(others.join(", "))
+  }
+
+  var data = if id == 0 { collection(database, hub, set, user, method, request) } else { single(database, hub, set, user, id, method, request) }
+  if !wants_page(request) { return move data }
+  if data.status == 204 { return server.response(200, "text/html; charset=utf-8", "<!doctype html><p>Deleted.</p>") }
+  return browse(api, database, sessions, set, user, id, request, move data)
+}

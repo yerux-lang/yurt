@@ -1,0 +1,415 @@
+import accounts
+import auth
+import autoadmin
+import channels
+import db
+import jobs
+import ratelimit
+import rest
+import tasks
+import testing
+import templates
+import yurt
+import std.fs
+import std.http.server
+import std.json
+import std.net
+import std.time
+import std.validation
+import std.websocket
+
+struct State {}
+
+fn library() -> db.Database {
+  var authors = List<db.Field>.new()
+  authors.push(db.text("name"))
+  var books = List<db.Field>.new()
+  books.push(db.text("title"))
+  books.push(db.integer("pages"))
+  books.push(db.reference("author", "author"))
+  books.push(db.boolean("lent"))
+  books.push(db.text("owner").optional())
+  var first = List<db.Op>.new()
+  first.push(db.Op.CreateModel(String.from("author"), move authors))
+  first.push(db.Op.CreateModel(String.from("book"), move books))
+  var plan = List<db.Migration>.new()
+  plan.push(accounts.migration())
+  plan.push(db.migration("library_0001", move first))
+  plan.push(rest.tokens_migration())
+  plan.push(jobs.migration())
+  let database = db.test_database()
+  database.migrate(plan).unwrap()
+  let _ = accounts.create_user(database, "ana", "correct horse", "").unwrap()
+  let _ = accounts.create_user(database, "luis", "battery staple", "").unwrap()
+  var author = List<(String, String)>.new()
+  author.push((String.from("name"), String.from("Ursula")))
+  let _ = database.insert("author", author).unwrap()
+  return move database
+}
+
+fn api() -> rest.Api {
+  var books = rest.viewset("books", "book")
+  books.allow(rest.Permission.IsAuthenticatedOrReadOnly)
+  books.nest("author", "name")
+  books.filter_by("author,pages,lent")
+  books.search("title")
+  books.ordering("pages,title", "title")
+  books.page(2, 10)
+  books.owned_by("owner")
+  books.broadcast("books")
+  books.check(|database, pairs, errors| {
+    for i in 0..pairs.len() {
+      if pairs.at(i).0.eq("title") && pairs.at(i).1.eq("untitled") { validation.add(errors, "title", "give it a name") }
+    }
+  })
+  books.action("lend", true, "POST", |call, request| {
+    var pairs = List<(String, String)>.new()
+    pairs.push((String.from("lent"), String.from("true")))
+    let _ = call.database.update("book", call.id, pairs)
+    return server.json(200, "{{\"lent\":true}}")
+  })
+  var site = rest.api("/api/", "Library")
+  site.register(move books)
+  return move site
+}
+
+fn site(database: db.Database) -> yurt.App<State> {
+  var sessions = auth.configure("0123456789abcdef0123456789abcdef", server.session_config()).unwrap()
+  var app = yurt.app(State {}, move sessions, templates.registry(), yurt.router<State>())
+  app.install(move database, accounts.roles(), autoadmin.site("Library"))
+  app.mount(api())
+  var feed = channels.consumer()
+  feed.on_connect(|connection| connection.join("books"))
+  feed.on_receive(|connection, message| {
+    if message.eq("ping") { connection.send("pong {connection.username()}") }
+  })
+  app.channel("/ws/books/", move feed)
+  return move app
+}
+
+fn token_request(client: mut testing.Client<State>, method: view String, target: view String, token: view String, body: view String) -> server.Response {
+  client.authorize(token)
+  return client.send(method, target, "application/json", body).unwrap()
+}
+
+test "serializers, permissions, validation and ownership" {
+  let database = library()
+  let ana = rest.create_token(database, "ana", "tests").unwrap()
+  let luis = rest.create_token(database, "luis", "tests").unwrap()
+  var client = testing.client(site(database.handle()))
+
+  let anonymous = client.send("POST", "/api/books/", "application/json", "{{}}").unwrap()
+  assert_eq(anonymous.status, 401)
+
+  let bad = token_request(client, "POST", "/api/books/", ana, "{{\"title\":\"\",\"pages\":\"many\",\"author\":9,\"colour\":1}}")
+  assert_eq(bad.status, 400)
+  assert(bad.body.contains("\"colour\":[\"unknown field\"]"))
+  let invalid = token_request(client, "POST", "/api/books/", ana, "{{\"title\":\"untitled\",\"pages\":3,\"author\":1}}")
+  assert(invalid.body.contains("give it a name"))
+
+  let made = token_request(client, "POST", "/api/books/", ana, "{{\"title\":\"Earthsea\",\"pages\":183,\"author\":1,\"owner\":\"luis\"}}")
+  assert_eq(made.status, 201)
+  assert(made.body.contains("\"author\":{{\"id\":1,\"name\":\"Ursula\"}}"))
+  assert(made.body.contains("\"owner\":\"ana\""))
+  assert(made.body.contains("\"lent\":false"))
+  let location = testing.header(made, "Location").unwrap_or(String.new())
+  assert(location == "/api/books/1/")
+
+  let others = token_request(client, "PATCH", "/api/books/1/", luis, "{{\"pages\":1}}")
+  assert_eq(others.status, 403)
+  let own = token_request(client, "PATCH", "/api/books/1/", ana, "{{\"pages\":200}}")
+  assert_eq(own.status, 200)
+  assert(own.body.contains("\"pages\":200") && own.body.contains("\"title\":\"Earthsea\""))
+  let half = token_request(client, "PUT", "/api/books/1/", ana, "{{\"pages\":200}}")
+  assert_eq(half.status, 400)
+
+  let lent = token_request(client, "POST", "/api/books/1/lend/", ana, "")
+  assert_eq(lent.status, 200)
+  let foreign = token_request(client, "POST", "/api/books/1/lend/", luis, "")
+  assert_eq(foreign.status, 403)
+  let wrong = token_request(client, "POST", "/api/books/", "nope", "{{}}")
+  assert_eq(wrong.status, 401)
+
+  let gone = token_request(client, "DELETE", "/api/books/1/", ana, "")
+  assert_eq(gone.status, 204)
+  let after = token_request(client, "GET", "/api/books/1/", ana, "")
+  assert_eq(after.status, 404)
+  assert_eq(rest.revoke_tokens(database, "ana"), 1)
+}
+
+test "filters, search, ordering and pages" {
+  let database = library()
+  let titles = ["Delta", "Alpha", "Charlie", "Bravo", "Echo"]
+  for i in 0..titles.len() {
+    var pairs = List<(String, String)>.new()
+    pairs.push((String.from("title"), String.from(titles[i])))
+    pairs.push((String.from("pages"), "{100 + i}"))
+    pairs.push((String.from("author"), String.from("1")))
+    let _ = database.insert("book", pairs).unwrap()
+  }
+  var client = testing.client(site(database.handle()))
+  let first = client.get("/api/books/").unwrap()
+  assert_eq(first.status, 200)
+  assert(first.body.contains("\"count\":5"))
+  assert(first.body.contains("\"next\":\"/api/books/?page=2\""))
+  assert(first.body.find("Alpha") < first.body.find("Bravo"))
+  assert(!first.body.contains("Charlie"))
+  let last = client.get("/api/books/?page=3").unwrap()
+  assert(last.body.contains("Echo") && last.body.contains("\"next\":null"))
+  assert_eq(client.get("/api/books/?page=4").unwrap().status, 404)
+  let many = client.get("/api/books/?pages__gte=102&ordering=-pages&page_size=10").unwrap()
+  assert(many.body.contains("\"count\":3"))
+  assert(many.body.find("Echo") < many.body.find("Charlie"))
+  let found = client.get("/api/books/?search=lph&owner=nobody").unwrap()
+  assert(found.body.contains("\"count\":1"))
+  let wrong = client.get("/api/books/?pages__gte=x&page_size=0&ordering=owner").unwrap()
+  assert(wrong.status == 200 || wrong.status == 400)
+}
+
+test "a signed-in browser needs the CSRF token, and may browse the API" {
+  let database = library()
+  var client = testing.client(site(database.handle()))
+  assert(client.login("ana", "correct horse").unwrap())
+  let refused = client.send("POST", "/api/books/", "application/json", "{{\"title\":\"A\",\"pages\":1,\"author\":1}}").unwrap()
+  assert_eq(refused.status, 403)
+  let page = client.get("/api/books/?format=api").unwrap()
+  assert_eq(page.status, 200)
+  assert(page.body.contains("<h2>Create</h2>"))
+  let token = testing.csrf_token(page).unwrap()
+  let made = client.post("/api/books/?format=api", "csrf_token={token}&title=A&pages=1&author=1&lent=false").unwrap()
+  assert_eq(made.status, 201)
+  let changed = client.post("/api/books/1/?format=api", "csrf_token={token}&_method=PATCH&pages=7").unwrap()
+  assert(changed.body.contains("&#34;pages&#34;: 7"))
+  let listed = client.get("/api/books/").unwrap()
+  let header = testing.header(listed, "X-CSRFToken").unwrap_or(String.new())
+  assert(header == token)
+}
+
+test "the API describes itself and throttles" {
+  let database = library()
+  var client = testing.client(site(database.handle()))
+  let root = client.get("/api/").unwrap()
+  assert(root.body.contains("\"books\":\"/api/books/\""))
+  let schema = client.get("/api/schema/").unwrap()
+  assert(schema.body.contains("\"openapi\":\"3.0.3\""))
+  assert(schema.body.contains("/api/books/{{id}}/lend/"))
+  assert(json.parse(schema.body).is_ok())
+
+  var limited = rest.api("/api/", "Library")
+  var authors = rest.viewset("authors", "author")
+  authors.allow(rest.Permission.AllowAny)
+  authors.reads_only()
+  limited.register(move authors)
+  limited.throttle(ratelimit.limiter(2, 60000))
+  var sessions = auth.configure("0123456789abcdef0123456789abcdef", server.session_config()).unwrap()
+  var app = yurt.app(State {}, move sessions, templates.registry(), yurt.router<State>())
+  app.use_database(database.handle())
+  app.mount(move limited)
+  var other = testing.client(move app)
+  assert_eq(other.get("/api/authors/").unwrap().status, 200)
+  assert_eq(other.post("/api/authors/", "name=x").unwrap().status, 405)
+  let refused = other.get("/api/authors/").unwrap()
+  assert_eq(refused.status, 429)
+  assert(testing.header(refused, "Retry-After").is_some())
+}
+
+fn text_of(got: websocket.Received) -> String {
+  match move got {
+    Text(message) => { return move message }
+    Closed(code) => { return "closed {code}" }
+    _ => { return String.from("nothing") }
+  }
+}
+
+// one request on its own connection: the whole answer
+fn exchange(port: Int, raw: view String) -> String {
+  var stream = net.connect(net.address("127.0.0.1", port).unwrap()).unwrap()
+  let _ = net.set_read_timeout(stream, 3000)
+  let _ = net.write(stream, raw)
+  var got = String.new()
+  while got.len() < 100000 {
+    match net.read(stream, 4096) {
+      Ok(chunk) => {
+        if chunk.is_empty() { break }
+        got.push_str(chunk)
+      }
+      Err(_) => { break }
+    }
+  }
+  return move got
+}
+
+fn between(text: view String, start: view String, end: view String) -> String {
+  let at = text.find(start)
+  if at < 0 { return String.new() }
+  let rest = text.slice(at + start.len(), text.len())
+  let stop = rest.find(end)
+  if stop < 0 { return String.new() }
+  return rest.slice(0, stop)
+}
+
+fn get_page(port: Int, path: view String, cookie: view String) -> String {
+  return exchange(port, "GET {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+}
+
+fn post_body(port: Int, path: view String, headers: view String, body: view String) -> String {
+  return exchange(port, "POST {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}")
+}
+
+fn attempt(port: Int, headers: view List<String>) -> String {
+  match websocket.connect(net.address("127.0.0.1", port).unwrap(), "/ws/books/", headers, 3000) {
+    Ok(_) => { return String.from("accepted") }
+    Err(problem) => { return move problem }
+  }
+}
+
+// signs in over HTTP, listens on the socket and creates a book through the API
+fn visitor(port: Int, stop: server.Stop) -> List<String> {
+  var out = List<String>.new()
+  var headers = List<String>.new()
+  out.push(attempt(port, headers))
+
+  let form = get_page(port, "/accounts/login/", "")
+  let before = between(form, "Set-Cookie: ", ";")
+  let token = between(form, "name=\"csrf_token\" value=\"", "\"")
+  let signed = post_body(port, "/accounts/login/", "Cookie: {before}\r\nContent-Type: application/x-www-form-urlencoded\r\n", "csrf_token={token}&username=ana&password=correct+horse")
+  var cookie = between(signed, "Set-Cookie: ", ";")
+  headers.push("Cookie: {cookie}")
+  let listed = get_page(port, "/api/books/", cookie)
+  let csrf = between(listed, "X-CSRFToken: ", "\r\n")
+
+  var foreign = headers.clone()
+  foreign.push(String.from("Origin: http://evil.example"))
+  out.push(attempt(port, foreign))
+
+  match websocket.connect(net.address("127.0.0.1", port).unwrap(), "/ws/books/", headers, 3000) {
+    Ok(found) => {
+      var socket = move found
+      let _ = socket.send_text("ping")
+      out.push(text_of(socket.receive(3000)))
+      let made = post_body(port, "/api/books/", "Cookie: {cookie}\r\nX-CSRFToken: {csrf}\r\nContent-Type: application/json\r\n", "{{\"title\":\"Live\",\"pages\":1,\"author\":1}}")
+      out.push(between(made, "HTTP/1.1 ", "\r\n"))
+      out.push(text_of(socket.receive(3000)))
+      socket.close(1000, "done")
+    }
+    Err(problem) => { out.push(move problem) }
+  }
+  stop.request()
+  return move out
+}
+
+test "live notifications over a real WebSocket" {
+  let listening = net.listen(net.address("127.0.0.1", 0).unwrap()).unwrap()
+  let port = net.listener_local_addr(listening).unwrap().port
+  let stop = server.stop_handle()
+  var config = server.config()
+  config.workers = 4
+  var report = List<String>.new()
+  scope {
+    let handle = stop.share()
+    let running = spawn move || visitor(port, move handle)
+    let _ = server.serve(listening, Shared.new(site(library())), config, stop)
+    match running.join() {
+      Ok(lines) => { report = move lines }
+      Err(_) => {}
+    }
+  }
+  assert_eq(report.len(), 5)
+  let anonymous = report.at(0).clone()
+  assert(anonymous.contains("403"))
+  let foreign = report.at(1).clone()
+  assert(foreign.contains("403"))
+  let pong = report.at(2).clone()
+  assert(pong == "pong ana")
+  let status = report.at(3).clone()
+  assert(status == "201 Created")
+  let news = report.at(4).clone()
+  assert(news.contains("\"event\":\"created\"") && news.contains("\"title\":\"Live\""))
+}
+
+test "a socket gets the messages of its groups" {
+  let hub = channels.hub()
+  var groups = List<String>.new()
+  groups.push(String.from("books"))
+  let first = hub.enter(groups)
+  assert_eq(hub.publish("books", "one"), 1)
+  assert_eq(hub.publish("others", "two"), 0)
+  for i in 0..150 { let _ = hub.publish("books", "{i}") }
+  let waiting = hub.take(first)
+  assert_eq(waiting.len(), 100)
+  let newest = waiting.at(99).clone()
+  assert(newest == "149")
+  hub.leave(first)
+  assert_eq(hub.connections(), 0)
+}
+
+fn queue_and_die(path: view String) {
+  var plan = List<db.Migration>.new()
+  plan.push(jobs.migration())
+  let database = db.open(path).unwrap()
+  database.migrate(plan).unwrap()
+  var queue = jobs.queue(database)
+  let _ = queue.enqueue("greet", "ana").unwrap()
+  let _ = queue.enqueue("break", "x").unwrap()
+  let _ = queue.enqueue_in("greet", "later", 60000).unwrap()
+  // claimed and never finished, as when the process dies
+  let _ = queue.claim().unwrap()
+}
+
+test "persistent jobs run, retry and survive a restart" {
+  let path = "/tmp/yurt-jobs-test.db"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.wal")
+  queue_and_die(path)
+  let database = db.open(path).unwrap()
+  var queue = jobs.queue(database)
+  queue.limit_attempts(2)
+  queue.retry_after(1)
+  assert_eq(queue.pending(), 2)
+  assert_eq(queue.run_due(Greeter {}), 1)
+  time.sleep_ms(20)
+  assert_eq(queue.run_due(Greeter {}), 1)
+  let failed = queue.failed()
+  assert_eq(failed.len(), 1)
+  let problem = failed.at(0).text("problem")
+  assert(problem == "cannot break x")
+  assert(queue.retry(failed.at(0).id))
+  assert_eq(queue.pending(), 2)
+  // the lease of the abandoned task is over
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("run_at"), String.from("0")))
+  let _ = database.update("job", 1, pairs)
+  assert_eq(queue.run_due(Greeter {}), 2)
+  let left = database.count("job")
+  assert_eq(left, 2)
+}
+
+struct Greeter {}
+
+impl tasks.Worker for Greeter {
+  fn perform(view self, task: view tasks.Task) -> Result<Bool, String> {
+    if task.name.eq("break") { return Err("cannot break {task.payload}") }
+    return Ok(true)
+  }
+}
+
+test "account models are for a global administrator only" {
+  let database = library()
+  let _ = accounts.create_user(database, "root", "correct root", "superuser").unwrap()
+  let ana = rest.create_token(database, "ana", "").unwrap()
+  let root = rest.create_token(database, "root", "").unwrap()
+  var accounts_api = rest.api("/api/", "Accounts")
+  accounts_api.register(rest.viewset("users", "users"))
+  var sessions = auth.configure("0123456789abcdef0123456789abcdef", server.session_config()).unwrap()
+  var app = yurt.app(State {}, move sessions, templates.registry(), yurt.router<State>())
+  app.use_database(database.handle())
+  app.mount(move accounts_api)
+  var client = testing.client(move app)
+  assert_eq(token_request(client, "PATCH", "/api/users/1/", ana, "{{\"roles\":\"superuser\"}}").status, 403)
+  assert_eq(token_request(client, "GET", "/api/users/", ana, "").status, 403)
+  let listed = token_request(client, "GET", "/api/users/", root, "")
+  assert_eq(listed.status, 200)
+  assert(!listed.body.contains("password"))
+  let cache = testing.header(listed, "Cache-Control").unwrap_or(String.new())
+  assert(cache == "no-store")
+}

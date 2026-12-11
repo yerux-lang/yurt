@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0
+
+Needs Yerux 2.1.0 or newer (WebSocket, servers that sleep while idle).
+
+- `rest`: a REST API over the models. Viewsets with serializers (read-only, write-only and nested fields),
+  permissions, row ownership, filters, search, ordering, page and cursor pagination, throttling, extra actions,
+  API tokens, OpenAPI at `schema/` and a browsable HTML view.
+- `channels`: WebSocket consumers and groups; `app.channel(path, consumer)`, `services.channels.publish`.
+- `jobs`: a task queue kept in the database, with retries and leases.
+- `app.mount(api)`, `app.use_database(database)`, `app.limit_connections(n)`; `client.authorize(token)` in tests.
+- `auth.User` is `Clone`.
+- Example `helpdesk`.
+
 ## 0.7.1
 
 - Require global administration for account and group models in generated admin routes, charts and listings.

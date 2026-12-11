@@ -1,0 +1,75 @@
+// `yerux run src/main.yx -- serve DB PORT`; with no arguments, a tour of the API without a network.
+import helpdesk
+import yurt
+import yurt.accounts
+import yurt.db
+import yurt.jobs
+import yurt.rest
+import yurt.testing
+import std.env
+import std.validation
+
+fn serve(path: view String, port: Int) -> Int {
+  let database = match db.open(path) {
+    Ok(value) => { move value }
+    Err(problem) => { print(problem); return 1 }
+  }
+  let key = match env.get("HELPDESK_SESSION_KEY") {
+    Some(value) => { move value }
+    None => { print("set HELPDESK_SESSION_KEY to a secret of at least 32 bytes"); return 2 }
+  }
+  let handle = database.handle()
+  match helpdesk.application(move database, key) {
+    Ok(app) => {
+      let queue = jobs.queue(handle)
+      let worker = helpdesk.notifier(handle, app.services.channels)
+      var status = 0
+      scope {
+        let mine = queue.handle()
+        spawn move || mine.run(worker)
+        status = yurt.serve(move app, port)
+        queue.stop()
+      }
+      return status
+    }
+    Err(problem) => { print(problem); return 1 }
+  }
+}
+
+fn tour() -> Int {
+  let database = db.test_database()
+  let app = match helpdesk.application(database.handle(), "tour only; not a deployed session secret") {
+    Ok(value) => { move value }
+    Err(problem) => { print(problem); return 1 }
+  }
+  let _ = accounts.create_user(database, "ana", "correct horse", "").unwrap()
+  let token = rest.create_token(database, "ana", "tour").unwrap()
+  let worker = helpdesk.notifier(database, app.services.channels)
+  var client = testing.client(move app)
+  client.authorize(token)
+  let made = client.send("POST", "/api/tickets/", "application/json", "{{\"title\":\"The printer is on fire\"}}").unwrap()
+  print("{made.status} {made.body}")
+  let closed = client.send("POST", "/api/tickets/1/close/", "application/json", "").unwrap()
+  print("{closed.status} {closed.body}")
+  let queue = jobs.queue(database)
+  print("jobs run: {queue.run_due(worker)}")
+  let listed = client.get("/api/tickets/?state=closed").unwrap()
+  print(listed.body)
+  return 0
+}
+
+fn run() -> Int {
+  let args = env.args()
+  var port = 0
+  if args.len() == 4 && args.at(1).eq("serve") && args.at(3).parse_int(port) && port > 0 && port <= 65535 {
+    return serve(args.at(2), port)
+  }
+  if args.len() == 1 { return tour() }
+  print("usage: yerux run src/main.yx [-- serve DB PORT]")
+  return 2
+}
+
+fn main() {
+  let status = run()
+  if status != 0 { env.exit(status) }
+}

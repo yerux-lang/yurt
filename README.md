@@ -4,7 +4,7 @@ A small Django-style web toolkit over `std.http.server`: models with versioned m
 
 ## Install and take the tour
 
-Install Yerux 2.0.0 or newer, which has `shared fn`. Add the package as a path dependency:
+Install Yerux 2.1.0 or newer. Add the package as a path dependency:
 
 ```toml
 [dependencies]
@@ -13,7 +13,8 @@ yurt = { path = "../yurt" }
 
 Start with [Hello](examples/hello/README.md) for named routes, then [Catalogue](examples/catalogue/README.md)
 for a model-backed JSON view and [Polls](examples/polls/README.md) for voting, permissions and administration. [Library](examples/library/README.md)
-shows models, migrations, accounts and the generated admin.
+shows models, migrations, accounts and the generated admin. [Help desk](examples/helpdesk/README.md) shows the
+REST API, live notifications and background jobs.
 
 ### Polls
 
@@ -298,10 +299,81 @@ links are never served or collected.
 | `yurt.forms` | `model_form(database, model, include, current, errors, token, action)` and `secure_upload`. |
 | `database.on` | Hooks around saves and deletes. A pre hook returns `Some(reason)` to refuse and must not write; hooks capture nothing and reach the data through `event.database`. |
 
-The server in Yerux 2.0.0 uses CPU while idle; this is fixed in the language after 2.0.0. Run test servers under
-`timeout`.
-
 The [shop](examples/shop/README.md) example uses all of these.
+
+## REST API
+
+```yerux
+var posts = rest.viewset("posts", "post")
+posts.allow(rest.Permission.IsAuthenticatedOrReadOnly)
+posts.nest("author", "name")                     // {"author": {"id": 1, "name": "Ana"}}
+posts.read_only("created")
+posts.filter_by("state,author")                  // ?state=open, ?author=3
+posts.search("title,body")                       // ?search=two words
+posts.ordering("created,title", "-created")      // ?ordering=title
+posts.page(20, 100)                              // ?page=2&page_size=50; or posts.cursor()
+posts.owned_by("owner")                          // only the owner changes a row; private_to also hides it
+posts.throttle(ratelimit.limiter(60, 60000))
+posts.broadcast("posts")                         // tell a channel group of every change
+posts.action("publish", true, "POST", publish)   // posts/<id>/publish/
+
+var api = rest.api("/api/", "Blog")
+api.register(move posts)
+app.mount(move api)
+```
+
+- `/api/posts/` lists (GET) and creates (POST); `/api/posts/<id>/` reads, replaces (PUT), changes (PATCH) and
+  deletes. Bodies are JSON or forms. Errors are `{"detail": ...}` or, for validation, `{"field": [...]}`.
+- Permissions: `AllowAny`, `IsAuthenticatedOrReadOnly`, `IsAuthenticated` (the default), `ModelPermissions`
+  ("post.add", ...) and `Has("name")`. A user with "<model>.manage" acts on rows of others.
+- A viewset over "users", "group" or "api_token" answers only a global administrator ("*"), whatever it
+  allows: writing them changes what accounts may do.
+- Passwords are never serialized, filtered or sorted by. Filters, search and ordering only touch the fields
+  you name.
+- Authentication: the session of the site, or `Authorization: Token <key>` (add `rest.tokens_migration()`, then
+  `rest.create_token`). A signed-in session needs the CSRF token to change anything: it comes in the
+  `X-CSRFToken` header of every GET and goes back in the same header. Tokens need no CSRF.
+- A browser (or `?format=api`) sees each endpoint as a page with forms; `/api/schema/` is the OpenAPI 3
+  document.
+- Anonymous visitors share one throttle count: Yerux does not give the peer address. Behind a proxy,
+  `api.trust_proxy("x-forwarded-for")` counts them one by one.
+
+## Live notifications
+
+```yerux
+var feed = channels.consumer()                   // signed-in users; each is in the group "user:<name>"
+feed.on_connect(|connection| connection.join("news"))
+feed.on_receive(|connection, message| connection.publish("news", message))
+app.channel("/ws/news/", move feed)
+// anywhere with the services: a view, an action, a worker
+services.channels.publish("user:ana", "your report is ready")
+```
+
+Handshakes from other sites are refused. The hub lives in one process. Each open connection occupies a worker
+thread; `yurt.serve` starts `app.limit_connections(n)` (32) threads for them besides the HTTP ones, and further
+connections get 503. A slow reader keeps its newest 100 messages. Permissions are checked when the connection
+opens.
+
+## Background jobs
+
+`jobs` keeps the queue in the database, so tasks survive a restart (`tasks` is the in-memory queue).
+
+```yerux
+plan.push(jobs.migration())
+var queue = jobs.queue(database)
+queue.enqueue("welcome", "{user_id}").unwrap()
+queue.enqueue_in("digest", "", 3600000).unwrap()
+scope {
+  let mine = queue.handle()
+  spawn move || mine.run(worker)                 // worker: a tasks.Worker
+  // ... serve ...
+  queue.stop()
+}
+```
+
+A failed task is retried after 1 s, 2 s, 4 s, ... up to 5 attempts and then kept with its reason (`failed()`,
+`retry(id)`). A task whose process died runs again when its lease (5 minutes) ends, so make the work safe to
+repeat. One process at a time uses a database.
 
 ## Coverage against Django
 
@@ -316,7 +388,9 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Commands | migrate, makemigrations, showmigrations, createsuperuser, dumpdata, loaddata, flush, collectstatic | startproject, startapp, shell, runserver, test, check, custom commands |
 | Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |
 | Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |
-| Tasks | in-memory queue, delays, retries | persistent queue, results, scheduling |
+| Tasks | in-memory and persistent queues, delays, retries, leases | results, scheduling |
+| REST (DRF) | serializers, viewsets, router, filters, search, ordering, page and cursor pagination, permissions, ownership, throttling, tokens, OpenAPI, browsable pages | custom serializer fields, nested writes, versioning, renderers |
+| Channels | WebSocket consumers, groups, publishing from views | several processes (channel layers), binary messages |
 | Cache | local memory with TTL | file, database and remote backends, per-view caching |
 | i18n | catalogues, plurals, negotiation | message extraction, template tags, localised formats, time zones |
 | Other contrib | pagination, messages, static files with hashed names, media served by a view | sitemaps, syndication, humanize, logging |

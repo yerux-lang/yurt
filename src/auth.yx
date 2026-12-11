@@ -6,6 +6,8 @@ pub struct Auth { sessions: server.SessionStore, csrf_key: String }
 
 pub struct User { name: String, permissions: List<String> }
 
+derive Clone for User
+
 pub fn configure(key: view String, settings: view server.SessionConfig) -> Result<Auth, String> {
   let sessions = server.session_store(key, settings)?
   return Ok(Auth { sessions: move sessions, csrf_key: hash.hmac_sha256(key, "yerux-yurt-csrf") })

@@ -1,0 +1,128 @@
+// A help desk: a REST API over tickets, live notifications over WebSocket and a persistent job queue.
+import yurt
+import yurt.accounts
+import yurt.auth
+import yurt.autoadmin
+import yurt.channels
+import yurt.db
+import yurt.jobs
+import yurt.ratelimit
+import yurt.rest
+import yurt.tasks
+import yurt.templates
+import std.http.server
+import std.validation
+
+struct Desk {}
+
+pub fn plan() -> List<db.Migration> {
+  var states = List<String>.new()
+  states.push(String.from("open"))
+  states.push(String.from("closed"))
+  var ticket = List<db.Field>.new()
+  ticket.push(db.text("title").limit(100))
+  ticket.push(db.long_text("body").optional())
+  ticket.push(db.choice("state", move states).with_default("open").indexed())
+  ticket.push(db.text("author").optional().indexed())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("ticket"), move ticket))
+  var plan = List<db.Migration>.new()
+  plan.push(accounts.migration())
+  plan.push(db.migration("helpdesk_0001_tickets", move ops))
+  plan.push(rest.tokens_migration())
+  plan.push(jobs.migration())
+  return move plan
+}
+
+pub fn roles() -> accounts.Roles {
+  var roles = accounts.roles()
+  var agent = List<String>.new()
+  agent.push(String.from("ticket.*"))
+  roles.define("agent", move agent)
+  return move roles
+}
+
+pub fn api() -> rest.Api {
+  var tickets = rest.viewset("tickets", "ticket")
+  // users see and change their own tickets; agents ("ticket.*") all of them
+  tickets.private_to("author")
+  tickets.filter_by("state,author")
+  tickets.search("title,body")
+  tickets.ordering("id,title", "-id")
+  tickets.cursor()
+  // the owner's browser tabs hear of every change
+  tickets.broadcast("owner")
+  tickets.broadcast("agents")
+  tickets.check(|database, pairs, errors| {
+    for i in 0..pairs.len() {
+      if pairs.at(i).0.eq("title") && pairs.at(i).1.trim().len() < 3 { validation.add(errors, "title", "too short") }
+    }
+  })
+  tickets.action("close", true, "POST", |call, request| {
+    var pairs = List<(String, String)>.new()
+    pairs.push((String.from("state"), String.from("closed")))
+    match call.database.update("ticket", call.id, pairs) {
+      Ok(_) => {}
+      Err(problems) => { return server.text(409, validation.display(problems)) }
+    }
+    // the notification is sent later by the worker, even after a restart
+    let queued = jobs.queue(call.database).enqueue("closed", "{call.id}")
+    if queued.is_err() { return server.text(503, "could not queue the notice") }
+    return server.json(200, "{{\"state\":\"closed\"}}")
+  })
+  var site = rest.api("/api/", "Help desk")
+  site.throttle(ratelimit.limiter(120, 60000))
+  site.register(move tickets)
+  return move site
+}
+
+/// Tells the author's connections that a ticket was closed.
+pub struct Notifier { database: db.Database, hub: channels.Hub }
+
+pub fn notifier(database: view db.Database, hub: view channels.Hub) -> Notifier {
+  return Notifier { database: database.handle(), hub: hub.handle() }
+}
+
+impl tasks.Worker for Notifier {
+  fn perform(view self, task: view tasks.Task) -> Result<Bool, String> {
+    var id = 0
+    if !task.payload.parse_int(id) { return Err("not a ticket id") }
+    let ticket = match self.database.get("ticket", id) {
+      Some(found) => { move found }
+      // deleted meanwhile: nothing to say
+      None => { return Ok(true) }
+    }
+    let author = ticket.text("author")
+    let _ = self.hub.publish("user:{author}", "ticket {id} was closed")
+    return Ok(true)
+  }
+}
+
+fn columns(names: view String) -> List<String> {
+  var out = List<String>.new()
+  let parts = names.split(" ")
+  for i in 0..parts.len() { out.push(String.from(parts.at(i))) }
+  return move out
+}
+
+pub fn application(database: db.Database, key: view String) -> Result<yurt.App<Desk>, String> {
+  database.migrate(plan())?
+  var sessions = auth.configure(key, server.session_config())?
+  var app = yurt.app(Desk {}, move sessions, templates.registry(), yurt.router<Desk>())
+  var admin = autoadmin.site("Help desk")
+  admin.register("ticket", columns("title state author"))
+  admin.register("job", columns("name state problem"))
+  app.install(move database, roles(), move admin)
+  app.mount(api())
+
+  // ws://host/ws/tickets/: each user hears of their tickets, agents of every ticket
+  var feed = channels.consumer()
+  feed.on_connect(|connection| {
+    match connection.user {
+      Some(account) => { if auth.allows(account.permissions, "ticket.view") { connection.join("agents") } }
+      None => {}
+    }
+  })
+  app.channel("/ws/tickets/", move feed)
+  return Ok(move app)
+}

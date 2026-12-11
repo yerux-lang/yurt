@@ -1,0 +1,46 @@
+import helpdesk
+import yurt.accounts
+import yurt.db
+import yurt.jobs
+import yurt.rest
+import yurt.testing
+
+test "a ticket is seen by its author and the agents, and closing it queues a notice" {
+  let database = db.test_database()
+  let app = helpdesk.application(database.handle(), "0123456789abcdef0123456789abcdef").unwrap()
+  let _ = accounts.create_user(database, "ana", "correct horse", "").unwrap()
+  let _ = accounts.create_user(database, "luis", "battery staple", "").unwrap()
+  let _ = accounts.create_user(database, "marta", "staple correct", "agent").unwrap()
+  let ana = rest.create_token(database, "ana", "").unwrap()
+  let luis = rest.create_token(database, "luis", "").unwrap()
+  let marta = rest.create_token(database, "marta", "").unwrap()
+  let hub = app.services.channels.handle()
+  var groups = List<String>.new()
+  groups.push(String.from("user:ana"))
+  let listener = hub.enter(groups)
+  let worker = helpdesk.notifier(database, hub)
+  var client = testing.client(move app)
+
+  client.authorize(ana)
+  let short = client.send("POST", "/api/tickets/", "application/json", "{{\"title\":\"no\"}}").unwrap()
+  assert_eq(short.status, 400)
+  let made = client.send("POST", "/api/tickets/", "application/json", "{{\"title\":\"No network\"}}").unwrap()
+  assert_eq(made.status, 201)
+  assert_eq(hub.take(listener).len(), 1)
+
+  client.authorize(luis)
+  assert_eq(client.get("/api/tickets/1/").unwrap().status, 404)
+  let nothing = client.get("/api/tickets/").unwrap()
+  assert(nothing.body.contains("\"results\":[]"))
+
+  client.authorize(marta)
+  let all = client.get("/api/tickets/?search=network").unwrap()
+  assert(all.body.contains("No network"))
+  assert_eq(client.send("POST", "/api/tickets/1/close/", "application/json", "").unwrap().status, 200)
+  let queue = jobs.queue(database)
+  assert_eq(queue.run_due(worker), 1)
+  let news = hub.take(listener)
+  assert_eq(news.len(), 1)
+  let notice = news.at(0).clone()
+  assert(notice == "ticket 1 was closed")
+}

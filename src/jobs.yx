@@ -1,0 +1,182 @@
+// A task queue kept in the database: tasks survive a restart, run on worker threads, are retried with a growing
+// delay and, when they keep failing, stay there with the reason. Delivery is "at least once": a task whose worker
+// died is run again when its lease is over, so make the work safe to repeat.
+import std.time
+import std.validation
+import db
+import tasks
+
+/// The model "job". Add it to the migration plan.
+pub fn migration() -> db.Migration {
+  var states = List<String>.new()
+  states.push(String.from("queued"))
+  states.push(String.from("running"))
+  states.push(String.from("failed"))
+  var fields = List<db.Field>.new()
+  fields.push(db.text("name").limit(100))
+  fields.push(db.long_text("payload").optional())
+  fields.push(db.choice("state", move states).indexed())
+  // wall clock, in milliseconds: when it may run, or when the lease of a running one is over
+  fields.push(db.integer("run_at").ordered_index())
+  fields.push(db.integer("attempts"))
+  fields.push(db.long_text("problem").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("job"), move fields))
+  return db.migration("jobs_0001_queue", move ops)
+}
+
+pub struct Jobs {
+  database: db.Database,
+  /// held while a task is picked, so two threads never take the same one
+  gate: Shared<Atomic<Bool>>,
+  attempts: Int,
+  retry_ms: Int,
+  lease_ms: Int,
+  stopped: Shared<Atomic<Bool>>,
+}
+
+/// A queue on `database` (migrate it with `migration()`): 5 attempts, a first retry after 1 s (then 2, 4, ...),
+/// and a lease of 5 minutes. All handles of one queue must come from `handle()`.
+pub fn queue(database: view db.Database) -> Jobs {
+  return Jobs {
+    database: database.handle(), gate: Shared.new(Atomic<Bool>.new(false)), attempts: 5, retry_ms: 1000, lease_ms: 300000,
+    stopped: Shared.new(Atomic<Bool>.new(false)),
+  }
+}
+
+fn pair(name: view String, value: view String) -> (String, String) { return (name.clone(), value.clone()) }
+
+// the id of the due task that has waited longest, 0 when there is none
+fn due(database: view db.Database, state: view String, now: Int) -> Int {
+  let found = database.query("job").filter("state", state).filter("run_at__lte", "{now}").order_by("run_at").first()
+  match found {
+    Ok(row) => {
+      match row {
+        Some(job) => { return job.id }
+        None => { return 0 }
+      }
+    }
+    Err(_) => { return 0 }
+  }
+}
+
+impl Jobs {
+  fn handle(view self) -> Jobs {
+    return Jobs {
+      database: self.database.handle(), gate: self.gate.clone(), attempts: self.attempts, retry_ms: self.retry_ms,
+      lease_ms: self.lease_ms, stopped: self.stopped.clone(),
+    }
+  }
+
+  /// How often a task is tried before it is kept as failed.
+  fn limit_attempts(mut self, most: Int) { self.attempts = most }
+
+  /// The delay before the first retry; it doubles each time.
+  fn retry_after(mut self, ms: Int) { self.retry_ms = ms }
+
+  /// How long a task may run before another worker takes it over.
+  fn lease(mut self, ms: Int) { self.lease_ms = ms }
+
+  fn enqueue(view self, name: view String, payload: view String) -> Result<Int, String> {
+    return self.enqueue_in(name, payload, 0)
+  }
+
+  /// Run no sooner than `delay_ms` from now. Returns the id of the task.
+  fn enqueue_in(view self, name: view String, payload: view String, delay_ms: Int) -> Result<Int, String> {
+    var pairs = List<(String, String)>.new()
+    pairs.push(pair("name", name))
+    pairs.push(pair("payload", payload))
+    pairs.push(pair("state", "queued"))
+    let at = time.unix_millis() + delay_ms
+    pairs.push(pair("run_at", "{at}"))
+    pairs.push(pair("attempts", "0"))
+    match self.database.insert("job", pairs) {
+      Ok(id) => { return Ok(id) }
+      Err(problems) => { return Err(validation.display(problems)) }
+    }
+  }
+
+  /// Take the next due task and mark it as running.
+  fn claim(view self) -> Option<tasks.Task> {
+    while !self.gate.get().compare_swap(false, true) { time.sleep_ms(1) }
+    defer self.gate.get().store(false)
+    let now = time.unix_millis()
+    var id = due(self.database, "queued", now)
+    if id == 0 { id = due(self.database, "running", now) }
+    if id == 0 { return None }
+    let row = self.database.get("job", id)?
+    let attempts = row.int("attempts")
+    var pairs = List<(String, String)>.new()
+    pairs.push(pair("state", "running"))
+    pairs.push(pair("run_at", "{now + self.lease_ms}"))
+    pairs.push(pair("attempts", "{attempts + 1}"))
+    if self.database.update("job", id, pairs).is_err() { return None }
+    return Some(tasks.Task { id: id, name: row.text("name"), payload: row.text("payload"), run_at_ms: row.int("run_at"), attempts: attempts })
+  }
+
+  /// A claimed task is done: remove it.
+  fn complete(view self, id: Int) { let _ = self.database.delete("job", id) }
+
+  /// A claimed task failed: queue it again, or keep it as failed after the last attempt.
+  fn fail(view self, id: Int, problem: view String) {
+    let row = match self.database.get("job", id) {
+      Some(found) => { move found }
+      None => { return }
+    }
+    let tried = row.int("attempts")
+    var delay = self.retry_ms
+    for i in 1..tried {
+      if delay >= 3600000 { break }
+      delay = delay * 2
+    }
+    let state = if tried < self.attempts { "queued" } else { "failed" }
+    var pairs = List<(String, String)>.new()
+    pairs.push(pair("state", state))
+    pairs.push(pair("run_at", "{time.unix_millis() + delay}"))
+    var reason = problem.clone()
+    if reason.len() > 2000 { reason = String.from("(problem too long to keep)") }
+    pairs.push(pair("problem", reason))
+    let _ = self.database.update("job", id, pairs)
+  }
+
+  /// Run the tasks that are due, at most 1000, and return how many ran. It can be called from several threads.
+  fn run_due<W: tasks.Worker>(view self, worker: view W) -> Int {
+    var ran = 0
+    while ran < 1000 && !self.stopped.get().load() {
+      let task = match self.claim() {
+        Some(found) => { move found }
+        None => { break }
+      }
+      match worker.perform(task) {
+        Ok(_) => { self.complete(task.id) }
+        Err(problem) => { self.fail(task.id, problem) }
+      }
+      ran = ran + 1
+    }
+    return ran
+  }
+
+  /// The worker loop: sleeps while there is nothing due, until `stop`. Start it with `spawn` in a `scope`.
+  fn run<W: tasks.Worker>(view self, worker: view W) {
+    while !self.stopped.get().load() {
+      if self.run_due(worker) == 0 { time.sleep_ms(100) }
+    }
+  }
+
+  fn stop(view self) { self.stopped.get().store(true) }
+
+  /// Tasks that have not run yet.
+  fn pending(view self) -> Int { return self.database.query("job").filter("state", "queued").count() }
+
+  /// The rows of the tasks given up on, with their "problem".
+  fn failed(view self) -> List<db.Row> { return self.database.filter("job", "state", "failed") }
+
+  /// Queue a failed task again, from the first attempt.
+  fn retry(view self, id: Int) -> Bool {
+    var pairs = List<(String, String)>.new()
+    pairs.push(pair("state", "queued"))
+    pairs.push(pair("run_at", "{time.unix_millis()}"))
+    pairs.push(pair("attempts", "0"))
+    return self.database.update("job", id, pairs).is_ok()
+  }
+}

@@ -26,5 +26,10 @@ application owns its business authorization and any access to shared storage.
 - Serve static assets from read-only directories. Use private upload storage, size limits and an
   application policy for serving user content. Operator input and storage files, including collection
   manifests, the database and its journal, must be trusted.
+- REST viewsets default to signed-in users, who then see and change every row unless the viewset sets
+  ownership or a narrower permission. Account and token models require a global administrator. Name the
+  filter, search and ordering fields yourself.
+- WebSocket handshakes from other origins are refused and permissions are checked when the connection opens,
+  not again later.
 - Request framing, body limits and deadlines come from `std.http.server`. JSON API handlers must
   validate input schemas and enforce field-level authorization.

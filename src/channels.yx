@@ -1,0 +1,232 @@
+// Live connections over WebSocket in the manner of Django Channels: a consumer answers one path, connections
+// join groups, and anything holding the hub (a view, the REST layer, a task worker) publishes to a group.
+//
+// The hub lives in the memory of one process. Each open connection occupies one worker thread of the server.
+import std.http.server
+import std.websocket
+import auth
+import db
+
+struct Member { id: Int, groups: List<String>, mailbox: List<String> }
+
+struct State { members: List<Member>, next: Int }
+
+pub struct Hub { state: Shared<Locked<State>>, backlog: Int }
+
+/// A hub with no connections. A connection that reads too slowly keeps its newest 100 messages.
+pub fn hub() -> Hub {
+  return Hub { state: Shared.new(Locked.new(State { members: List<Member>.new(), next: 1 })), backlog: 100 }
+}
+
+fn position(state: view State, id: Int) -> Int {
+  for i in 0..state.members.len() {
+    if state.members.at(i).id == id { return i }
+  }
+  return -1
+}
+
+fn deliver(member: mut Member, message: view String, backlog: Int) {
+  member.mailbox.push(message.clone())
+  while member.mailbox.len() > backlog { let _ = member.mailbox.remove(0) }
+}
+
+impl Hub {
+  fn handle(view self) -> Hub { return Hub { state: self.state.clone(), backlog: self.backlog } }
+
+  /// Queue `message` for every connection in `group`; how many there are.
+  fn publish(view self, group: view String, message: view String) -> Int {
+    let name = group.clone()
+    return self.state.get().with(|state| {
+      var reached = 0
+      for i in 0..state.members.len() {
+        if state.members.at(i).groups.contains(name) {
+          deliver(state.members[i], message, self.backlog)
+          reached = reached + 1
+        }
+      }
+      return reached
+    })
+  }
+
+  /// A new member of `groups`, and its id.
+  fn enter(view self, groups: view List<String>) -> Int {
+    return self.state.get().with(|state| {
+      let id = state.next
+      state.next = id + 1
+      state.members.push(Member { id: id, groups: groups.clone(), mailbox: List<String>.new() })
+      return id
+    })
+  }
+
+  fn leave(view self, id: Int) {
+    self.state.get().with(|state| {
+      let at = position(state, id)
+      if at >= 0 { let _ = state.members.remove(at) }
+      return 0
+    })
+  }
+
+  fn join(view self, id: Int, group: view String) {
+    let name = group.clone()
+    self.state.get().with(|state| {
+      let at = position(state, id)
+      if at >= 0 && !state.members.at(at).groups.contains(name) { state.members[at].groups.push(name.clone()) }
+      return 0
+    })
+  }
+
+  fn quit(view self, id: Int, group: view String) {
+    let name = group.clone()
+    self.state.get().with(|state| {
+      let at = position(state, id)
+      if at >= 0 {
+        var kept = List<String>.new()
+        for i in 0..state.members.at(at).groups.len() {
+          if !state.members.at(at).groups.at(i).eq(name) { kept.push(state.members.at(at).groups.at(i).clone()) }
+        }
+        state.members[at].groups = move kept
+      }
+      return 0
+    })
+  }
+
+  /// Queue `message` for one connection.
+  fn send(view self, id: Int, message: view String) {
+    self.state.get().with(|state| {
+      let at = position(state, id)
+      if at >= 0 { deliver(state.members[at], message, self.backlog) }
+      return 0
+    })
+  }
+
+  /// The messages waiting for a connection, taken off its mailbox.
+  fn take(view self, id: Int) -> List<String> {
+    return self.state.get().with(|state| {
+      let at = position(state, id)
+      if at < 0 { return List<String>.new() }
+      let waiting = state.members.at(at).mailbox.clone()
+      state.members[at].mailbox = List<String>.new()
+      return move waiting
+    })
+  }
+
+  /// How many connections are in `group`.
+  fn size(view self, group: view String) -> Int {
+    let name = group.clone()
+    return self.state.get().with(|state| {
+      var found = 0
+      for i in 0..state.members.len() {
+        if state.members.at(i).groups.contains(name) { found = found + 1 }
+      }
+      return found
+    })
+  }
+
+  fn connections(view self) -> Int { return self.state.get().with(|state| state.members.len()) }
+}
+
+/// What a consumer sees of its connection.
+pub struct Connection { id: Int, path: String, user: Option<auth.User>, hub: Hub, database: db.Database }
+
+impl Connection {
+  fn username(view self) -> String {
+    match self.user {
+      Some(account) => { return account.name.clone() }
+      None => { return String.new() }
+    }
+  }
+
+  /// Answer this connection only.
+  fn send(view self, message: view String) { self.hub.send(self.id, message) }
+
+  fn join(view self, group: view String) { self.hub.join(self.id, group) }
+
+  fn leave(view self, group: view String) { self.hub.quit(self.id, group) }
+
+  /// Send to every connection of `group`, this one included if it is a member.
+  fn publish(view self, group: view String, message: view String) -> Int { return self.hub.publish(group, message) }
+}
+
+pub struct Consumer {
+  /// who may connect: signed-in users only
+  login: Bool,
+  /// the permission they need, "" for none
+  permission: String,
+  joins: List<shared fn(view Connection) -> List<String>>,
+  connects: List<shared fn(view Connection)>,
+  receives: List<shared fn(view Connection, view String)>,
+}
+
+/// For signed-in users; every connection is in the group "user:<name>". `public()` opens it to anyone.
+pub fn consumer() -> Consumer {
+  return Consumer {
+    login: true, permission: String.new(),
+    joins: List<shared fn(view Connection) -> List<String>>.new(),
+    connects: List<shared fn(view Connection)>.new(),
+    receives: List<shared fn(view Connection, view String)>.new(),
+  }
+}
+
+impl Consumer {
+  fn public(mut self) { self.login = false }
+
+  fn needs(mut self, permission: view String) {
+    self.login = true
+    self.permission = permission.clone()
+  }
+
+  /// The groups a new connection joins, besides the one of its user.
+  fn groups(mut self, joins: shared fn(view Connection) -> List<String>) { self.joins.push(move joins) }
+
+  /// Runs once the connection is open.
+  fn on_connect(mut self, connected: shared fn(view Connection)) { self.connects.push(move connected) }
+
+  /// Runs for each text message of the client.
+  fn on_receive(mut self, received: shared fn(view Connection, view String)) { self.receives.push(move received) }
+
+  fn admits(view self, user: view Option<auth.User>) -> Bool {
+    if !self.login { return true }
+    match user {
+      Some(account) => { return self.permission.is_empty() || auth.allows(account.permissions, self.permission) }
+      None => { return false }
+    }
+  }
+}
+
+/// Run one upgraded connection until either side closes it. `poll_ms` bounds the delay of a published message.
+pub fn run(consumer: view Consumer, hub: view Hub, database: view db.Database, path: view String, user: Option<auth.User>, socket: mut websocket.Socket, poll_ms: Int) {
+  var groups = List<String>.new()
+  match user {
+    Some(account) => { groups.push("user:{account.name}") }
+    None => {}
+  }
+  var connection = Connection { id: 0, path: path.clone(), user: move user, hub: hub.handle(), database: database.handle() }
+  connection.id = hub.enter(groups)
+  for i in 0..consumer.joins.len() {
+    let joins = consumer.joins.at(i)
+    let more = joins(connection)
+    for j in 0..more.len() { hub.join(connection.id, more.at(j)) }
+  }
+  for i in 0..consumer.connects.len() {
+    let connected = consumer.connects.at(i)
+    connected(connection)
+  }
+  while socket.open() {
+    match socket.receive(poll_ms) {
+      Text(message) => {
+        for i in 0..consumer.receives.len() {
+          let received = consumer.receives.at(i)
+          received(connection, message)
+        }
+      }
+      Binary(_) => {}
+      Timeout => {}
+      Closed(_) => { break }
+    }
+    let waiting = hub.take(connection.id)
+    for i in 0..waiting.len() {
+      if !socket.send_text(waiting.at(i)) { break }
+    }
+  }
+  hub.leave(connection.id)
+}
