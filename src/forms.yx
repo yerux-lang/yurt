@@ -201,3 +201,84 @@ pub fn model_form(database: view db.Database, model: view String, include: view 
   out.push_str("<button>Save</button></form>")
   return move out
 }
+
+// ---- form classes ----
+
+/// A form as a type, as `django.forms.Form`: its fields, and the rules that need more than one of them.
+///
+///   struct Contact {}
+///   impl forms.Form for Contact {
+///     fn fields(view self) -> List<db.Field> { .. }
+///     fn clean(view self, data: view forms.Bound, errors: mut validation.Errors) { .. }
+///   }
+pub trait Form {
+  fn fields(view self) -> List<db.Field>
+  /// Runs after each field was checked; add errors for a field, or under "form" for the whole form.
+  fn clean(view self, data: view Bound, errors: mut validation.Errors)
+}
+
+/// Submitted values, cleaned, and what is wrong with them.
+pub struct Bound { values: List<(String, String)>, errors: validation.Errors }
+
+/// A form nobody has submitted yet: the defaults of its fields.
+pub fn unbound<F: Form>(form: view F) -> Bound {
+  let fields = form.fields()
+  var values = List<(String, String)>.new()
+  for i in 0..fields.len() { values.push((fields.at(i).name.clone(), fields.at(i).initial.clone())) }
+  return Bound { values: move values, errors: validation.new() }
+}
+
+/// Check `pairs` (from `secure`) against the form. Names the form does not declare are dropped.
+pub fn bind<F: Form>(form: view F, pairs: view List<(String, String)>) -> Bound {
+  let fields = form.fields()
+  var result = Bound { values: List<(String, String)>.new(), errors: validation.new() }
+  var errors = validation.new()
+  for i in 0..fields.len() {
+    let spec = fields.at(i)
+    let input = value(pairs, spec.name)
+    match db.check_value(spec, input) {
+      Ok(cleaned) => { result.values.push((spec.name.clone(), cleaned.clone())) }
+      Err(problem) => {
+        validation.add(errors, spec.name, problem)
+        result.values.push((spec.name.clone(), input.clone()))
+      }
+    }
+  }
+  if validation.is_empty(errors) { form.clean(result, errors) }
+  result.errors = move errors
+  return move result
+}
+
+impl Bound {
+  fn is_valid(view self) -> Bool { return validation.is_empty(self.errors) }
+
+  fn text(view self, name: view String) -> String { return value(self.values, name) }
+
+  fn int(view self, name: view String) -> Int {
+    let found = value(self.values, name)
+    var n = 0
+    if !found.parse_int(n) { return 0 }
+    return n
+  }
+
+  fn flag(view self, name: view String) -> Bool { return value(self.values, name).eq("true") }
+}
+
+/// The HTML of a form class: its fields with their values and errors, and the CSRF token. A reference needs
+/// `model_form`, which has the database for its options.
+pub fn render<F: Form>(form: view F, bound: view Bound, token: view String, action: view String, button: view String) -> String {
+  let fields = form.fields()
+  var out = "<form method=\"post\" action=\"{template.escape(action)}\">"
+  out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{template.escape(token)}\">")
+  out.push_str(messages(bound.errors, "form"))
+  for i in 0..fields.len() {
+    let spec = fields.at(i)
+    let none = List<(String, String)>.new()
+    out.push_str("<p><label for=\"{template.escape(spec.name)}\">{template.escape(label(spec.name))}</label> ")
+    out.push_str(control(spec, value(bound.values, spec.name), none))
+    out.push_str("</p>")
+    out.push_str(messages(bound.errors, spec.name))
+  }
+  out.push_str("<button>{template.escape(button)}</button></form>")
+  return move out
+}

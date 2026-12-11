@@ -58,6 +58,45 @@ impl Auth {
     }
   }
 
+  /// Keep a value in the visitor's session, starting one if there is none (its cookie goes on `answer`).
+  fn put(view self, request: view server.Request, answer: mut server.Response, key: view String, value: view String) -> Bool {
+    match self.sessions.id(request) {
+      Some(id) => { if self.sessions.set(id, key, value) { return true } }
+      None => {}
+    }
+    let id = match self.sessions.create(answer) {
+      Some(found) => { move found }
+      None => { return false }
+    }
+    return self.sessions.set(id, key, value)
+  }
+
+  /// A value of the session, "" when there is none.
+  fn peek(view self, request: view server.Request, key: view String) -> String {
+    match self.sessions.id(request) {
+      Some(id) => {
+        match self.sessions.get(id, key) {
+          Some(found) => { return found.clone() }
+          None => {}
+        }
+      }
+      None => {}
+    }
+    return String.new()
+  }
+
+  /// Read a value and empty it.
+  fn take(view self, request: view server.Request, key: view String) -> String {
+    let found = self.peek(request, key)
+    if !found.is_empty() {
+      match self.sessions.id(request) {
+        Some(id) => { let _ = self.sessions.set(id, key, "") }
+        None => {}
+      }
+    }
+    return move found
+  }
+
   /// Issue or reuse an anonymous session for a form. Set the returned token in its hidden field.
   fn csrf(view self, request: view server.Request, answer: mut server.Response) -> Option<String> {
     match self.sessions.id(request) {

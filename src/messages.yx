@@ -1,0 +1,89 @@
+// One-time messages for the next page, as `django.contrib.messages`. They live in the session.
+import auth
+import std.http.server
+import std.json
+import template_engine as template
+
+const KEY: Text = "_messages"
+
+pub struct Message { level: String, text: String }
+
+derive Clone for Message
+
+/// The messages one answer is going to leave.
+pub struct Batch { items: List<Message> }
+
+pub fn batch() -> Batch { return Batch { items: List<Message>.new() } }
+
+fn decode(stored: view String) -> List<Message> {
+  var out = List<Message>.new()
+  if stored.is_empty() { return move out }
+  let parsed = match json.parse(stored) {
+    Ok(value) => { move value }
+    Err(_) => { return move out }
+  }
+  match parsed {
+    Arr(items) => {
+      for i in 0..items.len() {
+        let level = json.get_str(items.at(i), "level").unwrap_or(String.new())
+        let text = json.get_str(items.at(i), "text").unwrap_or(String.new())
+        out.push(Message { level: level.clone(), text: text.clone() })
+      }
+    }
+    _ => {}
+  }
+  return move out
+}
+
+/// The list as template data: objects with `level` and `text`.
+pub fn data(items: view List<Message>) -> json.Value {
+  var out = List<json.Value>.new()
+  for i in 0..items.len() {
+    var entry = json.record()
+    entry.put_str("level", items.at(i).level)
+    entry.put_str("text", items.at(i).text)
+    out.push(entry.value())
+  }
+  return json.Value.Arr(move out)
+}
+
+impl Batch {
+  /// `level` is a word used as a CSS class: debug, info, success, warning, error or your own.
+  fn add(mut self, level: view String, text: view String) {
+    self.items.push(Message { level: level.clone(), text: text.clone() })
+  }
+
+  fn info(mut self, text: view String) { self.add("info", text) }
+
+  fn success(mut self, text: view String) { self.add("success", text) }
+
+  fn warning(mut self, text: view String) { self.add("warning", text) }
+
+  fn error(mut self, text: view String) { self.add("error", text) }
+
+  /// Add the batch to the session of `request`, after the messages not yet shown. False when no session could
+  /// be made. Call it once per answer: a visitor without a session gets one here.
+  fn save(view self, accounts: view auth.Auth, request: view server.Request, answer: mut server.Response) -> Bool {
+    var waiting = decode(accounts.peek(request, String.from(KEY)))
+    for i in 0..self.items.len() { waiting.push(self.items.at(i).clone()) }
+    let encoded = json.to_string(data(waiting))
+    return accounts.put(request, answer, String.from(KEY), encoded)
+  }
+}
+
+/// The messages waiting for this visitor; they are shown once.
+pub fn take(accounts: view auth.Auth, request: view server.Request) -> List<Message> {
+  let stored = accounts.take(request, String.from(KEY))
+  return decode(stored)
+}
+
+/// A `<ul>` of the messages, "" when there are none.
+pub fn html(items: view List<Message>) -> String {
+  if items.is_empty() { return String.new() }
+  var out = String.from("<ul class=\"messages\">")
+  for i in 0..items.len() {
+    out.push_str("<li class=\"{template.escape(items.at(i).level)}\">{template.escape(items.at(i).text)}</li>")
+  }
+  out.push_str("</ul>")
+  return move out
+}

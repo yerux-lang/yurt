@@ -5,6 +5,8 @@
 - Queries: `database.query(model)` with `filter`, `exclude`, `filter_any`, `order_by`, `limit`, `offset` and
   `select_related`; lookups follow references, many-to-many relations and reverse references.
 - Many-to-many: `db.Op.CreateRelation`, `database.link`, `unlink` and `related`. Links are removed with either row.
+- Form classes: `forms.Form` with `fields` and `clean`, `forms.bind`, `unbound` and `render`; `db.check_value`.
+- `yurt.messages`: one-time messages kept in the session; `accounts.put`, `peek` and `take`.
 
 ## 0.3.0
 

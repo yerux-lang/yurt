@@ -61,6 +61,43 @@ pub fn choice(name: view String, choices: List<String>) -> Field {
   return move result
 }
 
+/// Check one input against a field on its own (not uniqueness or that a reference exists): the cleaned value,
+/// or the message.
+pub fn check_value(spec: view Field, input: view String) -> Result<String, String> {
+  var value = input.clone()
+  match spec.kind {
+    Kind.LongText => {}
+    Kind.Password => {}
+    _ => { value = String.from(input.trim()) }
+  }
+  match spec.kind {
+    Kind.Boolean => {
+      if value.eq("on") || value.eq("true") || value.eq("1") { return Ok(String.from("true")) }
+      if spec.required { return Err("this box must be checked") }
+      return Ok(String.from("false"))
+    }
+    _ => {}
+  }
+  if value.is_empty() {
+    if spec.required { return Err("this field is required") }
+    return Ok(String.new())
+  }
+  if value.len() > spec.max_length { return Err("at most {spec.max_length} bytes") }
+  match spec.kind {
+    Kind.Integer => {
+      var number = 0
+      if !digits(value) || !value.parse_int(number) { return Err("enter a whole number") }
+      return Ok("{number}")
+    }
+    Kind.Email => { if !looks_like_email(value) { return Err("enter a valid email address") } }
+    Kind.Choice => { if !spec.choices.contains(value) { return Err("not one of the choices") } }
+    Kind.Reference => { if !digits(value) { return Err("no such {spec.target}") } }
+    Kind.Password => { if value.len() < 8 { return Err("at least 8 characters") } }
+    _ => {}
+  }
+  return Ok(move value)
+}
+
 /// The id of a row of `target`. A row that is referenced cannot be deleted.
 pub fn reference(name: view String, target: view String) -> Field {
   var result = field(name, Kind.Reference, 20)

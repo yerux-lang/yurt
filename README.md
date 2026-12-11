@@ -139,6 +139,16 @@ many-to-many relation by its name, and a reference back by the other model's nam
 relation is declared with `db.Op.CreateRelation(owner, name, target)` in a migration and used with
 `database.link`, `unlink` and `related`.
 
+## Form classes and messages
+
+A type implementing `forms.Form` declares `fields` (the same `db` fields as models) and `clean` for rules that
+involve several of them. `forms.bind(form, pairs)` checks them, `forms.render` writes the HTML with errors and
+the CSRF token, and `forms.unbound` is the empty form.
+
+`messages.batch()` collects `success`, `info`, `warning` or `error` texts; `save(accounts, request, answer)`
+leaves them for the next page, and `messages.take` returns them once. Save one batch per answer. Signing in or
+out starts a new session, which drops messages not yet shown.
+
 ## Services
 
 | Module | What it does |
@@ -161,7 +171,7 @@ The [shop](examples/shop/README.md) example uses all of these.
 |---|---|---|
 | URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
 | Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, sum, unique fields, hooks, append-log storage | one-to-one, cascade options, annotations and grouping, `F` expressions, indexes, transactions, other backends, `makemigrations`, many-to-many in the admin |
-| Forms | field controls, errors, CSRF, forms from models, uploads | form classes with custom widgets and validators, formsets, file model fields |
+| Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, permissions, login and logout | groups, password change and reset, password validators |
 | Admin | list, search, sort, pages, add, change, delete | filters, bulk actions, inlines, history |
@@ -171,5 +181,5 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Tasks | in-memory queue, delays, retries | persistent queue, results, scheduling |
 | Cache | local memory with TTL | file, database and remote backends, per-view caching |
 | i18n | catalogues, plurals, negotiation | message extraction, template tags, localised formats, time zones |
-| Other contrib | pagination, media served by a view | messages, static files, sitemaps, syndication, humanize, logging |
+| Other contrib | pagination, messages, media served by a view | static files, sitemaps, syndication, humanize, logging |
 | Docs | this README, example READMEs | tutorial, how-to and reference guides |

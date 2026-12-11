@@ -1,0 +1,82 @@
+import auth
+import db
+import forms
+import messages
+import std.http.server
+import std.validation
+
+struct SignUp {}
+
+impl forms.Form for SignUp {
+  fn fields(view self) -> List<db.Field> {
+    var out = List<db.Field>.new()
+    out.push(db.email("email"))
+    out.push(db.password("password"))
+    out.push(db.password("again"))
+    out.push(db.integer("age").optional())
+    out.push(db.boolean("terms").with_default("false"))
+    return move out
+  }
+
+  fn clean(view self, data: view forms.Bound, errors: mut validation.Errors) {
+    if !data.text("password").eq(data.text("again")) { validation.add(errors, "again", "the passwords differ") }
+  }
+}
+
+fn row(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+test "a form class cleans fields, then runs its own rule" {
+  let form = SignUp {}
+  let bad = forms.bind(form, row(["email", "nope", "password", "short", "again", "short", "age", "x"]))
+  assert(!bad.is_valid())
+  let apart = forms.bind(form, row(["email", "a@b.co", "password", "longenough", "again", "different"]))
+  assert(!apart.is_valid())
+  let page = forms.render(form, apart, "tok", "/sign-up/", "Go")
+  assert(page.contains("the passwords differ") && page.contains("value=\"a@b.co\"") && !page.contains("longenough"))
+  let good = forms.bind(form, row(["email", " a@b.co ", "password", "longenough", "again", "longenough", "age", "007", "terms", "on", "extra", "x"]))
+  assert(good.is_valid() && good.text("email").eq("a@b.co") && good.int("age") == 7 && good.flag("terms"))
+  assert(good.text("extra").is_empty())
+  let blank = forms.unbound(form)
+  assert(blank.is_valid() && blank.text("terms").eq("false"))
+}
+
+fn request(cookie: view String) -> server.Request {
+  var raw = String.from("GET / HTTP/1.1\r\nHost: localhost\r\n")
+  if !cookie.is_empty() { raw.push_str("Cookie: {cookie}\r\n") }
+  raw.push_str("\r\n")
+  let step = server.parse(raw, 0, server.config())
+  match move step {
+    Done(parsed, _) => { return move parsed }
+    _ => { panic("bad request") }
+  }
+}
+
+test "messages are shown once, in order" {
+  let accounts = auth.configure("a test key of at least thirty-two bytes", server.session_config()).unwrap()
+  let first = request("")
+  var answer = server.empty(200)
+  var notes = messages.batch()
+  notes.success("saved")
+  notes.error("<b>")
+  assert(notes.save(accounts, first, answer))
+  let line = answer.headers.at(0).1.split(";")
+  let cookie = String.from(line.at(0))
+  let next = request(cookie)
+  var more = messages.batch()
+  more.info("later")
+  var ignored = server.empty(200)
+  assert(more.save(accounts, next, ignored) && ignored.headers.is_empty())
+  let shown = messages.take(accounts, next)
+  assert(shown.len() == 3 && shown.at(0).level.eq("success"))
+  let page = messages.html(shown)
+  assert(page.contains("&lt;b&gt;") && page.contains("later"))
+  assert(messages.take(accounts, next).is_empty())
+}
