@@ -209,7 +209,8 @@ links are never served or collected.
 | `yurt.forms` | `model_form(database, model, include, current, errors, token, action)` and `secure_upload`. |
 | `database.on` | Hooks around saves and deletes. A pre hook returns `Some(reason)` to refuse and must not write; hooks capture nothing and reach the data through `event.database`. |
 
-The server in Yerux 2.0.0 uses CPU while idle (Yerux friction 402). Run test servers under `timeout`.
+The server in Yerux 2.0.0 uses CPU while idle; this is fixed in the language after 2.0.0. Run test servers under
+`timeout`.
 
 The [shop](examples/shop/README.md) example uses all of these.
 
