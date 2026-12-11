@@ -1,5 +1,7 @@
 # Yurt
 
+**Documentation:** <https://yerux-lang.github.io/yurt/>
+
 A small Django-style web toolkit over `std.http.server`: models with versioned migrations, a generated admin, accounts with roles, validated forms, named routes, template inheritance, signed sessions, middleware and an in-process test client.
 
 ## Install and take the tour
