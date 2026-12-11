@@ -103,3 +103,29 @@ test "aggregates over a query" {
   assert(all.sum("owner").is_err())
   assert(all.sum("missing").is_err())
 }
+
+test "a transaction inside another rolls back alone" {
+  let database = db.test_database()
+  var fields = List<db.Field>.new()
+  fields.push(db.text("name"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("note"), move fields))
+  var steps = List<db.Migration>.new()
+  steps.push(db.migration("0001_note", move ops))
+  assert(database.migrate(steps).is_ok())
+  let outer = database.atomic(|tx| {
+    var kept = List<(String, String)>.new()
+    kept.push((String.from("name"), String.from("kept")))
+    assert(tx.insert("note", kept).is_ok())
+    let inner = tx.atomic(|again| {
+      var dropped = List<(String, String)>.new()
+      dropped.push((String.from("name"), String.from("dropped")))
+      assert(again.insert("note", dropped).is_ok())
+      return Err("undo this part")
+    })
+    assert(inner.is_err())
+    return Ok(true)
+  })
+  assert(outer.is_ok())
+  assert(database.count("note") == 1)
+}

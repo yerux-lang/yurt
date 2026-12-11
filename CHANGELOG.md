@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `Field.indexed()`: in-memory indexes for exact lookups and relations; unique fields and relation tables have
+  one already.
+- `query.group_by(field)`: the rows of each value, with `count`, `sum` and `average`.
+
 ## 0.5.0
 
 - `yurt.migrations` and `makemigrations`: compare the declared models with the plan and write the missing

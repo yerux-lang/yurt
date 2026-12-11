@@ -20,6 +20,7 @@ pub struct Field {
   /// the model a `Reference` points at
   target: String,
   initial: String,
+  index: Bool,
 }
 
 derive Clone for Field
@@ -34,6 +35,7 @@ fn field(name: view String, kind: Kind, limit: Int) -> Field {
     choices: List<String>.new(),
     target: String.new(),
     initial: String.new(),
+    index: false,
   }
 }
 
@@ -124,6 +126,14 @@ impl Field {
     return move result
   }
 
+  /// Keep an in-memory index of the values, so that exact lookups do not read every row. Unique fields and the
+  /// link models of relations always have one.
+  fn indexed(view self) -> Field {
+    var result = self.clone()
+    result.index = true
+    return move result
+  }
+
   /// The value of new forms, and of existing rows when the field is added by a migration.
   fn with_default(view self, value: view String) -> Field {
     var result = self.clone()
@@ -166,7 +176,10 @@ impl Row {
 struct Stored { id: Int, values: List<String> }
 
 /// `junction` marks the link table of a many-to-many relation: its rows go with the rows they link.
-struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int, junction: Bool }
+struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int, junction: Bool, indexes: List<Index> }
+
+/// The ids, in order, of the rows holding each value of one column.
+struct Index { column: Int, ids: Map<String, List<Int>> }
 
 struct State { models: List<Model>, applied: List<String>, generation: Int }
 
@@ -184,6 +197,7 @@ struct Hook { signal: Int, model: String, run: Shared<Callback> }
 struct Planned { values: List<String>, names: List<String>, id: Int, next_id: Int }
 
 derive Clone for Stored
+derive Clone for Index
 derive Clone for Model
 derive Clone for State
 
@@ -306,6 +320,77 @@ fn row_index(model: view Model, id: Int) -> Int {
   return -1
 }
 
+// ---- indexes ----
+
+fn index_of(model: view Model, column: Int) -> Int {
+  for i in 0..model.indexes.len() {
+    if model.indexes.at(i).column == column { return i }
+  }
+  return -1
+}
+
+// ids mostly grow, so the place is almost always the end
+fn index_add(index: mut Index, value: view String, id: Int) {
+  let at = index.ids.find(value)
+  if at < 0 {
+    var ids = List<Int>.new()
+    ids.push(id)
+    index.ids.insert(value.clone(), move ids)
+    return
+  }
+  var ids = index.ids.vals.at(at).clone()
+  var place = ids.len()
+  while place > 0 && ids.at(place - 1) > id { place = place - 1 }
+  ids.insert(place, id)
+  index.ids.vals.set(at, move ids)
+}
+
+fn index_remove(index: mut Index, value: view String, id: Int) {
+  let at = index.ids.find(value)
+  if at < 0 { return }
+  var ids = index.ids.vals.at(at).clone()
+  for i in 0..ids.len() {
+    if ids.at(i) == id {
+      let _ = ids.remove(i)
+      break
+    }
+  }
+  if ids.is_empty() { let _ = index.ids.remove(value) } else { index.ids.vals.set(at, move ids) }
+}
+
+// rebuild every index: after a change of schema or of many rows at once
+fn reindex(state: mut State) {
+  for m in 0..state.models.len() {
+    var indexes = List<Index>.new()
+    for f in 0..state.models.at(m).fields.len() {
+      let spec = state.models.at(m).fields.at(f)
+      if !spec.unique && !spec.index && !state.models.at(m).junction { continue }
+      var index = Index { column: f, ids: Map<String, List<Int>>.new() }
+      for r in 0..state.models.at(m).rows.len() {
+        let value = state.models.at(m).rows.at(r).values.at(f).clone()
+        index_add(index, value, state.models.at(m).rows.at(r).id)
+      }
+      indexes.push(move index)
+    }
+    state.models[m].indexes = move indexes
+  }
+}
+
+// the ids of the rows whose column is `value`, from the index when there is one
+fn ids_with(model: view Model, column: Int, value: view String) -> List<Int> {
+  let used = index_of(model, column)
+  if used >= 0 {
+    let at = model.indexes.at(used).ids.find(value)
+    if at < 0 { return List<Int>.new() }
+    return model.indexes.at(used).ids.vals.at(at).clone()
+  }
+  var ids = List<Int>.new()
+  for r in 0..model.rows.len() {
+    if model.rows.at(r).values.at(column).eq(value) { ids.push(model.rows.at(r).id) }
+  }
+  return move ids
+}
+
 fn valid_name(name: view String) -> Bool {
   if name.is_empty() || name.eq("id") || name.eq("csrf_token") { return false }
   for i in 0..name.len() {
@@ -396,10 +481,9 @@ fn clean(state: view State, model: view Model, spec: view Field, input: view Str
     _ => {}
   }
   if spec.unique && validation.is_empty(errors) {
-    let column = field_index(model.fields, spec.name)
-    for i in 0..model.rows.len() {
-      let other = model.rows.at(i)
-      if other.id != id && other.values.at(column).eq(value) {
+    let holders = ids_with(model, field_index(model.fields, spec.name), value)
+    for i in 0..holders.len() {
+      if holders.at(i) != id {
         validation.add(errors, spec.name, "already taken")
         break
       }
@@ -449,7 +533,7 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
     Op.CreateModel(name, fields) => {
       if !valid_name(name) { return Err("invalid model name '{name}'") }
       if model_index(state, name) >= 0 { return Err("model '{name}' already exists") }
-      state.models.push(Model { name: name.clone(), fields: List<Field>.new(), rows: List<Stored>.new(), next_id: 1, junction: false })
+      state.models.push(Model { name: name.clone(), fields: List<Field>.new(), rows: List<Stored>.new(), next_id: 1, junction: false, indexes: List<Index>.new() })
       let at = state.models.len() - 1
       for i in 0..fields.len() {
         let spec = fields.at(i).clone()
@@ -467,7 +551,7 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       var fields = List<Field>.new()
       fields.push(reference("source", owner))
       fields.push(reference("target", target))
-      state.models.push(Model { name: link.clone(), fields: move fields, rows: List<Stored>.new(), next_id: 1, junction: true })
+      state.models.push(Model { name: link.clone(), fields: move fields, rows: List<Stored>.new(), next_id: 1, junction: true, indexes: List<Index>.new() })
     }
     Op.DeleteModel(name) => {
       let at = model_index(state, name)
@@ -525,6 +609,7 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       }
     }
   }
+  reindex(state)
   return Ok(true)
 }
 
@@ -578,6 +663,7 @@ fn encode(state: view State) -> String {
       item.put("choices", strings(spec.choices))
       item.put_str("target", spec.target)
       item.put_str("default", spec.initial)
+      item.put_bool("index", spec.index)
       fields.push(item.value())
     }
     var rows = List<json.Value>.new()
@@ -652,7 +738,7 @@ fn decode(source: view String) -> Result<State, String> {
   let models = items(root, "models")?
   for m in 0..models.len() {
     let entry = models.at(m)
-    var model = Model { name: string_of(entry, "name")?, fields: List<Field>.new(), rows: List<Stored>.new(), next_id: int_of(entry, "next_id")?, junction: json.get_bool(entry, "junction").unwrap_or(false) }
+    var model = Model { name: string_of(entry, "name")?, fields: List<Field>.new(), rows: List<Stored>.new(), next_id: int_of(entry, "next_id")?, junction: json.get_bool(entry, "junction").unwrap_or(false), indexes: List<Index>.new() }
     let fields = items(entry, "fields")?
     for f in 0..fields.len() {
       let item = fields.at(f)
@@ -667,6 +753,7 @@ fn decode(source: view String) -> Result<State, String> {
       spec.choices = string_items(item, "choices")?
       spec.target = string_of(item, "target")?
       spec.initial = string_of(item, "default")?
+      spec.index = json.get_bool(item, "index").unwrap_or(false)
       model.fields.push(move spec)
     }
     let rows = items(entry, "rows")?
@@ -677,6 +764,7 @@ fn decode(source: view String) -> Result<State, String> {
     }
     state.models.push(move model)
   }
+  reindex(state)
   return Ok(move state)
 }
 
@@ -767,8 +855,27 @@ fn rewrite(core: view Shared<Core>) -> Result<Bool, String> {
 
 // ---- the append log ----
 
+fn remove_row(state: mut State, at: Int, id: Int) {
+  let slot = row_index(state.models.at(at), id)
+  if slot < 0 { return }
+  for i in 0..state.models.at(at).indexes.len() {
+    let value = state.models.at(at).rows.at(slot).values.at(state.models.at(at).indexes.at(i).column).clone()
+    index_remove(state.models[at].indexes[i], value, id)
+  }
+  let _ = state.models[at].rows.remove(slot)
+}
+
 fn put_row(state: mut State, at: Int, id: Int, values: view List<String>) {
   let slot = row_index(state.models.at(at), id)
+  for i in 0..state.models.at(at).indexes.len() {
+    let column = state.models.at(at).indexes.at(i).column
+    if slot >= 0 {
+      let old = state.models.at(at).rows.at(slot).values.at(column).clone()
+      if old.eq(values.at(column)) { continue }
+      index_remove(state.models[at].indexes[i], old, id)
+    }
+    index_add(state.models[at].indexes[i], values.at(column), id)
+  }
   if slot >= 0 { state.models[at].rows[slot].values = values.clone() } else {
     state.models[at].rows.push(Stored { id: id, values: values.clone() })
     if state.models.at(at).next_id <= id { state.models[at].next_id = id + 1 }
@@ -785,10 +892,7 @@ fn replay(state: mut State, line: view String) -> Result<Bool, String> {
   let at = model_index(state, string_of(entry, "m")?)
   if at < 0 { return Err("damaged log: unknown model") }
   match json.get_int(entry, "del") {
-    Some(id) => {
-      let slot = row_index(state.models.at(at), id)
-      if slot >= 0 { let _ = state.models[at].rows.remove(slot) }
-    }
+    Some(id) => { remove_row(state, at, id) }
     None => {
       let values = string_items(entry, "v")?
       if values.len() != state.models.at(at).fields.len() { return Err("damaged log: row of the wrong size") }
@@ -930,6 +1034,7 @@ impl Database {
       next.models[m].rows.clear()
       next.models[m].next_id = 1
     }
+    reindex(next)
     let _ = publish(self.core, next)?
     return Ok(total)
   }
@@ -1021,12 +1126,24 @@ impl Database {
 
   /// The rows whose `field` is exactly `value`.
   fn filter(view self, model: view String, field_name: view String, value: view String) -> List<Row> {
-    let rows = self.all(model)
-    var result = List<Row>.new()
-    for i in 0..rows.len() {
-      if rows.at(i).text(field_name).eq(value) { result.push(rows.at(i).clone()) }
-    }
-    return move result
+    return self.core.get().state.with(|state| {
+      var rows = List<Row>.new()
+      let at = model_index(state, model)
+      if at < 0 { return move rows }
+      let column = field_index(state.models.at(at).fields, field_name)
+      if column < 0 {
+        // an unknown field reads as empty on every row
+        if value.is_empty() {
+          for i in 0..state.models.at(at).rows.len() { rows.push(make_row(state.models.at(at), state.models.at(at).rows.at(i))) }
+        }
+        return move rows
+      }
+      let ids = ids_with(state.models.at(at), column, value)
+      for i in 0..ids.len() {
+        rows.push(make_row(state.models.at(at), state.models.at(at).rows.at(row_index(state.models.at(at), ids.at(i)))))
+      }
+      return move rows
+    })
   }
 
   fn first(view self, model: view String, field_name: view String, value: view String) -> Option<Row> {
@@ -1116,8 +1233,7 @@ fn delete_row(core: view Shared<Core>, event: view Event) -> Result<Bool, String
 fn drop_row(state: mut State, model: view String, id: Int) {
   let at = model_index(state, model)
   if at < 0 { return }
-  let slot = row_index(state.models.at(at), id)
-  if slot >= 0 { let _ = state.models[at].rows.remove(slot) }
+  remove_row(state, at, id)
 }
 
 // the (junction model, row id) pairs that mention the row
@@ -1493,6 +1609,26 @@ impl Query {
     return Ok(Some(total / numbers.len().to_float()))
   }
 
+  /// The rows gathered by their value of `field_name`, in the order the values appear; ask each group for its
+  /// `count`, `sum` or `average`.
+  fn group_by(view self, field_name: view String) -> Result<List<Group>, String> {
+    let rows = self.all()?
+    let keys = self.column(field_name)?
+    var places = Map<String, Int>.new()
+    var groups = List<Group>.new()
+    for i in 0..rows.len() {
+      let key = keys.at(i).clone()
+      let found = places.find(key)
+      var place = groups.len()
+      if found >= 0 { place = places.vals.at(found) } else {
+        places.insert(key.clone(), place)
+        groups.push(Group { key: key.clone(), rows: List<Row>.new() })
+      }
+      groups[place].rows.push(rows.at(i).clone())
+    }
+    return Ok(move groups)
+  }
+
   /// How many rows have each value of `group`, in the order the values appear (order the query to choose it).
   /// A reference to follow is brought with `select_related` and named `reference__field`.
   fn group_count(view self, group: view String) -> Result<List<(String, Int)>, String> {
@@ -1514,6 +1650,46 @@ impl Query {
     }
     return Ok(move out)
   }
+}
+
+/// The rows of a query that share one value.
+pub struct Group { key: String, rows: List<Row> }
+
+impl Group {
+  fn count(view self) -> Int { return self.rows.len() }
+
+  /// The sum of a whole-number column; empty values are left out.
+  fn sum(view self, field_name: view String) -> Result<Int, String> {
+    let numbers = group_numbers(self.rows, field_name)?
+    var total = 0
+    for i in 0..numbers.len() { total = total + numbers.at(i) }
+    return Ok(total)
+  }
+
+  /// The mean; None when no row of the group has a value.
+  fn average(view self, field_name: view String) -> Result<Option<Float>, String> {
+    let numbers = group_numbers(self.rows, field_name)?
+    if numbers.is_empty() { return Ok(None) }
+    var total = 0.0
+    for i in 0..numbers.len() { total = total + numbers.at(i).to_float() }
+    return Ok(Some(total / numbers.len().to_float()))
+  }
+}
+
+fn group_numbers(rows: view List<Row>, field_name: view String) -> Result<List<Int>, String> {
+  var out = List<Int>.new()
+  for i in 0..rows.len() {
+    var value = "{rows.at(i).id}"
+    if !field_name.eq("id") {
+      if !rows.at(i).names.contains(field_name) { return Err("the rows have no '{field_name}'") }
+      value = rows.at(i).text(field_name)
+    }
+    if value.is_empty() { continue }
+    var number = 0
+    if !value.parse_int(number) { return Err("'{field_name}' is not a number") }
+    out.push(number)
+  }
+  return Ok(move out)
 }
 
 fn add_to(groups: mut List<(String, Int)>, key: view String, amount: Int) {
@@ -1561,8 +1737,9 @@ fn reach(state: view State, at: Int, slot: Int, path: view List<String>, step: I
   if linked >= 0 && state.models.at(linked).junction {
     let junction = state.models.at(linked)
     let target = model_index(state, junction.fields.at(1).target)
-    for r in 0..junction.rows.len() {
-      if !junction.rows.at(r).values.at(0).eq(key) { continue }
+    let links = ids_with(junction, 0, key)
+    for k in 0..links.len() {
+      let r = row_index(junction, links.at(k))
       var id = 0
       let text = junction.rows.at(r).values.at(1).clone()
       if !text.parse_int(id) { continue }
@@ -1580,8 +1757,9 @@ fn reach(state: view State, at: Int, slot: Int, path: view List<String>, step: I
       match spec.kind {
         Kind.Reference => {
           if !spec.target.eq(model.name) { continue }
-          for r in 0..back.rows.len() {
-            if !back.rows.at(r).values.at(f).eq(key) { continue }
+          let referring = ids_with(back, f, key)
+          for k in 0..referring.len() {
+            let r = row_index(back, referring.at(k))
             if last { out.push("{back.rows.at(r).id}") } else { let _ = reach(state, other, r, path, step + 1, out)? }
           }
           return Ok(true)
@@ -1745,7 +1923,23 @@ fn run_query(state: view State, query: view Query) -> Result<List<Row>, String> 
   }
   var kept = List<Sorted>.new()
   let model = state.models.at(at)
-  for r in 0..model.rows.len() {
+  // an exact condition on an indexed column narrows the rows to look at
+  var narrowed = false
+  var candidates = List<Int>.new()
+  for i in 0..tests.len() {
+    let test = tests.at(i)
+    if test.group != 0 || test.negated || test.path.len() != 1 || !test.lookup.eq("exact") { continue }
+    let column = field_index(model.fields, test.path.at(0))
+    if column < 0 || index_of(model, column) < 0 { continue }
+    candidates = ids_with(model, column, test.value)
+    narrowed = true
+    break
+  }
+  var total = model.rows.len()
+  if narrowed { total = candidates.len() }
+  for n in 0..total {
+    var r = n
+    if narrowed { r = row_index(model, candidates.at(n)) }
     var matches = true
     var any = List<Bool>.new()
     for g in 0..groups { any.push(false) }

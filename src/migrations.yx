@@ -78,6 +78,7 @@ fn field_source(spec: view db.Field, list: view String) -> String {
   let base = plain(spec)
   if !spec.required && base.required { out.push_str(".optional()") }
   if spec.unique { out.push_str(".distinct()") }
+  if spec.index { out.push_str(".indexed()") }
   if spec.max_length != base.max_length { out.push_str(".limit({spec.max_length})") }
   if !spec.initial.eq(base.initial) { out.push_str(".with_default({quoted(spec.initial)})") }
   return move out
@@ -95,7 +96,7 @@ fn declare_choices(source: mut String, spec: view db.Field, list: view String) {
 
 fn same_field(a: view db.Field, b: view db.Field) -> Bool {
   if !String.from(kind_word(a.kind)).eq(String.from(kind_word(b.kind))) { return false }
-  if a.required != b.required || a.unique != b.unique || a.max_length != b.max_length { return false }
+  if a.required != b.required || a.unique != b.unique || a.max_length != b.max_length || a.index != b.index { return false }
   if !a.target.eq(b.target) || !a.initial.eq(b.initial) || a.choices.len() != b.choices.len() { return false }
   for i in 0..a.choices.len() {
     if !a.choices.at(i).eq(b.choices.at(i)) { return false }

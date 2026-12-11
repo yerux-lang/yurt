@@ -136,12 +136,28 @@ let _ = books.at(0).text("category__name")
 Lookups are `exact`, `ne`, `iexact`, `contains`, `icontains`, `startswith`, `endswith`, `gt`, `gte`, `lt`,
 `lte`, `in` (comma separated) and `isnull`; numbers compare by value. A path follows references, a
 many-to-many relation by its name, and a reference back by the other model's name (`product__price` on
-`category`). `filter_any` is an OR. A query scans the rows in memory: there are no indexes. A many-to-many
-relation is declared with `db.Op.CreateRelation(owner, name, target)` in a migration and used with
+`category`). `filter_any` is an OR. A many-to-many relation is declared with `db.Op.CreateRelation(owner, name, target)` in a migration and used with
 `database.link`, `unlink` and `related`.
 
 `sum`, `min`, `max` and `average` work on a numeric column (empty values are left out), and
-`group_count("status")` or `group_sum("status", "total")` give one number per value.
+`group_count("status")` or `group_sum("status", "total")` give one number per value. `group_by` keeps the rows:
+
+```yerux
+let groups = database.query("order").group_by("status")?
+for i in 0..groups.len() {
+  let group = groups.at(i)
+  let total = group.sum("total")?
+  println("{group.key}: {group.count()} orders, {total} in total")
+}
+```
+
+### Indexes
+
+`db.reference("post", "post").indexed()` keeps an in-memory index of the column: `database.filter`, a query
+whose condition is an exact match on it, and relations that go through it no longer read every row. Unique
+fields and the link tables of many-to-many relations always have one. Other lookups (`contains`, `gt`,
+ordering) read the rows. Indexes are rebuilt when the database is opened, and `makemigrations` sees
+`.indexed()` as a change of the field.
 
 ## Transactions
 
@@ -219,7 +235,7 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, unique fields, hooks, transactions, append-log storage | one-to-one, cascade options, annotations, `F` expressions, indexes, savepoints, other backends, rename detection, many-to-many in the admin |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, exact-match indexes, unique fields, hooks, transactions (nested ones act as savepoints), append-log storage | one-to-one, cascade options, annotations, `F` expressions, ordered and composite indexes, other backends, rename detection, many-to-many in the admin |
 | Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, permissions, login, logout, password change, path rules | password reset, password validators, login throttling |

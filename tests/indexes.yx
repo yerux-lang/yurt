@@ -1,0 +1,129 @@
+// Indexed lookups give the same rows as a scan, through writes, deletes, rollbacks and reloads.
+import db
+import std.fs
+
+fn plan() -> List<db.Migration> {
+  var author = List<db.Field>.new()
+  author.push(db.text("name").distinct())
+  var book = List<db.Field>.new()
+  book.push(db.text("title"))
+  book.push(db.reference("author", "author").indexed())
+  book.push(db.integer("pages").optional())
+  var tag = List<db.Field>.new()
+  tag.push(db.text("name"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("author"), move author))
+  ops.push(db.Op.CreateModel(String.from("book"), move book))
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateRelation(String.from("book"), String.from("tags"), String.from("tag")))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001_start", move ops))
+  return move out
+}
+
+fn row(a: view String, b: view String, c: view String) -> List<(String, String)> {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("title"), a.clone()))
+  pairs.push((String.from("author"), b.clone()))
+  pairs.push((String.from("pages"), c.clone()))
+  return move pairs
+}
+
+fn named(name: view String) -> List<(String, String)> {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("name"), name.clone()))
+  return move pairs
+}
+
+fn ids(rows: view List<db.Row>) -> String {
+  var out = String.new()
+  for i in 0..rows.len() { out.push_str("{rows.at(i).id};") }
+  return move out
+}
+
+fn seed(database: view db.Database) {
+  let _ = database.migrate(plan()).unwrap()
+  assert(database.insert("author", named("Ada")).is_ok())
+  assert(database.insert("author", named("Bo")).is_ok())
+  assert(database.insert("book", row("One", "1", "100")).is_ok())
+  assert(database.insert("book", row("Two", "2", "200")).is_ok())
+  assert(database.insert("book", row("Three", "1", "")).is_ok())
+}
+
+test "the index follows inserts, updates and deletes" {
+  let database = db.memory()
+  seed(database)
+  assert(ids(database.filter("book", "author", "1")).eq("1;3;"))
+  assert(database.update("book", 2, row("Two", "1", "200")).is_ok())
+  assert(ids(database.filter("book", "author", "1")).eq("1;2;3;"))
+  assert(ids(database.filter("book", "author", "2")).eq(""))
+  assert(database.delete("book", 1).unwrap())
+  assert(ids(database.query("book").filter("author", "1").all().unwrap()).eq("2;3;"))
+  assert(database.insert("author", named("Ada")).is_err())
+  assert(database.update("author", 1, named("Ada")).is_ok())
+  assert(database.update("author", 2, named("Cy")).is_ok())
+  assert(database.insert("author", named("Bo")).is_ok())
+}
+
+test "indexed and other conditions combine" {
+  let database = db.memory()
+  seed(database)
+  assert(ids(database.query("book").filter("author", "1").filter("title__startswith", "T").all().unwrap()).eq("3;"))
+  assert(ids(database.query("book").exclude("author", "1").all().unwrap()).eq("2;"))
+  assert(ids(database.query("book").filter("author", "1").order_by("-title").all().unwrap()).eq("3;1;"))
+}
+
+test "relations are followed through their index" {
+  let database = db.memory()
+  seed(database)
+  assert(database.insert("tag", named("sea")).is_ok())
+  assert(database.insert("tag", named("sky")).is_ok())
+  assert(database.link("book", "tags", 1, 2).unwrap())
+  assert(database.link("book", "tags", 3, 2).unwrap())
+  assert(!database.link("book", "tags", 3, 2).unwrap())
+  assert(ids(database.query("book").filter("tags__name", "sky").all().unwrap()).eq("1;3;"))
+  assert(ids(database.query("author").filter("book__title", "Two").all().unwrap()).eq("2;"))
+  assert(database.unlink("book", "tags", 1, 2).unwrap())
+  assert(ids(database.query("book").filter("tags__name", "sky").all().unwrap()).eq("3;"))
+}
+
+test "a rolled back transaction leaves the index as it was" {
+  let database = db.memory()
+  seed(database)
+  let outcome = database.atomic(|inner| {
+    let _ = inner.delete("book", 1)
+    return Err("no")
+  })
+  assert(outcome.is_err())
+  assert(ids(database.filter("book", "author", "1")).eq("1;3;"))
+}
+
+test "the index is rebuilt when the files are read again" {
+  let path = "/tmp/yurt-index-test.json"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.log")
+  let first = db.open(path).unwrap()
+  seed(first)
+  assert(first.compact().is_ok())
+  assert(first.delete("book", 1).unwrap())
+  let again = db.open(path).unwrap()
+  assert(ids(again.filter("book", "author", "1")).eq("3;"))
+  assert(again.insert("author", named("Bo")).is_err())
+  assert(again.flush().is_ok())
+  assert(again.filter("book", "author", "1").is_empty())
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.log")
+}
+
+test "groups count, add and average" {
+  let database = db.memory()
+  seed(database)
+  let groups = database.query("book").order_by("title").group_by("author").unwrap()
+  assert(groups.len() == 2)
+  assert(groups.at(0).key.eq("1") && groups.at(0).count() == 2)
+  assert(groups.at(0).sum("pages").unwrap() == 100)
+  assert(groups.at(0).average("pages").unwrap().unwrap() == 100.0)
+  assert(groups.at(1).sum("pages").unwrap() == 200)
+  assert(groups.at(1).sum("title").is_err())
+  assert(database.query("book").group_by("nothing").is_err())
+}
