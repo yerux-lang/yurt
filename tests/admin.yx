@@ -1,0 +1,144 @@
+// The admin: many-to-many choices, list filters and bulk actions, through HTTP.
+import accounts
+import auth
+import autoadmin
+import db
+import std.http.server
+import templates
+import testing
+import yurt
+
+struct Nothing { name: String }
+
+fn names(first: Text, second: Text) -> List<String> {
+  var out = List<String>.new()
+  out.push(String.from(first))
+  if !String.from(second).is_empty() { out.push(String.from(second)) }
+  return move out
+}
+
+fn plan() -> List<db.Migration> {
+  var tag = List<db.Field>.new()
+  tag.push(db.text("name"))
+  var states = List<String>.new()
+  states.push(String.from("draft"))
+  states.push(String.from("live"))
+  var post = List<db.Field>.new()
+  post.push(db.text("title"))
+  post.push(db.choice("status", move states).with_default("draft"))
+  var note = List<db.Field>.new()
+  note.push(db.reference("post", "post"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateModel(String.from("post"), move post))
+  ops.push(db.Op.CreateModel(String.from("note"), move note))
+  ops.push(db.Op.CreateRelation(String.from("post"), String.from("tags"), String.from("tag")))
+  var out = List<db.Migration>.new()
+  out.push(accounts.migration())
+  out.push(db.migration("0002_blog", move ops))
+  return move out
+}
+
+fn values(first: Text, second: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from(first), second.clone()))
+  return move out
+}
+
+fn publish(database: view db.Database, id: Int) -> Result<Bool, String> {
+  match database.update("post", id, values("status", "live")) {
+    Ok(_) => { return Ok(true) }
+    Err(_) => { return Err("cannot publish") }
+  }
+}
+
+fn refuse_second(database: view db.Database, id: Int) -> Result<Bool, String> {
+  if id == 2 { return Err("not the second one") }
+  return publish(database, id)
+}
+
+fn client(database: view db.Database) -> testing.Client<Nothing> {
+  let _ = database.migrate(plan()).unwrap()
+  assert(accounts.create_user(database, "root", "correct horse battery", "superuser").is_ok())
+  assert(database.insert("tag", values("name", "sea")).is_ok())
+  assert(database.insert("tag", values("name", "sky")).is_ok())
+  assert(database.insert("post", values("title", "First")).is_ok())
+  assert(database.insert("post", values("title", "Second")).is_ok())
+  var admin = autoadmin.site("Test")
+  admin.register("post", names("title", "status"))
+  admin.list_filter("post", names("status", "tags"))
+  admin.action("post", "publish", "Publish", publish)
+  admin.action("post", "half", "Publish some", refuse_second)
+  let routes = yurt.router<Nothing>()
+  var app = yurt.app(Nothing { name: String.new() }, auth.configure("test only; not a deployed session secret", server.session_config()).unwrap(), templates.registry(), move routes)
+  app.install(database.handle(), accounts.roles(), move admin)
+  var browser = testing.client(move app)
+  assert(browser.login("root", "correct horse battery").unwrap())
+  return move browser
+}
+
+test "the change form ticks and saves many-to-many relations" {
+  let database = db.test_database()
+  var browser = client(database)
+  var pairs = values("title", "First")
+  pairs.push((String.from("status"), String.from("draft")))
+  pairs.push((String.from("tags"), String.new()))
+  pairs.push((String.from("tags"), String.from("2")))
+  assert(browser.submit("/admin/post/1/", pairs).unwrap().status == 303)
+  assert(database.related("post", "tags", 1).len() == 1)
+  let page = browser.get("/admin/post/1/").unwrap()
+  assert(page.body.contains("value=\"2\" checked> sky"))
+  assert(page.body.contains("value=\"1\"> sea"))
+  pairs.push((String.from("tags"), String.from("1")))
+  assert(browser.submit("/admin/post/1/", pairs).unwrap().status == 303)
+  assert(database.related("post", "tags", 1).len() == 2)
+  pairs.push((String.from("tags"), String.from("9")))
+  assert(browser.submit("/admin/post/1/", pairs).unwrap().status == 422)
+  assert(database.related("post", "tags", 1).len() == 2)
+  var none = values("title", "First")
+  none.push((String.from("tags"), String.new()))
+  assert(browser.submit("/admin/post/1/", none).unwrap().status == 303)
+  assert(database.related("post", "tags", 1).is_empty())
+}
+
+test "list filters narrow by choice and by relation" {
+  let database = db.test_database()
+  var browser = client(database)
+  assert(database.update("post", 2, values("status", "live")).is_ok())
+  assert(database.link("post", "tags", 1, 1).unwrap())
+  let live = browser.get("/admin/post/?f_status=live").unwrap()
+  assert(live.body.contains("<td>Second</td>") && !live.body.contains("<td>First</td>"))
+  assert(live.body.contains("f_status=live"))
+  let tagged = browser.get("/admin/post/?f_tags=1").unwrap()
+  assert(tagged.body.contains("<td>First</td>") && !tagged.body.contains("<td>Second</td>"))
+  let both = browser.get("/admin/post/?f_tags=1&f_status=live").unwrap()
+  assert(both.body.contains("0 rows"))
+}
+
+test "bulk actions change or delete the ticked rows, all or none" {
+  let database = db.test_database()
+  var browser = client(database)
+  var failing = values("action", "half")
+  failing.push((String.from("ids"), String.from("1")))
+  failing.push((String.from("ids"), String.from("2")))
+  let refused = browser.submit("/admin/post/", failing).unwrap()
+  assert(refused.status == 409)
+  assert(database.filter("post", "status", "live").is_empty())
+  var publishing = values("action", "publish")
+  publishing.push((String.from("ids"), String.from("1")))
+  assert(browser.submit("/admin/post/", publishing).unwrap().status == 303)
+  assert(database.filter("post", "status", "live").len() == 1)
+  assert(browser.submit("/admin/post/", values("action", "publish")).unwrap().status == 422)
+  var deleting = values("action", "delete")
+  deleting.push((String.from("ids"), String.from("1")))
+  deleting.push((String.from("ids"), String.from("2")))
+  assert(browser.submit("/admin/post/", deleting).unwrap().status == 200)
+  assert(database.count("post") == 2)
+  assert(database.insert("note", values("post", "2")).is_ok())
+  deleting.push((String.from("confirm"), String.from("yes")))
+  assert(browser.submit("/admin/post/", deleting).unwrap().status == 409)
+  assert(database.count("post") == 2)
+  assert(database.delete("note", 1).unwrap())
+  assert(browser.submit("/admin/post/", deleting).unwrap().status == 303)
+  assert(database.count("post") == 0)
+}

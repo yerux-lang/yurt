@@ -77,6 +77,20 @@ app.install(database.handle(), accounts.roles(), admin)
 - **Tests** (`yurt.testing`): `client.login(user, password)`, `client.submit(path, pairs)` (adds the CSRF token),
   `get`, `post`, `header` and `csrf_token`.
 
+## Admin
+
+```yerux
+var admin = autoadmin.site("Blog")
+admin.register("post", columns)                 // List<String> of fields; empty shows all
+admin.list_filter("post", filters)              // fields or many-to-many relations: a sidebar
+admin.action("post", "publish", "Publish selected", publish)
+```
+
+The add and change forms show the model's many-to-many relations as check boxes. A list with ticked rows
+can run its actions (offered to users with `post.change`) or delete them (`post.delete`, after a
+confirmation). An action is a function `(database, id) -> Result<Bool, String>` and the whole selection runs
+in one transaction: one `Err` and nothing changes.
+
 ## Toolkit
 
 Add a path dependency named `yurt` pointing at this directory. Use the modules below directly.
@@ -235,11 +249,11 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, exact-match indexes, unique fields, hooks, transactions (nested ones act as savepoints), append-log storage | one-to-one, cascade options, annotations, `F` expressions, ordered and composite indexes, other backends, rename detection, many-to-many in the admin |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, exact-match indexes, unique fields, hooks, transactions (nested ones act as savepoints), append-log storage | one-to-one, cascade options, annotations, `F` expressions, ordered and composite indexes, other backends, rename detection |
 | Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, permissions, login, logout, password change, path rules | password reset, password validators, login throttling |
-| Admin | list, search, sort, pages, add, change, delete | filters, bulk actions, inlines, history |
+| Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions | inlines, history, date hierarchy |
 | Commands | migrate, makemigrations, showmigrations, createsuperuser, dumpdata, loaddata, flush, collectstatic | startproject, startapp, shell, runserver, test, check, custom commands |
 | Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |
 | Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |

@@ -8,22 +8,36 @@ import db
 import forms
 import template_engine as template
 
-pub struct ModelAdmin { model: String, columns: List<String> }
+pub struct ModelAdmin { model: String, columns: List<String>, filters: List<String> }
 
-derive Clone for ModelAdmin
+// the function of a bulk action, shared by the threads that serve requests
+struct Run { call: shared fn(view db.Database, Int) -> Result<Bool, String> }
 
-pub struct Site { title: String, models: List<ModelAdmin>, page_size: Int }
+struct Action { model: String, name: String, label: String, run: Shared<Run> }
 
-derive Clone for Site
+pub struct Site { title: String, models: List<ModelAdmin>, actions: List<Action>, page_size: Int }
 
 pub fn site(title: view String) -> Site {
-  return Site { title: title.clone(), models: List<ModelAdmin>.new(), page_size: 50 }
+  return Site { title: title.clone(), models: List<ModelAdmin>.new(), actions: List<Action>.new(), page_size: 50 }
 }
 
 impl Site {
   /// Show `model` in the admin. `columns` are the list's columns; empty shows every field.
   fn register(mut self, model: view String, columns: List<String>) {
-    self.models.push(ModelAdmin { model: model.clone(), columns: move columns })
+    self.models.push(ModelAdmin { model: model.clone(), columns: move columns, filters: List<String>.new() })
+  }
+
+  /// Offer to narrow the list of a registered model by the values of these fields or many-to-many relations.
+  fn list_filter(mut self, model: view String, names: view List<String>) {
+    for i in 0..self.models.len() {
+      if self.models.at(i).model.eq(model) { self.models[i].filters = names.clone() }
+    }
+  }
+
+  /// A bulk action for the rows ticked in the list of `model`, offered to users with "<model>.change". `run`
+  /// gets each id; the action is a transaction, so an `Err` undoes what it did to the other rows.
+  fn action(mut self, model: view String, name: view String, label: view String, run: shared fn(view db.Database, Int) -> Result<Bool, String>) {
+    self.actions.push(Action { model: model.clone(), name: name.clone(), label: label.clone(), run: Shared.new(Run { call: move run }) })
   }
 }
 
@@ -85,7 +99,7 @@ fn layout(site: view Site, status: Int, title: view String, user: view auth.User
   var page = String.from("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">")
   page.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
   page.push_str("<title>{template.escape(title)} | {template.escape(site.title)}</title>")
-  page.push_str("<style>body{{font:15px system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}}table{{border-collapse:collapse;width:100%}}th,td{{border-bottom:1px solid #ddd;padding:.4rem;text-align:left}}nav{{display:flex;gap:1rem;align-items:center}}nav form{{margin-left:auto}}label{{display:block;font-weight:600}}input,select,textarea{{font:inherit;max-width:100%}}.errors{{color:#a00}}</style>")
+  page.push_str("<style>body{{font:15px system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}}table{{border-collapse:collapse;width:100%}}th,td{{border-bottom:1px solid #ddd;padding:.4rem;text-align:left}}nav{{display:flex;gap:1rem;align-items:center}}nav form{{margin-left:auto}}label{{display:block;font-weight:600}}fieldset label{{display:inline-block;font-weight:400;margin-right:1rem}}aside{{float:right;margin:0 0 1rem 2rem}}aside ul{{list-style:none;padding:0}}aside .on{{font-weight:700}}input,select,textarea{{font:inherit;max-width:100%}}.errors{{color:#a00}}</style>")
   page.push_str("<nav><a href=\"/admin/\">{template.escape(site.title)}</a><form method=\"post\" action=\"/accounts/logout/\">")
   page.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">{template.escape(user.name)} <button>Sign out</button></form></nav>")
   page.push_str("<h1>{template.escape(title)}</h1>")
@@ -144,10 +158,102 @@ fn sort_key(spec: view db.Field, text: view String) -> String {
   return text.to_lower()
 }
 
-fn list_page(site: view Site, entry: view ModelAdmin, database: view db.Database, user: view auth.User, token: view String, request: view server.Request) -> server.Response {
+// the (name, owner's target) of the many-to-many relations of a model
+fn relations_of(database: view db.Database, model: view String) -> List<(String, String)> {
+  let all = database.relations()
+  var out = List<(String, String)>.new()
+  for i in 0..all.len() {
+    if all.at(i).0.eq(model) { out.push((all.at(i).1.clone(), all.at(i).2.clone())) }
+  }
+  return move out
+}
+
+fn target_of(relations: view List<(String, String)>, name: view String) -> String {
+  for i in 0..relations.len() {
+    if relations.at(i).0.eq(name) { return relations.at(i).1.clone() }
+  }
+  return String.new()
+}
+
+// the values a filter offers, as (value, label)
+fn filter_choices(database: view db.Database, model: view String, name: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  let target = target_of(relations_of(database, model), name)
+  if !target.is_empty() { return options(database, target) }
+  let fields = database.fields(model)
+  let at = find_field(fields, name)
+  if at < 0 { return move out }
+  let spec = fields.at(at)
+  match spec.kind {
+    db.Kind.Password => {}
+    db.Kind.Boolean => {
+      out.push((String.from("true"), String.from("Yes")))
+      out.push((String.from("false"), String.from("No")))
+    }
+    db.Kind.Choice => {
+      for i in 0..spec.choices.len() { out.push((spec.choices.at(i).clone(), spec.choices.at(i).clone())) }
+    }
+    db.Kind.Reference => { return options(database, spec.target) }
+    _ => {
+      let rows = database.all(model)
+      var seen = Map<String, Bool>.new()
+      for i in 0..rows.len() {
+        let value = rows.at(i).text(name)
+        if value.is_empty() || seen.contains(value) { continue }
+        seen.insert(value.clone(), true)
+        out.push((value.clone(), value.clone()))
+      }
+    }
+  }
+  return move out
+}
+
+// the ids of the rows that pass every chosen filter
+fn narrowed(database: view db.Database, model: view String, chosen: view List<(String, String)>) -> List<db.Row> {
+  var query = database.query(model)
+  let relations = relations_of(database, model)
+  for i in 0..chosen.len() {
+    var path = chosen.at(i).0.clone()
+    if !target_of(relations, path).is_empty() { path.push_str("__id") }
+    query = query.filter(path, chosen.at(i).1)
+  }
+  match query.all() {
+    Ok(rows) => { return rows.clone() }
+    Err(_) => { return List<db.Row>.new() }
+  }
+}
+
+// the query string that keeps the search, the order and the filters (but the one named `without`)
+fn keeping(query: view String, order: view String, chosen: view List<(String, String)>, without: view String) -> String {
+  var out = "q={template.quote(query)}&amp;o={template.quote(order)}"
+  for i in 0..chosen.len() {
+    if chosen.at(i).0.eq(without) { continue }
+    out.push_str("&amp;f_{template.quote(chosen.at(i).0)}={template.quote(chosen.at(i).1)}")
+  }
+  return move out
+}
+
+fn actions_for(site: view Site, model: view String, user: view auth.User) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  if may(user, "{model}.change") {
+    for i in 0..site.actions.len() {
+      if site.actions.at(i).model.eq(model) { out.push((site.actions.at(i).name.clone(), site.actions.at(i).label.clone())) }
+    }
+  }
+  if may(user, "{model}.delete") { out.push((String.from("delete"), String.from("Delete selected"))) }
+  return move out
+}
+
+fn list_page(site: view Site, entry: view ModelAdmin, database: view db.Database, user: view auth.User, token: view String, request: view server.Request, status: Int, problem: view String) -> server.Response {
   let fields = database.fields(entry.model)
   let columns = visible_columns(entry, fields)
-  let rows = database.all(entry.model)
+  var chosen = List<(String, String)>.new()
+  let asked_for = server.query_pairs(request).unwrap_or(List<(String, String)>.new())
+  for i in 0..entry.filters.len() {
+    let value = forms.value(asked_for, "f_{entry.filters.at(i)}")
+    if !value.is_empty() { chosen.push((entry.filters.at(i).clone(), value.clone())) }
+  }
+  let rows = narrowed(database, entry.model, chosen)
   let query = server.query_param(request, "q").unwrap_or(String.new())
   var order = server.query_param(request, "o").unwrap_or(String.new())
   var descending = false
@@ -184,38 +290,140 @@ fn list_page(site: view Site, entry: view ModelAdmin, database: view db.Database
   }
   if !order.is_empty() { sort.stable_by(cells, compare_cells) }
   if descending { cells.reverse() }
+  var sorted_by = order.clone()
+  if descending { sorted_by = "-{order}" }
 
   var number = 1
   let asked = server.query_param(request, "p").unwrap_or(String.new())
   if !asked.parse_int(number) || number < 1 || number > 1000000 { number = 1 }
   let first = (number - 1) * site.page_size
 
-  var body = String.new()
+  var body = problem.clone()
   if may(user, "{entry.model}.add") { body.push_str("<p><a href=\"/admin/{entry.model}/add/\">Add</a></p>") }
-  body.push_str("<form method=\"get\"><input type=\"search\" name=\"q\" value=\"{template.escape(query)}\"> <button>Search</button></form>")
+  body.push_str("<form method=\"get\"><input type=\"search\" name=\"q\" value=\"{template.escape(query)}\">")
+  for i in 0..chosen.len() {
+    body.push_str("<input type=\"hidden\" name=\"f_{template.escape(chosen.at(i).0)}\" value=\"{template.escape(chosen.at(i).1)}\">")
+  }
+  body.push_str(" <button>Search</button></form>")
+
+  if !entry.filters.is_empty() {
+    body.push_str("<aside><h2>Filter</h2>")
+    for i in 0..entry.filters.len() {
+      let name = entry.filters.at(i).clone()
+      var current = String.new()
+      for k in 0..chosen.len() {
+        if chosen.at(k).0.eq(name) { current = chosen.at(k).1.clone() }
+      }
+      let rest = keeping(query, sorted_by, chosen, name)
+      var mark = ""
+      if current.is_empty() { mark = " class=\"on\"" }
+      body.push_str("<h3>{template.escape(forms.label(name))}</h3><ul><li><a{mark} href=\"?{rest}\">All</a></li>")
+      let choices = filter_choices(database, entry.model, name)
+      for k in 0..choices.len() {
+        var on = ""
+        if choices.at(k).0.eq(current) { on = " class=\"on\"" }
+        body.push_str("<li><a{on} href=\"?{rest}&amp;f_{template.quote(name)}={template.quote(choices.at(k).0)}\">{template.escape(choices.at(k).1)}</a></li>")
+      }
+      body.push_str("</ul>")
+    }
+    body.push_str("</aside>")
+  }
+
+  let actions = actions_for(site, entry.model, user)
+  let selecting = !actions.is_empty()
+  if selecting {
+    body.push_str("<form method=\"post\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">")
+    body.push_str("<p><label>Action <select name=\"action\"><option value=\"\">-</option>")
+    for i in 0..actions.len() { body.push_str("<option value=\"{template.escape(actions.at(i).0)}\">{template.escape(actions.at(i).1)}</option>") }
+    body.push_str("</select></label> <button>Go</button></p>")
+  }
   body.push_str("<table><thead><tr>")
+  if selecting { body.push_str("<th></th>") }
+  let kept = keeping(query, "", chosen, "")
   for c in 0..columns.len() {
     let name = columns.at(c).name.clone()
     var direction = name.clone()
     if name.eq(order) && !descending { direction = "-{name}" }
-    body.push_str("<th><a href=\"?o={direction}&amp;q={template.quote(query)}\">{template.escape(forms.label(name))}</a></th>")
+    body.push_str("<th><a href=\"?{kept}&amp;o={direction}\">{template.escape(forms.label(name))}</a></th>")
   }
   body.push_str("<th></th></tr></thead><tbody>")
   for r in first..cells.len() {
     if r >= first + site.page_size { break }
     let cell = cells.at(r)
     body.push_str("<tr>")
+    if selecting { body.push_str("<td><input type=\"checkbox\" name=\"ids\" value=\"{cell.row.id}\" aria-label=\"Select {cell.row.id}\"></td>") }
     for c in 0..cell.texts.len() { body.push_str("<td>{template.escape(cell.texts.at(c))}</td>") }
     body.push_str("<td>")
     if may(user, "{entry.model}.change") { body.push_str("<a href=\"/admin/{entry.model}/{cell.row.id}/\">Edit</a> ") }
     if may(user, "{entry.model}.delete") { body.push_str("<a href=\"/admin/{entry.model}/{cell.row.id}/delete/\">Delete</a>") }
     body.push_str("</td></tr>")
   }
-  body.push_str("</tbody></table><p>{cells.len()} rows")
-  if number > 1 { body.push_str(" <a href=\"?p={number - 1}&amp;o={template.quote(order)}&amp;q={template.quote(query)}\">Previous</a>") }
-  if cells.len() > first + site.page_size { body.push_str(" <a href=\"?p={number + 1}&amp;o={template.quote(order)}&amp;q={template.quote(query)}\">Next</a>") }
+  body.push_str("</tbody></table>")
+  if selecting { body.push_str("</form>") }
+  body.push_str("<p>{cells.len()} rows")
+  let paging = keeping(query, sorted_by, chosen, "")
+  if number > 1 { body.push_str(" <a href=\"?p={number - 1}&amp;{paging}\">Previous</a>") }
+  if cells.len() > first + site.page_size { body.push_str(" <a href=\"?p={number + 1}&amp;{paging}\">Next</a>") }
   body.push_str("</p>")
-  return layout(site, 200, forms.label(entry.model), user, token, body)
+  return layout(site, status, forms.label(entry.model), user, token, body)
+}
+
+fn call_run(run: view Run, database: view db.Database, id: Int) -> Result<Bool, String> {
+  return run.call(database, id)
+}
+
+// a posted action on the ticked rows
+fn bulk(site: view Site, entry: view ModelAdmin, database: view db.Database, sessions: view auth.Auth, user: view auth.User, token: view String, request: view server.Request) -> server.Response {
+  let sent = match forms.secure(request, sessions) {
+    Ok(value) => { move value }
+    Err(answer) => { return move answer }
+  }
+  let action = forms.value(sent.fields, "action")
+  var ids = List<Int>.new()
+  for i in 0..sent.fields.len() {
+    if !sent.fields.at(i).0.eq("ids") { continue }
+    var id = 0
+    let written = sent.fields.at(i).1.clone()
+    if written.parse_int(id) && id > 0 && !ids.contains(id) { ids.push(id) }
+  }
+  if action.is_empty() || ids.is_empty() {
+    return list_page(site, entry, database, user, token, request, 422, "<p class=\"errors\">Choose an action and at least one row.</p>")
+  }
+  let offered = actions_for(site, entry.model, user)
+  var allowed = false
+  for i in 0..offered.len() {
+    if offered.at(i).0.eq(action) { allowed = true }
+  }
+  if !allowed { return server.text(403, "that action is not allowed") }
+
+  let deleting = action.eq("delete")
+  if deleting && !forms.value(sent.fields, "confirm").eq("yes") {
+    var body = "<p>This removes {ids.len()} rows for good.</p><form method=\"post\">"
+    body.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{token}\"><input type=\"hidden\" name=\"action\" value=\"delete\"><input type=\"hidden\" name=\"confirm\" value=\"yes\">")
+    for i in 0..ids.len() { body.push_str("<input type=\"hidden\" name=\"ids\" value=\"{ids.at(i)}\">") }
+    body.push_str("<button>Delete</button> <a href=\"/admin/{entry.model}/\">Cancel</a></form>")
+    return layout(site, 200, "Delete {ids.len()} rows", user, token, body)
+  }
+
+  var chosen = -1
+  for i in 0..site.actions.len() {
+    if site.actions.at(i).model.eq(entry.model) && site.actions.at(i).name.eq(action) { chosen = i }
+  }
+  let outcome = database.atomic(|tx| {
+    for i in 0..ids.len() {
+      if tx.get(entry.model, ids.at(i)).is_none() { continue }
+      if deleting {
+        let _ = tx.delete(entry.model, ids.at(i))?
+      } else {
+        let _ = call_run(site.actions.at(chosen).run.get(), tx, ids.at(i))?
+      }
+    }
+    return Ok(true)
+  })
+  match outcome {
+    Ok(_) => { return see_other("/admin/{entry.model}/") }
+    Err(why) => { return list_page(site, entry, database, user, token, request, 409, "<p class=\"errors\">Nothing was changed: {template.escape(why)}</p>") }
+  }
 }
 
 fn form_page(site: view Site, entry: view ModelAdmin, database: view db.Database, user: view auth.User, token: view String, status: Int, title: view String, values: view List < (String, String) >, errors: view validation.Errors) -> server.Response {
@@ -239,6 +447,25 @@ fn form_page(site: view Site, entry: view ModelAdmin, database: view db.Database
     body.push_str(forms.messages(errors, spec.name))
     body.push_str("</p>")
   }
+  let relations = relations_of(database, entry.model)
+  for i in 0..relations.len() {
+    let name = relations.at(i).0.clone()
+    var ticked = List<String>.new()
+    for k in 0..values.len() {
+      if values.at(k).0.eq(name) { ticked.push(values.at(k).1.clone()) }
+    }
+    body.push_str("<fieldset><legend>{template.escape(forms.label(name))}</legend>")
+    // so that a form with nothing ticked still says the relation was shown
+    body.push_str("<input type=\"hidden\" name=\"{name}\" value=\"\">")
+    let choices = options(database, relations.at(i).1)
+    for k in 0..choices.len() {
+      var mark = ""
+      if ticked.contains(choices.at(k).0) { mark = " checked" }
+      body.push_str("<label><input type=\"checkbox\" name=\"{name}\" value=\"{choices.at(k).0}\"{mark}> {template.escape(choices.at(k).1)}</label>")
+    }
+    body.push_str(forms.messages(errors, name))
+    body.push_str("</fieldset>")
+  }
   body.push_str("<button>Save</button></form>")
   return layout(site, status, title, user, token, body)
 }
@@ -258,6 +485,11 @@ fn edit(site: view Site, entry: view ModelAdmin, database: view db.Database, ses
       Some(row) => { values = row.pairs() }
       None => { return server.text(404, "no such row") }
     }
+    let relations = relations_of(database, entry.model)
+    for i in 0..relations.len() {
+      let linked = database.related(entry.model, relations.at(i).0, id)
+      for k in 0..linked.len() { values.push((relations.at(i).0.clone(), "{linked.at(k).id}")) }
+    }
   }
   if !may(user, permission) { return server.text(403, "permission {permission} required") }
   if request.method.eq("GET") || request.method.eq("HEAD") {
@@ -269,11 +501,43 @@ fn edit(site: view Site, entry: view ModelAdmin, database: view db.Database, ses
     Err(answer) => { return move answer }
   }
   let data = forms.complete(database.fields(entry.model), sent.fields)
+  // the many-to-many choices are checked before the row is saved
+  let relations = relations_of(database, entry.model)
+  var errors = validation.new()
+  var links = List<List<Int>>.new()
+  var sent_links = List<Bool>.new()
+  for i in 0..relations.len() {
+    let name = relations.at(i).0.clone()
+    var ids = List<Int>.new()
+    var present = false
+    for k in 0..sent.fields.len() {
+      if !sent.fields.at(k).0.eq(name) { continue }
+      present = true
+      let written = sent.fields.at(k).1.clone()
+      if written.is_empty() { continue }
+      var target = 0
+      if !written.parse_int(target) || database.get(relations.at(i).1, target).is_none() {
+        validation.add(errors, name, "no such {relations.at(i).1}")
+      } else { ids.push(target) }
+    }
+    links.push(move ids)
+    sent_links.push(present)
+  }
+  if !validation.is_empty(errors) { return form_page(site, entry, database, user, token, 422, title, data, errors) }
   var saved: Result<Int, validation.Errors> = Ok(0)
   if id == 0 { saved = database.insert(entry.model, data) } else { saved = database.update(entry.model, id, data) }
   match saved {
-    Ok(_) => { return see_other("/admin/{entry.model}/") }
-    Err(errors) => { return form_page(site, entry, database, user, token, 422, title, data, errors) }
+    Ok(row) => {
+      for i in 0..relations.len() {
+        if !sent_links.at(i) { continue }
+        match database.set_related(entry.model, relations.at(i).0, row, links.at(i)) {
+          Ok(_) => {}
+          Err(why) => { return server.text(409, "saved, but not its {relations.at(i).0}: {why}") }
+        }
+      }
+      return see_other("/admin/{entry.model}/")
+    }
+    Err(problems) => { return form_page(site, entry, database, user, token, 422, title, data, problems) }
   }
 }
 
@@ -329,7 +593,8 @@ pub fn handle(site: view Site, database: view db.Database, sessions: view auth.A
   let entry = site.models.at(found)
   if parts.len() == 1 {
     if !may(user, "{entry.model}.view") { return server.text(403, "permission {entry.model}.view required") }
-    return list_page(site, entry, database, user, token, request)
+    if request.method.eq("POST") { return bulk(site, entry, database, sessions, user, token, request) }
+    return list_page(site, entry, database, user, token, request, 200, "")
   }
   if parts.len() == 2 && parts.at(1).eq("add") {
     return edit(site, entry, database, sessions, user, token, request, 0)

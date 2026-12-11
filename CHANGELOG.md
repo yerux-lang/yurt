@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Admin: many-to-many relations in the forms, `list_filter` sidebars and bulk actions (`action`, and deleting
+  the selection); `database.set_related`.
+
 - `Field.indexed()`: in-memory indexes for exact lookups and relations; unique fields and relation tables have
   one already.
 - `query.group_by(field)`: the rows of each value, with `count`, `sum` and `average`.

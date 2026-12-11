@@ -1401,6 +1401,34 @@ impl Database {
     return Ok(!found.is_empty())
   }
 
+  /// Make `targets` the rows `id` of `owner` is linked with through `name`: all the changes or none. False
+  /// when they already were.
+  fn set_related(view self, owner: view String, name: view String, id: Int, targets: view List<Int>) -> Result<Bool, String> {
+    let current = self.related(owner, name, id)
+    var held = List<Int>.new()
+    for i in 0..current.len() { held.push(current.at(i).id) }
+    var added = List<Int>.new()
+    var removed = List<Int>.new()
+    for i in 0..targets.len() {
+      if !held.contains(targets.at(i)) && !added.contains(targets.at(i)) { added.push(targets.at(i)) }
+    }
+    for i in 0..held.len() {
+      if !targets.contains(held.at(i)) { removed.push(held.at(i)) }
+    }
+    if added.is_empty() && removed.is_empty() { return Ok(false) }
+    let _ = self.atomic(|tx| {
+      for i in 0..removed.len() { let _ = tx.unlink(owner, name, id, removed.at(i))? }
+      for i in 0..added.len() {
+        match tx.link(owner, name, id, added.at(i)) {
+          Ok(_) => {}
+          Err(problems) => { return Err(validation.display(problems)) }
+        }
+      }
+      return Ok(true)
+    })?
+    return Ok(true)
+  }
+
   /// The rows `id` of `owner` is linked with, in the order they were linked.
   fn related(view self, owner: view String, name: view String, id: Int) -> List<Row> {
     let table = "{owner}_{name}"
