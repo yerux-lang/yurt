@@ -1,0 +1,87 @@
+// `yerux run src/main.yx -- createsuperuser DB NAME`, `-- serve DB PORT`; with no arguments, a tour.
+import blog
+import yurt
+import yurt.accounts
+import yurt.db
+import yurt.testing
+import std.env
+import std.validation
+
+fn open(path: view String) -> Option<db.Database> {
+  match db.open(path) {
+    Ok(database) => { return Some(move database) }
+    Err(problem) => { print(problem); return None }
+  }
+}
+
+fn create_superuser(path: view String, name: view String) -> Int {
+  let database = match open(path) { Some(value) => { move value } None => { return 1 } }
+  match database.migrate(blog.plan()) {
+    Ok(_) => {}
+    Err(problem) => { print(problem); return 1 }
+  }
+  let password = match env.get("BLOG_PASSWORD") {
+    Some(value) => { move value }
+    None => { print("set BLOG_PASSWORD (8 characters or more)"); return 2 }
+  }
+  match accounts.create_user(database, name, password, "superuser") {
+    Ok(id) => { print("created user {id}"); return 0 }
+    Err(errors) => { print(validation.display(errors)); return 1 }
+  }
+}
+
+fn serve(path: view String, port: Int) -> Int {
+  let database = match open(path) { Some(value) => { move value } None => { return 1 } }
+  let key = match env.get("BLOG_SESSION_KEY") {
+    Some(value) => { move value }
+    None => { print("set BLOG_SESSION_KEY to a secret of at least 32 bytes"); return 2 }
+  }
+  match blog.application(move database, key, 20) {
+    Ok(app) => { return yurt.serve(move app, port) }
+    Err(problem) => { print(problem); return 1 }
+  }
+}
+
+fn row(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn tour() -> Int {
+  let database = db.test_database()
+  let app = match blog.application(database.handle(), "tour only; not a deployed session secret", 20) {
+    Ok(value) => { move value }
+    Err(problem) => { print(problem); return 1 }
+  }
+  match database.insert("post", row(["title", "Hello", "slug", "hello", "author", "ada", "body", "First post.", "status", "published"])) {
+    Ok(_) => {}
+    Err(errors) => { print(validation.display(errors)); return 1 }
+  }
+  var client = testing.client(move app)
+  match client.get("/") {
+    Ok(page) => { print(page.body); return 0 }
+    Err(problem) => { print(problem); return 1 }
+  }
+}
+
+fn run() -> Int {
+  let args = env.args()
+  var port = 0
+  if args.len() == 4 && args.at(1).eq("createsuperuser") { return create_superuser(args.at(2), args.at(3)) }
+  if args.len() == 4 && args.at(1).eq("serve") && args.at(3).parse_int(port) && port > 0 && port <= 65535 {
+    return serve(args.at(2), port)
+  }
+  if args.len() == 1 { return tour() }
+  print("usage: yerux run src/main.yx -- createsuperuser DB NAME | serve DB PORT")
+  return 2
+}
+
+fn main() {
+  let status = run()
+  if status != 0 { env.exit(status) }
+}

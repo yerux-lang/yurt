@@ -1,0 +1,230 @@
+// A blog with comments that wait for a moderator: public pages, forms with CSRF and messages, groups, and the
+// admin with filters, many-to-many tags and bulk actions.
+import yurt
+import yurt.accounts
+import yurt.auth
+import yurt.autoadmin
+import yurt.db
+import yurt.forms
+import yurt.messages
+import yurt.ratelimit
+import yurt.templates
+import std.http.server
+import std.json
+import std.validation
+
+pub struct Blog { comments: ratelimit.Limiter }
+
+fn names(items: view [Text]) -> List<String> {
+  var out = List<String>.new()
+  for i in 0..items.len() { out.push(String.from(items.at(i))) }
+  return move out
+}
+
+fn initial() -> db.Migration {
+  var tag = List<db.Field>.new()
+  tag.push(db.text("name").distinct().limit(40))
+
+  var post = List<db.Field>.new()
+  post.push(db.text("title"))
+  post.push(db.text("slug").distinct().limit(80))
+  post.push(db.text("author").limit(64))
+  post.push(db.long_text("body"))
+  post.push(db.choice("status", names(["draft", "published"])).with_default("draft").indexed())
+
+  var comment = List<db.Field>.new()
+  comment.push(db.reference("post", "post").indexed())
+  comment.push(db.text("name").limit(60))
+  comment.push(db.long_text("body").limit(2000))
+  comment.push(db.choice("status", names(["pending", "approved", "rejected"])).with_default("pending").indexed())
+
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateModel(String.from("post"), move post))
+  ops.push(db.Op.CreateModel(String.from("comment"), move comment))
+  ops.push(db.Op.CreateRelation(String.from("post"), String.from("tags"), String.from("tag")))
+  return db.migration("blog_0001_initial", move ops)
+}
+
+pub fn plan() -> List<db.Migration> {
+  var steps = List<db.Migration>.new()
+  steps.push(accounts.migration())
+  steps.push(initial())
+  steps.push(accounts.groups_migration())
+  return move steps
+}
+
+/// Create the group "moderators", once: its members see posts and decide about comments.
+pub fn seed(database: view db.Database) -> Result<Bool, String> {
+  if database.first("group", "name", "moderators").is_some() { return Ok(false) }
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("name"), String.from("moderators")))
+  pairs.push((String.from("permissions"), String.from("post.view comment.view comment.change comment.delete")))
+  match database.insert("group", pairs) {
+    Ok(_) => { return Ok(true) }
+    Err(errors) => { return Err(validation.display(errors)) }
+  }
+}
+
+fn decide(database: view db.Database, id: Int, status: Text) -> Result<Bool, String> {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("status"), String.from(status)))
+  match database.update("comment", id, pairs) {
+    Ok(_) => { return Ok(true) }
+    Err(errors) => { return Err(validation.display(errors)) }
+  }
+}
+
+fn approve(database: view db.Database, id: Int) -> Result<Bool, String> { return decide(database, id, "approved") }
+
+fn reject(database: view db.Database, id: Int) -> Result<Bool, String> { return decide(database, id, "rejected") }
+
+fn site() -> autoadmin.Site {
+  var admin = autoadmin.site("Blog")
+  admin.register("post", names(["title", "author", "status"]))
+  admin.list_filter("post", names(["status", "tags"]))
+  admin.register("comment", names(["post", "name", "body", "status"]))
+  admin.list_filter("comment", names(["status", "post"]))
+  admin.action("comment", "approve", "Approve", approve)
+  admin.action("comment", "reject", "Reject", reject)
+  admin.register("tag", names(["name"]))
+  admin.register("users", names(["username", "email"]))
+  admin.register("group", names(["name", "permissions"]))
+  return move admin
+}
+
+fn index(state: view Blog, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  var query = services.database.query("post").filter("status", "published").order_by("-id")
+  let wanted = server.query_param(request, "tag").unwrap_or(String.new())
+  if !wanted.is_empty() { query = query.filter("tags__name", wanted) }
+  let rows = match query.all() {
+    Ok(found) => { found.clone() }
+    Err(_) => { return server.text(500, "the posts could not be read") }
+  }
+  let counted = match services.database.query("comment").filter("status", "approved").group_count("post") {
+    Ok(found) => { found.clone() }
+    Err(_) => { return server.text(500, "the comments could not be read") }
+  }
+  var posts = List<json.Value>.new()
+  for i in 0..rows.len() {
+    let row = rows.at(i)
+    var item = json.record()
+    item.put_str("title", row.text("title"))
+    item.put_str("slug", row.text("slug"))
+    item.put_str("author", row.text("author"))
+    var comments = 0
+    for k in 0..counted.len() {
+      if counted.at(k).0.eq("{row.id}") { comments = counted.at(k).1 }
+    }
+    item.put_int("comments", comments)
+    let linked = services.database.related("post", "tags", row.id)
+    var tags = List<json.Value>.new()
+    for k in 0..linked.len() { tags.push(json.Value.Str(linked.at(k).text("name"))) }
+    item.put("tags", json.Value.Arr(move tags))
+    posts.push(item.value())
+  }
+  var data = json.record()
+  data.put("posts", json.Value.Arr(move posts))
+  data.put("messages", messages.data(messages.take(services.accounts, request)))
+  return templates.html(services.templates, "index.html", data.value())
+}
+
+fn slug_of(context: view yurt.Context) -> String {
+  for i in 0..context.route.params.len() {
+    if context.route.params.at(i).0.eq("slug") { return context.route.params.at(i).1.clone() }
+  }
+  return String.new()
+}
+
+// a draft does not exist for the public
+fn published(database: view db.Database, slug: view String) -> Option<db.Row> {
+  let row = database.first("post", "slug", slug)?
+  if !row.text("status").eq("published") { return None }
+  return Some(move row)
+}
+
+fn post(state: view Blog, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let row = match published(services.database, slug_of(context)) {
+    Some(found) => { move found }
+    None => { return server.text(404, "no such post") }
+  }
+  var cookies = server.empty(200)
+  let token = match services.accounts.csrf(request, cookies) {
+    Some(value) => { move value }
+    None => { return server.text(503, "too many sessions") }
+  }
+  let approved = match services.database.query("comment").filter("post", "{row.id}").filter("status", "approved").all() {
+    Ok(found) => { found.clone() }
+    Err(_) => { return server.text(500, "the comments could not be read") }
+  }
+  var comments = List<json.Value>.new()
+  for i in 0..approved.len() {
+    var item = json.record()
+    item.put_str("name", approved.at(i).text("name"))
+    item.put_str("body", approved.at(i).text("body"))
+    comments.push(item.value())
+  }
+  var data = json.record()
+  data.put_str("title", row.text("title"))
+  data.put_str("slug", row.text("slug"))
+  data.put_str("author", row.text("author"))
+  data.put_str("body", row.text("body"))
+  data.put_str("token", token)
+  data.put("comments", json.Value.Arr(move comments))
+  data.put("messages", messages.data(messages.take(services.accounts, request)))
+  var answer = templates.html(services.templates, "post.html", data.value())
+  for i in 0..cookies.headers.len() { server.add_header(answer, cookies.headers.at(i).0, cookies.headers.at(i).1) }
+  return move answer
+}
+
+// back to the post, with a message for the next page
+fn told(services: view yurt.Services, request: view server.Request, slug: view String, level: view String, text: view String) -> server.Response {
+  var answer = yurt.redirect("/post/{slug}/")
+  var notes = messages.batch()
+  notes.add(level, text)
+  let _ = notes.save(services.accounts, request, answer)
+  return move answer
+}
+
+fn comment(state: view Blog, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let slug = slug_of(context)
+  let row = match published(services.database, slug) {
+    Some(found) => { move found }
+    None => { return server.text(404, "no such post") }
+  }
+  let sent = match forms.secure(request, services.accounts) {
+    Ok(value) => { move value }
+    Err(answer) => { return move answer }
+  }
+  // a person does not see the field "website", a program that fills everything does: thank it and keep nothing
+  if !forms.value(sent.fields, "website").is_empty() { return told(services, request, slug, "success", "Thank you, your comment awaits moderation.") }
+  // one limit for the whole site, as the address of the visitor is not known to the application
+  if !state.comments.allow("comments") { return told(services, request, slug, "error", "Too many comments just now. Try again in a minute.") }
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("post"), "{row.id}"))
+  pairs.push((String.from("name"), forms.value(sent.fields, "name")))
+  pairs.push((String.from("body"), forms.value(sent.fields, "body")))
+  // the status is not taken from the form: every comment starts as pending
+  match services.database.insert("comment", pairs) {
+    Ok(_) => { return told(services, request, slug, "success", "Thank you, your comment awaits moderation.") }
+    Err(errors) => { return told(services, request, slug, "error", validation.display(errors)) }
+  }
+}
+
+/// `per_minute` bounds the comments the whole site accepts.
+pub fn application(database: db.Database, session_key: view String, per_minute: Int) -> Result<yurt.App<Blog>, String> {
+  let _ = database.migrate(plan())?
+  let _ = seed(database)?
+  var pages = templates.registry()
+  let _ = templates.load(pages, "base.html", "templates/base.html")?
+  let _ = templates.load(pages, "index.html", "templates/index.html")?
+  let _ = templates.load(pages, "post.html", "templates/post.html")?
+  var routes = yurt.router < Blog > ()
+  let _ = routes.on("GET", "/", "index", |state, services, context, request| index(state, services, context, request))?
+  let _ = routes.on("GET", "/post/<slug>/", "post", |state, services, context, request| post(state, services, context, request))?
+  let _ = routes.on("POST", "/post/<slug>/comment/", "comment", |state, services, context, request| comment(state, services, context, request))?
+  let sessions = auth.configure(session_key, server.session_config())?
+  var app = yurt.app(Blog { comments: ratelimit.limiter(per_minute, 60000) }, move sessions, move pages, move routes)
+  app.install(move database, accounts.roles(), site())
+  return Ok(move app)
+}

@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}<h1>{{ title }}</h1>
+<p>by {{ author }}</p>
+<div>{{ body }}</div>
+<h2>Comments</h2>
+{% for comment in comments %}<blockquote><p>{{ comment.body }}</p><footer>{{ comment.name }}</footer></blockquote>
+{% endfor %}{% if not comments %}<p>No comments yet.</p>{% endif %}
+<h2>Leave a comment</h2>
+<form method="post" action="/post/{{ slug }}/comment/">
+<input type="hidden" name="csrf_token" value="{{ token }}">
+<p><label>Name <input name="name" maxlength="60" required></label></p>
+<p><label>Comment <textarea name="body" rows="5" maxlength="2000" required></textarea></label></p>
+<p hidden><label>Leave this empty <input name="website" tabindex="-1" autocomplete="off"></label></p>
+<button>Send</button>
+</form>{% endblock %}

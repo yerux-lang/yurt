@@ -1,0 +1,89 @@
+import blog
+import yurt
+import yurt.accounts
+import yurt.db
+import yurt.testing
+
+fn pairs(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn start(database: view db.Database, per_minute: Int) -> testing.Client<blog.Blog> {
+  let app = blog.application(database.handle(), "test only; not a deployed session secret", per_minute).unwrap()
+  assert(database.insert("tag", pairs(["name", "news"])).is_ok())
+  assert(database.insert("post", pairs(["title", "Open <day>", "slug", "open", "author", "ada", "body", "Come in.", "status", "published"])).is_ok())
+  assert(database.insert("post", pairs(["title", "Not yet", "slug", "secret", "author", "ada", "body", "...", "status", "draft"])).is_ok())
+  assert(database.link("post", "tags", 1, 1).unwrap())
+  assert(accounts.create_user(database, "mo", "moderate me well", "").is_ok())
+  assert(accounts.join_group(database, "mo", "moderators").unwrap())
+  return testing.client(move app)
+}
+
+// post a comment through the form of the post's page
+fn say(client: mut testing.Client<blog.Blog>, name: view String, body: view String) -> Int {
+  let page = client.get("/post/open/").unwrap()
+  let token = testing.csrf_token(page).unwrap()
+  var sent = String.from("csrf_token={token}&name=")
+  sent.push_str(name.replace(" ", "+"))
+  sent.push_str("&body=")
+  sent.push_str(body.replace(" ", "+"))
+  return client.post("/post/open/comment/", sent).unwrap().status
+}
+
+test "drafts are hidden and tags narrow the list" {
+  let database = db.test_database()
+  var client = start(database, 20)
+  let front = client.get("/").unwrap()
+  assert(front.body.contains("Open &lt;day&gt;") && !front.body.contains("Not yet"))
+  assert(front.body.contains("0 comments"))
+  assert(client.get("/?tag=news").unwrap().status == 200)
+  let none = client.get("/?tag=nothing").unwrap()
+  assert(none.body.contains("Nothing here yet."))
+  assert(client.get("/post/secret/").unwrap().status == 404)
+}
+
+test "a comment waits until a moderator approves it" {
+  let database = db.test_database()
+  var client = start(database, 20)
+  assert(say(client, "Eve", "great <b>post</b>") == 303)
+  assert(database.get("comment", 1).unwrap().text("status").eq("pending"))
+  let before = client.get("/post/open/").unwrap()
+  assert(before.body.contains("awaits moderation") && !before.body.contains("great"))
+
+  assert(client.login("mo", "moderate me well").unwrap())
+  let queue = client.get("/admin/comment/?f_status=pending").unwrap()
+  assert(queue.body.contains("1 rows") && queue.body.contains("Approve"))
+  // moderators may not write posts
+  assert(client.get("/admin/post/add/").unwrap().status == 403)
+  assert(client.submit("/admin/comment/", pairs(["action", "approve", "ids", "1"])).unwrap().status == 303)
+
+  let after = client.get("/post/open/").unwrap()
+  assert(after.body.contains("great &lt;b&gt;post&lt;/b&gt;"))
+  let front = client.get("/").unwrap()
+  assert(front.body.contains("1 comments"))
+  assert(client.submit("/admin/comment/", pairs(["action", "reject", "ids", "1"])).unwrap().status == 303)
+  let hidden = client.get("/post/open/").unwrap()
+  assert(hidden.body.contains("No comments yet."))
+}
+
+test "forged, automatic and excessive comments are kept out" {
+  let database = db.test_database()
+  var client = start(database, 2)
+  assert(client.post("/post/open/comment/", "name=a&body=b").unwrap().status == 403)
+  let token = testing.csrf_token(client.get("/post/open/").unwrap()).unwrap()
+  assert(client.post("/post/open/comment/", "csrf_token={token}&name=a&body=b&website=x").unwrap().status == 303)
+  assert(database.count("comment") == 0)
+  // a status sent along is ignored
+  assert(client.post("/post/open/comment/", "csrf_token={token}&name=a&body=b&status=approved").unwrap().status == 303)
+  assert(database.get("comment", 1).unwrap().text("status").eq("pending"))
+  assert(say(client, "b", "second") == 303)
+  assert(say(client, "c", "third") == 303)
+  assert(database.count("comment") == 2)
+  assert(client.post("/post/secret/comment/", "csrf_token={token}&name=a&body=b").unwrap().status == 404)
+}
