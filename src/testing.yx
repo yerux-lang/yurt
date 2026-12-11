@@ -1,4 +1,5 @@
 import yurt
+import template_engine as template
 import std.http.server
 
 pub struct Client<S> { inner: server.TestClient<yurt.App<S>>, cookie: String }
@@ -44,4 +45,39 @@ impl < S > Client<S> {
   fn post(mut self, target: view String, body: view String) -> Result<server.Response, String> {
     return self.send("POST", target, "application/x-www-form-urlencoded", body)
   }
+
+  /// Fill the form served at `target`: get the page, add its CSRF token and post the pairs.
+  fn submit(mut self, target: view String, pairs: view List<(String, String)>) -> Result<server.Response, String> {
+    let page = self.get(target)?
+    if page.status != 200 { return Ok(move page) }
+    let token = match csrf_token(page) {
+      Some(value) => { move value }
+      None => { return Err("no form with a CSRF token at {target}") }
+    }
+    var body = "csrf_token={template.quote(token)}"
+    for i in 0..pairs.len() {
+      body.push_str("&{template.quote(pairs.at(i).0)}={template.quote(pairs.at(i).1)}")
+    }
+    return self.post(target, body)
+  }
+
+  /// Sign in through the login page. False when the credentials are refused.
+  fn login(mut self, username: view String, password: view String) -> Result<Bool, String> {
+    var pairs = List<(String, String)>.new()
+    pairs.push((String.from("username"), username.clone()))
+    pairs.push((String.from("password"), password.clone()))
+    let answer = self.submit("/accounts/login/", pairs)?
+    return Ok(answer.status == 303)
+  }
+}
+
+/// The token of the first form of a page.
+pub fn csrf_token(answer: view server.Response) -> Option<String> {
+  let marker = String.from("name=\"csrf_token\" value=\"")
+  let at = answer.body.find(marker)
+  if at < 0 { return None }
+  let rest = answer.body.slice(at + marker.len(), answer.body.len())
+  let end = rest.find("\"")
+  if end < 0 { return None }
+  return Some(rest.slice(0, end))
 }

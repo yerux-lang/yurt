@@ -1,6 +1,8 @@
 import std.http.server
 import std.validation
 import auth
+import db
+import template_engine as template
 
 pub struct Submission { fields: List < (String, String) >, token: String }
 
@@ -32,4 +34,98 @@ pub fn secure(raw: view server.Request, accounts: view auth.Auth) -> Result<Subm
 
 pub fn invalid(errors: view validation.Errors) -> server.Response {
   return server.text(422, validation.display(errors))
+}
+
+/// The value submitted for `name`, empty when there is none.
+pub fn value(pairs: view List<(String, String)>, name: view String) -> String {
+  for i in 0..pairs.len() {
+    if pairs.at(i).0.eq(name) { return pairs.at(i).1.clone() }
+  }
+  return String.new()
+}
+
+/// A browser sends nothing for an unchecked box: say "false" for every boolean that is missing.
+pub fn complete(fields: view List<db.Field>, pairs: view List<(String, String)>) -> List<(String, String)> {
+  var result = pairs.clone()
+  for i in 0..fields.len() {
+    let spec = fields.at(i)
+    match spec.kind {
+      db.Kind.Boolean => {
+        var present = false
+        for j in 0..pairs.len() {
+          if pairs.at(j).0.eq(spec.name) { present = true }
+        }
+        if !present { result.push((spec.name.clone(), String.from("false"))) }
+      }
+      _ => {}
+    }
+  }
+  return move result
+}
+
+/// "published_at" reads "Published at".
+pub fn label(name: view String) -> String {
+  if name.is_empty() { return String.new() }
+  var result = name.slice(0, 1).to_upper()
+  result.push_str(name.slice(1, name.len()).replace("_", " "))
+  return move result
+}
+
+fn option(value: view String, text: view String, selected: view String) -> String {
+  var mark = ""
+  if value.eq(selected) { mark = " selected" }
+  return "<option value=\"{template.escape(value)}\"{mark}>{template.escape(text)}</option>"
+}
+
+/// The input of one field. `options` are the (id, label) pairs of a reference.
+pub fn control(spec: view db.Field, current: view String, options: view List<(String, String)>) -> String {
+  let name = template.escape(spec.name)
+  var required = ""
+  if spec.required { required = " required" }
+  match spec.kind {
+    db.Kind.LongText => {
+      return "<textarea id=\"{name}\" name=\"{name}\" rows=\"8\"{required}>{template.escape(current)}</textarea>"
+    }
+    db.Kind.Boolean => {
+      var checked = ""
+      if current.eq("true") || current.eq("on") { checked = " checked" }
+      return "<input id=\"{name}\" type=\"checkbox\" name=\"{name}\" value=\"true\"{checked}>"
+    }
+    db.Kind.Password => {
+      return "<input id=\"{name}\" type=\"password\" name=\"{name}\" autocomplete=\"new-password\">"
+    }
+    db.Kind.Choice => {
+      var out = "<select id=\"{name}\" name=\"{name}\"{required}>"
+      if !spec.required { out.push_str(option("", "-", current)) }
+      for i in 0..spec.choices.len() { out.push_str(option(spec.choices.at(i), spec.choices.at(i), current)) }
+      out.push_str("</select>")
+      return move out
+    }
+    db.Kind.Reference => {
+      var out = "<select id=\"{name}\" name=\"{name}\"{required}>"
+      if !spec.required { out.push_str(option("", "-", current)) }
+      for i in 0..options.len() { out.push_str(option(options.at(i).0, options.at(i).1, current)) }
+      out.push_str("</select>")
+      return move out
+    }
+    _ => {}
+  }
+  var kind = "text"
+  match spec.kind {
+    db.Kind.Integer => { kind = "number" }
+    db.Kind.Email => { kind = "email" }
+    _ => {}
+  }
+  return "<input id=\"{name}\" type=\"{kind}\" name=\"{name}\" value=\"{template.escape(current)}\" maxlength=\"{spec.max_length}\"{required}>"
+}
+
+/// The messages of one field, as a list; empty when it has none.
+pub fn messages(errors: view validation.Errors, name: view String) -> String {
+  var out = String.new()
+  for i in 0..validation.len(errors) {
+    let found = validation.field_at(errors, i)
+    if found.eq(name) { out.push_str("<li>{template.escape(validation.message_at(errors, i))}</li>") }
+  }
+  if out.is_empty() { return move out }
+  return "<ul class=\"errors\">{out}</ul>"
 }

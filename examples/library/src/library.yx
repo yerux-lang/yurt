@@ -1,0 +1,99 @@
+// A lending library: models declared by migrations, public pages, accounts with roles and the admin.
+import yurt
+import yurt.accounts
+import yurt.auth
+import yurt.autoadmin
+import yurt.db
+import yurt.templates
+import std.http.server
+import std.json
+
+pub struct Library { shelf: String }
+
+fn names(items: view [Text]) -> List<String> {
+  var out = List<String>.new()
+  for i in 0..items.len() { out.push(String.from(items.at(i))) }
+  return move out
+}
+
+fn initial() -> db.Migration {
+  var author = List<db.Field>.new()
+  author.push(db.text("name").distinct())
+  author.push(db.email("email").optional())
+
+  var book = List<db.Field>.new()
+  book.push(db.text("title"))
+  book.push(db.reference("author", "author"))
+  book.push(db.choice("shelf", names(["fiction", "science"])))
+
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("author"), move author))
+  ops.push(db.Op.CreateModel(String.from("book"), move book))
+  return db.migration("library_0001_initial", move ops)
+}
+
+// a later change: a new column, filled in for the books already there
+fn availability() -> db.Migration {
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.AddField(String.from("book"), db.boolean("available").with_default("true")))
+  return db.migration("library_0002_availability", move ops)
+}
+
+pub fn plan() -> List<db.Migration> {
+  var steps = List<db.Migration>.new()
+  steps.push(accounts.migration())
+  steps.push(initial())
+  steps.push(availability())
+  return move steps
+}
+
+pub fn roles() -> accounts.Roles {
+  var roles = accounts.roles()
+  roles.define("librarian", names(["author.view", "author.add", "author.change", "author.delete", "book.view", "book.add", "book.change", "book.delete",]))
+  roles.define("reader", names(["book.view"]))
+  return move roles
+}
+
+fn site() -> autoadmin.Site {
+  var admin = autoadmin.site("Library")
+  admin.register("author", names(["name", "email"]))
+  admin.register("book", names(["title", "author", "shelf", "available"]))
+  admin.register("users", names(["username", "roles"]))
+  return move admin
+}
+
+fn books(state: view Library, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let rows = services.database.all("book")
+  var items = List<json.Value>.new()
+  for i in 0..rows.len() {
+    let row = rows.at(i)
+    var item = json.record()
+    item.put_str("title", row.text("title"))
+    let author = match services.database.get("author", row.int("author")) {
+      Some(found) => { found.text("name") }
+      None => { String.from("unknown") }
+    }
+    item.put_str("author", author)
+    var word = String.from("on loan")
+    if row.flag("available") { word = String.from("available") }
+    item.put_str("state", word)
+    items.push(item.value())
+  }
+  var data = json.record()
+  data.put("books", json.Value.Arr(move items))
+  return templates.html(services.templates, "books.html", data.value())
+}
+
+pub fn application(database: db.Database, session_key: view String) -> Result<yurt.App<Library>, String> {
+  let _ = database.migrate(plan())?
+  var pages = templates.registry()
+  let _ = templates.load(pages, "base.html", "templates/base.html")?
+  let _ = templates.load(pages, "books.html", "templates/books.html")?
+  var routes = yurt.router < Library > ()
+  let _ = routes.on("GET", "/", "books", |state, services, context, request| books(state, services, context, request))?
+  let settings = server.session_config()
+  let sessions = auth.configure(session_key, settings)?
+  var app = yurt.app(Library { shelf: String.from("main") }, move sessions, move pages, move routes)
+  app.install(move database, roles(), site())
+  return Ok(move app)
+}

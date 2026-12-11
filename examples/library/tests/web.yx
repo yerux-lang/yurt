@@ -1,0 +1,108 @@
+import library
+import yurt
+import yurt.accounts
+import yurt.db
+import yurt.testing
+import std.http.server
+
+fn pairs(items: view [Text]) -> List < (String, String) > {
+  var out = List < (String, String) >.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn start(database: view db.Database) -> testing.Client<library.Library> {
+  let app = library.application(database.handle(), "test only; not a deployed session secret").unwrap()
+  assert(accounts.create_user(database, "ada", "correct horse", "librarian").is_ok())
+  assert(accounts.create_user(database, "bob", "battery staple", "reader").is_ok())
+  return testing.client(move app)
+}
+
+test "anonymous visitors are sent to sign in and wrong passwords are refused" {
+  let database = db.test_database()
+  var client = start(database)
+  let answer = client.get("/admin/book/").unwrap()
+  assert_eq(answer.status, 303)
+  assert(testing.header(answer, "Location").unwrap().eq("/accounts/login/?next=%2Fadmin%2Fbook%2F"))
+  assert(!client.login("ada", "wrong password").unwrap())
+  assert(!client.login("nobody", "wrong password").unwrap())
+  assert(client.login("ada", "correct horse").unwrap())
+  assert_eq(client.get("/admin/book/").unwrap().status, 200)
+}
+
+test "a librarian creates, edits, searches and deletes through the generated admin" {
+  let database = db.test_database()
+  var client = start(database)
+  assert(client.login("ada", "correct horse").unwrap())
+
+  let added = client.submit("/admin/author/add/", pairs(["name", "Ursula", "email", "u@example.org"])).unwrap()
+  assert_eq(added.status, 303)
+  let bad = client.submit("/admin/author/add/", pairs(["name", "Ursula", "email", "nope"])).unwrap()
+  assert_eq(bad.status, 422)
+  assert(bad.body.contains("enter a valid email address"))
+
+  let book = client.submit("/admin/book/add/", pairs(["title", "<Dispossessed>", "author", "1", "shelf", "fiction", "available", "true"])).unwrap()
+  assert_eq(book.status, 303)
+  let listing = client.get("/admin/book/?q=dispos").unwrap()
+  assert(listing.body.contains("&lt;Dispossessed&gt;"))
+  assert(listing.body.contains("<td>Ursula</td>"))
+  assert(listing.body.contains("1 rows"))
+  let none = client.get("/admin/book/?q=zzz").unwrap()
+  assert(none.body.contains("0 rows"))
+
+  let change = client.submit("/admin/book/1/", pairs(["title", "The Dispossessed", "author", "1", "shelf", "science"])).unwrap()
+  assert_eq(change.status, 303)
+  let row = database.get("book", 1).unwrap()
+  assert(row.text("title").eq("The Dispossessed"))
+  assert(!row.flag("available"))
+  let home = client.get("/").unwrap()
+  assert(home.body.contains("The Dispossessed by Ursula (on loan)"))
+
+  let kept = client.submit("/admin/author/1/delete/", List < (String, String) >.new()).unwrap()
+  assert_eq(kept.status, 409)
+  assert_eq(client.submit("/admin/book/1/delete/", List < (String, String) >.new()).unwrap().status, 303)
+  assert_eq(database.count("book"), 0)
+}
+
+test "roles limit what a user may do, and a demoted user loses access at once" {
+  let database = db.test_database()
+  var client = start(database)
+  assert(client.login("bob", "battery staple").unwrap())
+  assert_eq(client.get("/admin/book/").unwrap().status, 200)
+  assert_eq(client.get("/admin/book/add/").unwrap().status, 403)
+  assert_eq(client.get("/admin/author/").unwrap().status, 403)
+  let bob = database.first("users", "username", "bob").unwrap()
+  var roles = List < (String, String) >.new()
+  roles.push((String.from("roles"), String.new()))
+  assert(database.update("users", bob.id, roles).is_ok())
+  assert_eq(client.get("/admin/book/").unwrap().status, 403)
+}
+
+test "a post without the CSRF token changes nothing" {
+  let database = db.test_database()
+  var client = start(database)
+  assert(client.login("ada", "correct horse").unwrap())
+  assert_eq(client.post("/admin/author/add/", "name=Mallory").unwrap().status, 403)
+  assert_eq(database.count("author"), 0)
+}
+
+test "the users admin never shows hashes and keeps the password when left empty" {
+  let database = db.test_database()
+  var client = start(database)
+  assert(accounts.create_user(database, "root", "super secret", "superuser").is_ok())
+  assert(client.login("root", "super secret").unwrap())
+  let before = database.first("users", "username", "bob").unwrap()
+  let page = client.get("/admin/users/{before.id}/").unwrap()
+  assert(!page.body.contains("pbkdf2"))
+  let users = client.get("/admin/users/").unwrap()
+  assert(!users.body.contains("pbkdf2"))
+  let saved = client.submit("/admin/users/{before.id}/", pairs(["username", "bob", "password", "", "roles", "librarian"])).unwrap()
+  assert_eq(saved.status, 303)
+  let after = database.get("users", before.id).unwrap()
+  assert(after.text("password").eq(before.text("password")))
+  assert(after.text("roles").eq("librarian"))
+}

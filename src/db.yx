@@ -1,0 +1,804 @@
+// Models, versioned migrations and storage. A migration declares the fields of a model; forms, the admin
+// and validation are generated from that declaration.
+import std.crypto
+import std.fs
+import std.json
+import std.time
+import std.validation
+
+pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password }
+
+derive Clone for Kind
+
+pub struct Field {
+  name: String,
+  kind: Kind,
+  required: Bool,
+  unique: Bool,
+  max_length: Int,
+  choices: List<String>,
+  /// the model a `Reference` points at
+  target: String,
+  initial: String,
+}
+
+derive Clone for Field
+
+fn field(name: view String, kind: Kind, limit: Int) -> Field {
+  return Field {
+    name: name.clone(),
+    kind: kind,
+    required: true,
+    unique: false,
+    max_length: limit,
+    choices: List<String>.new(),
+    target: String.new(),
+    initial: String.new(),
+  }
+}
+
+pub fn text(name: view String) -> Field { return field(name, Kind.Text, 200) }
+
+pub fn long_text(name: view String) -> Field { return field(name, Kind.LongText, 20000) }
+
+pub fn integer(name: view String) -> Field { return field(name, Kind.Integer, 20) }
+
+pub fn email(name: view String) -> Field { return field(name, Kind.Email, 254) }
+
+/// Stored as a PBKDF2 hash; the admin never shows it and keeps it when the input is left empty.
+pub fn password(name: view String) -> Field { return field(name, Kind.Password, 128) }
+
+pub fn boolean(name: view String) -> Field {
+  var result = field(name, Kind.Boolean, 5)
+  result.required = false
+  result.initial = String.from("false")
+  return move result
+}
+
+pub fn choice(name: view String, choices: List<String>) -> Field {
+  var result = field(name, Kind.Choice, 200)
+  result.choices = move choices
+  return move result
+}
+
+/// The id of a row of `target`. A row that is referenced cannot be deleted.
+pub fn reference(name: view String, target: view String) -> Field {
+  var result = field(name, Kind.Reference, 20)
+  result.target = target.clone()
+  return move result
+}
+
+impl Field {
+  fn optional(view self) -> Field {
+    var result = self.clone()
+    result.required = false
+    return move result
+  }
+
+  fn distinct(view self) -> Field {
+    var result = self.clone()
+    result.unique = true
+    return move result
+  }
+
+  fn limit(view self, length: Int) -> Field {
+    var result = self.clone()
+    result.max_length = length
+    return move result
+  }
+
+  /// The value of new forms, and of existing rows when the field is added by a migration.
+  fn with_default(view self, value: view String) -> Field {
+    var result = self.clone()
+    result.initial = value.clone()
+    return move result
+  }
+}
+
+/// A row as read from the database. Every value is text; `int` and `flag` convert.
+pub struct Row { id: Int, names: List<String>, values: List<String> }
+
+derive Clone for Row
+
+impl Row {
+  fn text(view self, name: view String) -> String {
+    for i in 0..self.names.len() {
+      if self.names.at(i).eq(name) { return self.values.at(i).clone() }
+    }
+    return String.new()
+  }
+
+  fn int(view self, name: view String) -> Int {
+    let value = self.text(name)
+    var result = 0
+    if !value.parse_int(result) { return 0 }
+    return result
+  }
+
+  fn flag(view self, name: view String) -> Bool { return self.text(name).eq("true") }
+
+  /// The pairs a `derive FromForm` type accepts, plus `id`.
+  fn pairs(view self) -> List < (String, String) > {
+    var result = List < (String, String) >.new()
+    result.push((String.from("id"), "{self.id}"))
+    for i in 0..self.names.len() { result.push((self.names.at(i).clone(), self.values.at(i).clone())) }
+    return move result
+  }
+}
+
+struct Stored { id: Int, values: List<String> }
+
+struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int }
+
+struct State { models: List<Model>, applied: List<String> }
+
+derive Clone for Stored
+derive Clone for Model
+derive Clone for State
+
+struct Core {
+  state: Locked<State>,
+  writing: Atomic<Bool>,
+  path: String,
+  rounds: Int,
+}
+
+/// A handle to the database; `handle()` gives another one to the same data.
+pub struct Database { core: Shared<Core> }
+
+/// One change of the schema or of the data.
+pub enum Op {
+  CreateModel(String, List<Field>),
+  DeleteModel(String),
+  AddField(String, Field),
+  RemoveField(String, String),
+  RenameField(String, String, String),
+  AlterField(String, Field),
+  /// Rewrite every row of a model: return the (field, value) pairs to change.
+  Transform(String, shared fn(view Row) -> List < (String, String) >),
+}
+
+/// Migrations are applied in order, once, and remembered by name.
+pub struct Migration { name: String, ops: List<Op> }
+
+pub fn migration(name: view String, ops: List<Op>) -> Migration {
+  return Migration { name: name.clone(), ops: move ops }
+}
+
+// ---- opening ----
+
+fn core(state: State, path: view String, rounds: Int) -> Database {
+  return Database {
+    core: Shared.new(Core {
+      state: Locked.new(move state),
+      writing: Atomic<Bool>.new(false),
+      path: path.clone(),
+      rounds: rounds,
+    })
+  }
+}
+
+fn empty_state() -> State { return State { models: List<Model>.new(), applied: List<String>.new() } }
+
+/// A database that lives as long as the process.
+pub fn memory() -> Database { return core(empty_state(), "", 600000) }
+
+/// A database for tests: passwords are hashed with few rounds.
+pub fn test_database() -> Database { return core(empty_state(), "", 1000) }
+
+/// A database kept in one JSON file, rewritten atomically by every change. A missing file is empty.
+pub fn open(path: view String) -> Result<Database, String> {
+  if path.is_empty() { return Err("the database needs a path") }
+  if !fs.exists(path) { return Ok(core(empty_state(), path, 600000)) }
+  let source = fs.read_to_string(path).map_err(|problem| problem.message.clone())?
+  let state = decode(source)?
+  return Ok(core(move state, path, 600000))
+}
+
+// ---- schema helpers ----
+
+fn model_index(state: view State, name: view String) -> Int {
+  for i in 0..state.models.len() {
+    if state.models.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+fn field_index(fields: view List<Field>, name: view String) -> Int {
+  for i in 0..fields.len() {
+    if fields.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+fn row_index(model: view Model, id: Int) -> Int {
+  for i in 0..model.rows.len() {
+    if model.rows.at(i).id == id { return i }
+  }
+  return -1
+}
+
+fn valid_name(name: view String) -> Bool {
+  if name.is_empty() || name.eq("id") || name.eq("csrf_token") { return false }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if !((b >= 97 && b <= 122) || b == 95 || (i > 0 && b >= 48 && b <= 57)) { return false }
+  }
+  return true
+}
+
+fn make_row(model: view Model, stored: view Stored) -> Row {
+  var names = List<String>.new()
+  for i in 0..model.fields.len() { names.push(model.fields.at(i).name.clone()) }
+  return Row { id: stored.id, names: move names, values: stored.values.clone() }
+}
+
+// ---- validation ----
+
+fn digits(value: view String) -> Bool {
+  var start = 0
+  if value.starts_with("-") { start = 1 }
+  if value.len() <= start { return false }
+  for i in start..value.len() {
+    if value.byte(i) < 48 || value.byte(i) > 57 { return false }
+  }
+  return true
+}
+
+fn looks_like_email(value: view String) -> Bool {
+  let at = value.find("@")
+  if at <= 0 || value.contains(" ") { return false }
+  let domain = value.slice(at + 1, value.len())
+  return !domain.contains("@") && domain.find(".") > 0 && !domain.ends_with(".")
+}
+
+/// Check one input against its field; returns the value to store. `current` is the stored value on update.
+fn clean(state: view State, model: view Model, spec: view Field, input: view String, id: Int, current: view String, rounds: Int, errors: mut validation.Errors) -> String {
+  var value = input.clone()
+  match spec.kind {
+    Kind.LongText => {}
+    Kind.Password => {}
+    _ => { value = String.from(input.trim()) }
+  }
+  match spec.kind {
+    Kind.Boolean => {
+      if value.eq("on") || value.eq("true") || value.eq("1") { return String.from("true") }
+      return String.from("false")
+    }
+    _ => {}
+  }
+  if value.is_empty() {
+    match spec.kind {
+      Kind.Password => { if !current.is_empty() { return current.clone() } }
+      _ => {}
+    }
+    if spec.required { validation.add(errors, spec.name, "this field is required") }
+    return String.new()
+  }
+  if value.len() > spec.max_length {
+    validation.add(errors, spec.name, "at most {spec.max_length} bytes")
+    return move value
+  }
+  match spec.kind {
+    Kind.Integer => {
+      var number = 0
+      if !digits(value) || !value.parse_int(number) { validation.add(errors, spec.name, "enter a whole number") } else { value = "{number}" }
+    }
+    Kind.Email => {
+      if !looks_like_email(value) { validation.add(errors, spec.name, "enter a valid email address") }
+    }
+    Kind.Choice => {
+      if !spec.choices.contains(value) { validation.add(errors, spec.name, "not one of the choices") }
+    }
+    Kind.Reference => {
+      var target = 0
+      let at = model_index(state, spec.target)
+      if !value.parse_int(target) || at < 0 || row_index(state.models.at(at), target) < 0 {
+        validation.add(errors, spec.name, "no such {spec.target}")
+      }
+    }
+    Kind.Password => {
+      if value.len() < 8 { validation.add(errors, spec.name, "at least 8 characters") } else {
+        match crypto.hash_password_with(value, rounds) {
+          Ok(hashed) => { return hashed.clone() }
+          Err(_) => { validation.add(errors, spec.name, "could not hash the password") }
+        }
+      }
+    }
+    _ => {}
+  }
+  if spec.unique && validation.is_empty(errors) {
+    let column = field_index(model.fields, spec.name)
+    for i in 0..model.rows.len() {
+      let other = model.rows.at(i)
+      if other.id != id && other.values.at(column).eq(value) {
+        validation.add(errors, spec.name, "already taken")
+        break
+      }
+    }
+  }
+  return move value
+}
+
+fn input_for(pairs: view List < (String, String) >, name: view String) -> Option<String> {
+  for i in 0..pairs.len() {
+    if pairs.at(i).0.eq(name) { return Some(pairs.at(i).1.clone()) }
+  }
+  return None
+}
+
+// ---- migrations ----
+
+fn check_field(state: view State, spec: view Field) -> Result<Bool, String> {
+  if !valid_name(spec.name) { return Err("invalid field name '{spec.name}'") }
+  match spec.kind {
+    Kind.Choice => { if spec.choices.is_empty() { return Err("field '{spec.name}' has no choices") } }
+    Kind.Reference => {
+      if model_index(state, spec.target) < 0 { return Err("field '{spec.name}' refers to an unknown model '{spec.target}'") }
+    }
+    _ => {}
+  }
+  return Ok(true)
+}
+
+fn referenced_by(state: view State, name: view String) -> String {
+  for m in 0..state.models.len() {
+    let model = state.models.at(m)
+    if model.name.eq(name) { continue }
+    for f in 0..model.fields.len() {
+      let spec = model.fields.at(f)
+      match spec.kind {
+        Kind.Reference => { if spec.target.eq(name) { return model.name.clone() } }
+        _ => {}
+      }
+    }
+  }
+  return String.new()
+}
+
+fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
+  match op {
+    Op.CreateModel(name, fields) => {
+      if !valid_name(name) { return Err("invalid model name '{name}'") }
+      if model_index(state, name) >= 0 { return Err("model '{name}' already exists") }
+      state.models.push(Model { name: name.clone(), fields: List<Field>.new(), rows: List<Stored>.new(), next_id: 1 })
+      let at = state.models.len() - 1
+      for i in 0..fields.len() {
+        let spec = fields.at(i).clone()
+        let _ = check_field(state, spec)?
+        if field_index(state.models.at(at).fields, spec.name) >= 0 { return Err("field '{spec.name}' is declared twice") }
+        state.models[at].fields.push(move spec)
+      }
+    }
+    Op.DeleteModel(name) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let user = referenced_by(state, name)
+      if !user.is_empty() { return Err("model '{name}' is referenced by '{user}'") }
+      let _ = state.models.remove(at)
+    }
+    Op.AddField(name, added) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let _ = check_field(state, added)?
+      if field_index(state.models.at(at).fields, added.name) >= 0 { return Err("field '{added.name}' already exists") }
+      if added.required && added.initial.is_empty() && !state.models.at(at).rows.is_empty() {
+        return Err("'{name}' has rows: the new field '{added.name}' needs a default or must be optional")
+      }
+      state.models[at].fields.push(added.clone())
+      for r in 0..state.models.at(at).rows.len() { state.models[at].rows[r].values.push(added.initial.clone()) }
+    }
+    Op.RemoveField(name, old) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let column = field_index(state.models.at(at).fields, old)
+      if column < 0 { return Err("unknown field '{name}.{old}'") }
+      let _ = state.models[at].fields.remove(column)
+      for r in 0..state.models.at(at).rows.len() { let _ = state.models[at].rows[r].values.remove(column) }
+    }
+    Op.RenameField(name, old, fresh) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let column = field_index(state.models.at(at).fields, old)
+      if column < 0 { return Err("unknown field '{name}.{old}'") }
+      if !valid_name(fresh) || field_index(state.models.at(at).fields, fresh) >= 0 { return Err("cannot rename to '{fresh}'") }
+      state.models[at].fields[column].name = fresh.clone()
+    }
+    Op.AlterField(name, changed) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let _ = check_field(state, changed)?
+      let column = field_index(state.models.at(at).fields, changed.name)
+      if column < 0 { return Err("unknown field '{name}.{changed.name}'") }
+      state.models[at].fields[column] = changed.clone()
+    }
+    Op.Transform(name, change) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      for r in 0..state.models.at(at).rows.len() {
+        let row = make_row(state.models.at(at), state.models.at(at).rows.at(r))
+        let updates = change(row)
+        for u in 0..updates.len() {
+          let column = field_index(state.models.at(at).fields, updates.at(u).0)
+          if column < 0 { return Err("transform of '{name}' sets an unknown field '{updates.at(u).0}'") }
+          state.models[at].rows[r].values[column] = updates.at(u).1.clone()
+        }
+      }
+    }
+  }
+  return Ok(true)
+}
+
+// ---- persistence ----
+
+fn kind_name(kind: view Kind) -> Text {
+  match kind {
+    Kind.Text => { return "text" }
+    Kind.LongText => { return "long_text" }
+    Kind.Integer => { return "integer" }
+    Kind.Boolean => { return "boolean" }
+    Kind.Email => { return "email" }
+    Kind.Choice => { return "choice" }
+    Kind.Reference => { return "reference" }
+    Kind.Password => { return "password" }
+  }
+}
+
+fn kind_named(name: view String) -> Option<Kind> {
+  if name.eq("text") { return Some(Kind.Text) }
+  if name.eq("long_text") { return Some(Kind.LongText) }
+  if name.eq("integer") { return Some(Kind.Integer) }
+  if name.eq("boolean") { return Some(Kind.Boolean) }
+  if name.eq("email") { return Some(Kind.Email) }
+  if name.eq("choice") { return Some(Kind.Choice) }
+  if name.eq("reference") { return Some(Kind.Reference) }
+  if name.eq("password") { return Some(Kind.Password) }
+  return None
+}
+
+fn strings(values: view List<String>) -> json.Value {
+  var out = List<json.Value>.new()
+  for i in 0..values.len() { out.push(json.Value.Str(values.at(i).clone())) }
+  return json.Value.Arr(move out)
+}
+
+fn encode(state: view State) -> String {
+  var models = List<json.Value>.new()
+  for m in 0..state.models.len() {
+    let model = state.models.at(m)
+    var fields = List<json.Value>.new()
+    for f in 0..model.fields.len() {
+      let spec = model.fields.at(f)
+      var item = json.record()
+      item.put_str("name", spec.name)
+      let kind = String.from(kind_name(spec.kind))
+      item.put_str("kind", kind)
+      item.put_bool("required", spec.required)
+      item.put_bool("unique", spec.unique)
+      item.put_int("max_length", spec.max_length)
+      item.put("choices", strings(spec.choices))
+      item.put_str("target", spec.target)
+      item.put_str("default", spec.initial)
+      fields.push(item.value())
+    }
+    var rows = List<json.Value>.new()
+    for r in 0..model.rows.len() {
+      var item = json.record()
+      item.put_int("id", model.rows.at(r).id)
+      item.put("values", strings(model.rows.at(r).values))
+      rows.push(item.value())
+    }
+    var entry = json.record()
+    entry.put_str("name", model.name)
+    entry.put_int("next_id", model.next_id)
+    entry.put("fields", json.Value.Arr(move fields))
+    entry.put("rows", json.Value.Arr(move rows))
+    models.push(entry.value())
+  }
+  var root = json.record()
+  root.put("applied", strings(state.applied))
+  root.put("models", json.Value.Arr(move models))
+  return json.to_string(root.value())
+}
+
+fn items(value: view json.Value, key: view String) -> Result<List<json.Value>, String> {
+  match json.get(value, key) {
+    Some(found) => {
+      match found {
+        json.Value.Arr(list) => { return Ok(list.clone()) }
+        _ => {}
+      }
+    }
+    None => {}
+  }
+  return Err("damaged database file: '{key}' is not a list")
+}
+
+fn string_items(value: view json.Value, key: view String) -> Result<List<String>, String> {
+  let list = items(value, key)?
+  var out = List<String>.new()
+  for i in 0..list.len() {
+    match json.as_str(list.at(i)) {
+      Some(item) => { out.push(move item) }
+      None => { return Err("damaged database file: '{key}' holds a non-string") }
+    }
+  }
+  return Ok(move out)
+}
+
+fn string_of(value: view json.Value, key: view String) -> Result<String, String> {
+  match json.get_str(value, key) {
+    Some(found) => { return Ok(move found) }
+    None => { return Err("damaged database file: missing '{key}'") }
+  }
+}
+
+fn int_of(value: view json.Value, key: view String) -> Result<Int, String> {
+  match json.get_int(value, key) {
+    Some(found) => { return Ok(found) }
+    None => { return Err("damaged database file: missing '{key}'") }
+  }
+}
+
+fn decode(source: view String) -> Result<State, String> {
+  let root = match json.parse(source) {
+    Ok(value) => { move value }
+    Err(_) => { return Err("damaged database file: not JSON") }
+  }
+  var state = empty_state()
+  state.applied = string_items(root, "applied")?
+  let models = items(root, "models")?
+  for m in 0..models.len() {
+    let entry = models.at(m)
+    var model = Model { name: string_of(entry, "name")?, fields: List<Field>.new(), rows: List<Stored>.new(), next_id: int_of(entry, "next_id")? }
+    let fields = items(entry, "fields")?
+    for f in 0..fields.len() {
+      let item = fields.at(f)
+      let kind_text = string_of(item, "kind")?
+      let kind = match kind_named(kind_text) {
+        Some(value) => { value }
+        None => { return Err("damaged database file: unknown field kind '{kind_text}'") }
+      }
+      var spec = field(string_of(item, "name")?, kind, int_of(item, "max_length")?)
+      spec.required = json.get_bool(item, "required").unwrap_or(true)
+      spec.unique = json.get_bool(item, "unique").unwrap_or(false)
+      spec.choices = string_items(item, "choices")?
+      spec.target = string_of(item, "target")?
+      spec.initial = string_of(item, "default")?
+      model.fields.push(move spec)
+    }
+    let rows = items(entry, "rows")?
+    for r in 0..rows.len() {
+      let values = string_items(rows.at(r), "values")?
+      if values.len() != model.fields.len() { return Err("damaged database file: row of the wrong size") }
+      model.rows.push(Stored { id: int_of(rows.at(r), "id")?, values: move values })
+    }
+    state.models.push(move model)
+  }
+  return Ok(move state)
+}
+
+fn store(path: view String, state: view State) -> Result<Bool, String> {
+  if path.is_empty() { return Ok(true) }
+  let temp = "{path}.tmp"
+  let _ = fs.write(temp, encode(state)).map_err(|problem| problem.message.clone())?
+  let _ = fs.rename(temp, path).map_err(|problem| problem.message.clone())?
+  return Ok(true)
+}
+
+// ---- the writer gate ----
+
+// Writers are serialized by a flag: they change a private copy, save it and only then publish it, so
+// readers never see unsaved data and no file is touched while the data lock is held.
+fn enter(core: view Shared<Core>) -> Bool {
+  let started = time.monotonic_ns()
+  while !core.get().writing.compare_swap(false, true) {
+    if time.monotonic_ns() - started >= 5000000000 { return false }
+    time.sleep_ms(1)
+  }
+  return true
+}
+
+fn leave(core: view Shared<Core>) { core.get().writing.store(false) }
+
+fn snapshot(core: view Shared<Core>) -> State {
+  return core.get().state.with(|state| state.clone())
+}
+
+fn publish(core: view Shared<Core>, next: view State) -> Result<Bool, String> {
+  let _ = store(core.get().path, next)?
+  core.get().state.with(|state| {
+    state.models = next.models.clone()
+    state.applied = next.applied.clone()
+    return 0
+  })
+  return Ok(true)
+}
+
+fn single(field_name: view String, message: view String) -> validation.Errors {
+  var errors = validation.new()
+  validation.add(errors, field_name, message)
+  return move errors
+}
+
+impl Database {
+  fn handle(view self) -> Database { return Database { core: self.core.clone() } }
+
+  /// Apply the migrations that have not been applied, all or none. Returns how many ran.
+  fn migrate(view self, plan: view List<Migration>) -> Result<Int, String> {
+    if !enter(self.core) { return Err("the database is busy") }
+    defer leave(self.core)
+    var next = snapshot(self.core)
+    if next.applied.len() > plan.len() { return Err("the database has migrations this program does not know") }
+    for i in 0..next.applied.len() {
+      if !next.applied.at(i).eq(plan.at(i).name) {
+        return Err("migration {i + 1} is '{next.applied.at(i)}' in the database and '{plan.at(i).name}' in the program")
+      }
+    }
+    let done = next.applied.len()
+    if done == plan.len() { return Ok(0) }
+    for i in done..plan.len() {
+      let step = plan.at(i)
+      if step.name.is_empty() || next.applied.contains(step.name) { return Err("empty or repeated migration name '{step.name}'") }
+      for j in 0..step.ops.len() {
+        match apply_op(next, step.ops.at(j)) {
+          Ok(_) => {}
+          Err(problem) => { return Err("migration {step.name}: {problem}") }
+        }
+      }
+      next.applied.push(step.name.clone())
+    }
+    let _ = publish(self.core, next)?
+    return Ok(plan.len() - done)
+  }
+
+  /// Names of the applied migrations, oldest first.
+  fn applied(view self) -> List<String> {
+    return self.core.get().state.with(|state| state.applied.clone())
+  }
+
+  /// Names of the models.
+  fn models(view self) -> List<String> {
+    return self.core.get().state.with(|state| {
+      var names = List<String>.new()
+      for i in 0..state.models.len() { names.push(state.models.at(i).name.clone()) }
+      return move names
+    })
+  }
+
+  /// The fields of a model, empty when there is no such model.
+  fn fields(view self, model: view String) -> List<Field> {
+    return self.core.get().state.with(|state| {
+      let at = model_index(state, model)
+      if at < 0 { return List<Field>.new() }
+      return state.models.at(at).fields.clone()
+    })
+  }
+
+  fn all(view self, model: view String) -> List<Row> {
+    return self.core.get().state.with(|state| {
+      var rows = List<Row>.new()
+      let at = model_index(state, model)
+      if at >= 0 {
+        for i in 0..state.models.at(at).rows.len() { rows.push(make_row(state.models.at(at), state.models.at(at).rows.at(i))) }
+      }
+      return move rows
+    })
+  }
+
+  fn get(view self, model: view String, id: Int) -> Option<Row> {
+    return self.core.get().state.with(|state| {
+      let at = model_index(state, model)
+      if at < 0 { return Option<Row>.None }
+      let slot = row_index(state.models.at(at), id)
+      if slot < 0 { return Option<Row>.None }
+      return Some(make_row(state.models.at(at), state.models.at(at).rows.at(slot)))
+    })
+  }
+
+  /// The rows whose `field` is exactly `value`.
+  fn filter(view self, model: view String, field_name: view String, value: view String) -> List<Row> {
+    let rows = self.all(model)
+    var result = List<Row>.new()
+    for i in 0..rows.len() {
+      if rows.at(i).text(field_name).eq(value) { result.push(rows.at(i).clone()) }
+    }
+    return move result
+  }
+
+  fn first(view self, model: view String, field_name: view String, value: view String) -> Option<Row> {
+    let rows = self.filter(model, field_name, value)
+    if rows.is_empty() { return None }
+    return Some(rows.at(0).clone())
+  }
+
+  fn count(view self, model: view String) -> Int {
+    return self.core.get().state.with(|state| {
+      let at = model_index(state, model)
+      if at < 0 { return 0 }
+      return state.models.at(at).rows.len()
+    })
+  }
+
+  /// Validate the values and add a row; returns its id. A field that is not given takes its default.
+  fn insert(view self, model: view String, pairs: view List < (String, String) >) -> Result<Int, validation.Errors> {
+    return write_row(self.core, model, 0, pairs)
+  }
+
+  /// Change the given fields of a row; the others keep their value. An empty password keeps the stored one.
+  fn update(view self, model: view String, id: Int, pairs: view List < (String, String) >) -> Result<Int, validation.Errors> {
+    if id <= 0 { return Err(single("form", "no such {model}")) }
+    return write_row(self.core, model, id, pairs)
+  }
+
+  /// False when there is no such row; an error when another model refers to it.
+  fn delete(view self, model: view String, id: Int) -> Result<Bool, String> {
+    if !enter(self.core) { return Err("the database is busy") }
+    defer leave(self.core)
+    var next = snapshot(self.core)
+    let at = model_index(next, model)
+    if at < 0 { return Ok(false) }
+    let slot = row_index(next.models.at(at), id)
+    if slot < 0 { return Ok(false) }
+    let key = "{id}"
+    for m in 0..next.models.len() {
+      let other = next.models.at(m)
+      for f in 0..other.fields.len() {
+        let spec = other.fields.at(f)
+        match spec.kind {
+          Kind.Reference => {
+            if !spec.target.eq(model) { continue }
+            for r in 0..other.rows.len() {
+              if other.rows.at(r).values.at(f).eq(key) { return Err("it is referenced by {other.name} {other.rows.at(r).id}") }
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    let _ = next.models[at].rows.remove(slot)
+    let _ = publish(self.core, next)?
+    return Ok(true)
+  }
+}
+
+// `id` 0 inserts.
+fn write_row(core: view Shared<Core>, model: view String, id: Int, pairs: view List < (String, String) >)
+-> Result<Int, validation.Errors> {
+  if !enter(core) { return Err(single("form", "the database is busy")) }
+  defer leave(core)
+  var next = snapshot(core)
+  let at = model_index(next, model)
+  if at < 0 { return Err(single("form", "unknown model {model}")) }
+  var slot = -1
+  if id != 0 {
+    slot = row_index(next.models.at(at), id)
+    if slot < 0 { return Err(single("form", "no such {model}")) }
+  }
+  var errors = validation.new()
+  var values = List<String>.new()
+  for f in 0..next.models.at(at).fields.len() {
+    let spec = next.models.at(at).fields.at(f)
+    var current = String.new()
+    if slot >= 0 { current = next.models.at(at).rows.at(slot).values.at(f).clone() }
+    match input_for(pairs, spec.name) {
+      Some(input) => {
+        values.push(clean(next, next.models.at(at), spec, input, id, current, core.get().rounds, errors))
+      }
+      None => {
+        if slot >= 0 { values.push(move current) } else { values.push(clean(next, next.models.at(at), spec, spec.initial, id, current, core.get().rounds, errors)) }
+      }
+    }
+  }
+  if !validation.is_empty(errors) { return Err(move errors) }
+  var result = id
+  if slot >= 0 { next.models[at].rows[slot].values = move values } else {
+    result = next.models.at(at).next_id
+    next.models[at].next_id = result + 1
+    next.models[at].rows.push(Stored { id: result, values: move values })
+  }
+  match publish(core, next) {
+    Ok(_) => { return Ok(result) }
+    Err(problem) => { return Err(single("form", problem)) }
+  }
+}

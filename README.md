@@ -1,6 +1,6 @@
 # Yurt
 
-A small Django-style web toolkit over `std.http.server`. It includes named routes, typed views, versioned model tables, data migrations, template inheritance, forms, signed sessions, permission checks, a model admin, middleware and an in-process client.
+A small Django-style web toolkit over `std.http.server`: models with versioned migrations, a generated admin, accounts with roles, validated forms, named routes, template inheritance, signed sessions, middleware and an in-process test client.
 
 ## Install and take the tour
 
@@ -12,7 +12,8 @@ yurt = { path = "../yurt" }
 ```
 
 Start with [Hello](examples/hello/README.md) for named routes, then [Catalogue](examples/catalogue/README.md)
-for a model-backed JSON view and [Polls](examples/polls/README.md) for voting, permissions and administration.
+for a model-backed JSON view and [Polls](examples/polls/README.md) for voting, permissions and administration. [Library](examples/library/README.md)
+shows models, migrations, accounts and the generated admin.
 
 ### Polls
 
@@ -31,6 +32,48 @@ The first command renders the index through the in-process client. The tests ope
 3. The pages in [templates/](examples/polls/templates/) extend `base.html`. The browser posts a CSRF token tied to its signed session. After validating the form, the view commits the vote and returns a 303. With a database configured, a failed commit returns 503 and the previous results stay visible.
 4. The admin registers `Question` with three visible columns. Its index links only to models the user may view. Each model listing checks the permission independently and escapes cell values. The staff form issues a new session on login and clears it on logout.
 
+## Models, accounts and admin
+
+Declare models in migrations. Validation, forms and the admin come from that declaration.
+
+```yerux
+var book = List<db.Field>.new()
+book.push(db.text("title"))
+book.push(db.reference("author", "author"))
+var ops = List<db.Op>.new()
+ops.push(db.Op.CreateModel(String.from("book"), move book))
+
+var plan = List<db.Migration>.new()
+plan.push(accounts.migration())                       // the "users" model
+plan.push(db.migration("library_0001_initial", move ops))
+
+let database = db.open("library.json")?
+let _ = database.migrate(plan)?
+
+var admin = autoadmin.site("Library")
+admin.register("book", List<String>.new())            // empty: list every field
+app.install(database.handle(), accounts.roles(), admin)
+```
+
+- **Fields** (`yurt.db`): `text`, `long_text`, `integer`, `boolean`, `email`, `choice`, `reference`, `password`,
+  refined with `.optional()`, `.distinct()` (unique), `.limit(n)` and `.with_default(v)`.
+- **Migrations** are applied once each, in order and all or none: `CreateModel`, `DeleteModel`, `AddField`,
+  `RemoveField`, `RenameField`, `AlterField` and `Transform` (rewrite rows). Their names are recorded.
+- **Rows**: `insert`, `update` (only the given fields), `delete` (refused while referenced), `get`, `all`,
+  `filter`, `first`, `count`. Read values with `row.text`, `row.int` and `row.flag`; `row.pairs()` feeds
+  `derive FromForm`. Errors are `std.validation` errors, one per field.
+- **Storage** is one JSON file replaced atomically on each write (or memory). Every write copies and rewrites the
+  whole database and reads copy rows, so it suits small sites: thousands of rows, one server process.
+- **Accounts** (`yurt.accounts`): PBKDF2 password hashes, `create_user`, `/accounts/login/` and
+  `/accounts/logout/`, and roles (`roles.define("editor", permissions)`). The role `superuser` has every
+  permission. Permissions are read from the database on every request.
+- **Admin** (`yurt.autoadmin`): `/admin/` with list, search, sorting, pages, add, change and delete for each
+  registered model, guarded by `<model>.view`, `.add`, `.change` and `.delete`, with CSRF on every form.
+  Register `"users"` to manage accounts; hashes are never shown.
+- **Forms** (`yurt.forms`): `control` and `messages` render a field in your own pages; `secure` checks CSRF.
+- **Tests** (`yurt.testing`): `client.login(user, password)`, `client.submit(path, pairs)` (adds the CSRF token),
+  `get`, `post`, `header` and `csrf_token`.
+
 ## Toolkit
 
 Add a path dependency named `yurt` pointing at this directory. Use the modules below directly.
@@ -47,7 +90,7 @@ Add a path dependency named `yurt` pointing at this directory. Use the modules b
 | Authentication and permissions | `yurt.auth` wraps `SessionStore`, rotates credentials by issuing a new session after application-level verification, and distinguishes unauthenticated (401) from missing permission (403). Grants are stored for the session's lifetime. |
 | Generic JSON views | `yurt.views.list` and `detail` render query snapshots through a projection. |
 | Middleware | Register `before_request` callbacks in execution order. A returned response short-circuits routing. `after_request` callbacks run in reverse order on every handler response, including short circuits and 404s. |
-| `Client` | `yurt.testing.client` goes through the real parser and handler in process and carries the session cookie between calls. Redirects are explicit. |
+| `TestClient` | `yurt.testing.client` goes through the real parser and handler in process and carries the session cookie between calls. Redirects are explicit. |
 
 Polls serializes writes inside one server process. With `POLLS_DATABASE`, votes and admin edits
 commit to a dedicated KV file before the server publishes them to readers. The file is synced

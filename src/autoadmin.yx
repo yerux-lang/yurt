@@ -1,0 +1,345 @@
+// The admin generated from the models: index, searchable lists and add, change and delete forms,
+// guarded by the permissions "<model>.view", ".add", ".change" and ".delete".
+import std.http.server
+import std.sort
+import std.validation
+import auth
+import db
+import forms
+import template_engine as template
+
+pub struct ModelAdmin { model: String, columns: List<String> }
+
+derive Clone for ModelAdmin
+
+pub struct Site { title: String, models: List<ModelAdmin>, page_size: Int }
+
+derive Clone for Site
+
+pub fn site(title: view String) -> Site {
+  return Site { title: title.clone(), models: List<ModelAdmin>.new(), page_size: 50 }
+}
+
+impl Site {
+  /// Show `model` in the admin. `columns` are the list's columns; empty shows every field.
+  fn register(mut self, model: view String, columns: List<String>) {
+    self.models.push(ModelAdmin { model: model.clone(), columns: move columns })
+  }
+}
+
+struct Cell { key: String, row: db.Row, texts: List<String> }
+
+derive Clone for Cell
+
+// the first field that reads well names a row
+fn row_label(fields: view List<db.Field>, row: view db.Row) -> String {
+  for i in 0..fields.len() {
+    match fields.at(i).kind {
+      db.Kind.Password => { continue }
+      db.Kind.Boolean => { continue }
+      db.Kind.Reference => { continue }
+      _ => {}
+    }
+    let value = row.text(fields.at(i).name)
+    if !value.is_empty() { return move value }
+  }
+  return "#{row.id}"
+}
+
+fn options(database: view db.Database, model: view String) -> List < (String, String) > {
+  let fields = database.fields(model)
+  let rows = database.all(model)
+  var out = List < (String, String) >.new()
+  for i in 0..rows.len() { out.push(("{rows.at(i).id}", row_label(fields, rows.at(i)))) }
+  return move out
+}
+
+fn lookup(pairs: view List < (String, String) >, key: view String) -> String {
+  for i in 0..pairs.len() {
+    if pairs.at(i).0.eq(key) { return pairs.at(i).1.clone() }
+  }
+  return key.clone()
+}
+
+fn find_field(fields: view List<db.Field>, name: view String) -> Int {
+  for i in 0..fields.len() {
+    if fields.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+fn visible_columns(entry: view ModelAdmin, fields: view List<db.Field>) -> List<db.Field> {
+  var out = List<db.Field>.new()
+  for i in 0..fields.len() {
+    let spec = fields.at(i)
+    match spec.kind {
+      db.Kind.Password => { continue }
+      _ => {}
+    }
+    if entry.columns.is_empty() || entry.columns.contains(spec.name) { out.push(spec.clone()) }
+  }
+  return move out
+}
+
+fn layout(site: view Site, status: Int, title: view String, user: view auth.User, token: view String, body: view String) -> server.Response {
+  var page = String.from("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">")
+  page.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+  page.push_str("<title>{template.escape(title)} | {template.escape(site.title)}</title>")
+  page.push_str("<style>body{{font:15px system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}}table{{border-collapse:collapse;width:100%}}th,td{{border-bottom:1px solid #ddd;padding:.4rem;text-align:left}}nav{{display:flex;gap:1rem;align-items:center}}nav form{{margin-left:auto}}label{{display:block;font-weight:600}}input,select,textarea{{font:inherit;max-width:100%}}.errors{{color:#a00}}</style>")
+  page.push_str("<nav><a href=\"/admin/\">{template.escape(site.title)}</a><form method=\"post\" action=\"/accounts/logout/\">")
+  page.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">{template.escape(user.name)} <button>Sign out</button></form></nav>")
+  page.push_str("<h1>{template.escape(title)}</h1>")
+  page.push_str(body)
+  page.push_str("</html>")
+  return server.response(status, "text/html; charset=utf-8", page)
+}
+
+fn may(user: view auth.User, permission: view String) -> Bool {
+  return user.permissions.contains(permission) || user.permissions.contains("*")
+}
+
+fn see_other(location: view String) -> server.Response {
+  var answer = server.empty(303)
+  server.add_header(answer, "Location", location)
+  return move answer
+}
+
+fn index_page(site: view Site, user: view auth.User, token: view String) -> server.Response {
+  var body = String.from("<ul>")
+  var shown = 0
+  for i in 0..site.models.len() {
+    let name = site.models.at(i).model.clone()
+    if !may(user, "{name}.view") { continue }
+    shown = shown + 1
+    body.push_str("<li><a href=\"/admin/{name}/\">{template.escape(forms.label(name))}</a></li>")
+  }
+  body.push_str("</ul>")
+  if shown == 0 { return server.text(403, "you may not view any model") }
+  return layout(site, 200, "Administration", user, token, body)
+}
+
+fn compare_cells(a: view Cell, b: view Cell) -> Int {
+  return a.key.cmp(b.key)
+}
+
+// numbers sort by value, text without regard to case
+fn sort_key(spec: view db.Field, text: view String) -> String {
+  match spec.kind {
+    db.Kind.Integer => {
+      var number = 0
+      if text.parse_int(number) {
+        var sign = "1"
+        var magnitude = number
+        if number < 0 {
+          sign = "0"
+          magnitude = 1000000000000000000 + number
+        }
+        var padded = "{magnitude}"
+        while padded.len() < 19 { padded = "0{padded}" }
+        return "{sign}{padded}"
+      }
+    }
+    _ => {}
+  }
+  return text.to_lower()
+}
+
+fn list_page(site: view Site, entry: view ModelAdmin, database: view db.Database, user: view auth.User, token: view String, request: view server.Request) -> server.Response {
+  let fields = database.fields(entry.model)
+  let columns = visible_columns(entry, fields)
+  let rows = database.all(entry.model)
+  let query = server.query_param(request, "q").unwrap_or(String.new())
+  var order = server.query_param(request, "o").unwrap_or(String.new())
+  var descending = false
+  if order.starts_with("-") {
+    descending = true
+    order = order.slice(1, order.len())
+  }
+  var labels = List < List < (String, String) > >.new()
+  for c in 0..columns.len() {
+    match columns.at(c).kind {
+      db.Kind.Reference => { labels.push(options(database, columns.at(c).target)) }
+      _ => { labels.push(List < (String, String) >.new()) }
+    }
+  }
+  var cells = List<Cell>.new()
+  let wanted = query.to_lower()
+  for r in 0..rows.len() {
+    var texts = List<String>.new()
+    var matches = wanted.is_empty()
+    var key = String.new()
+    for c in 0..columns.len() {
+      let spec = columns.at(c)
+      var text = rows.at(r).text(spec.name)
+      match spec.kind {
+        db.Kind.Reference => { if !text.is_empty() { text = lookup(labels.at(c), text) } }
+        _ => {}
+      }
+      let folded = text.to_lower()
+      if !wanted.is_empty() && folded.contains(wanted) { matches = true }
+      if spec.name.eq(order) { key = sort_key(spec, text) }
+      texts.push(move text)
+    }
+    if matches { cells.push(Cell { key: move key, row: rows.at(r).clone(), texts: move texts }) }
+  }
+  if !order.is_empty() { sort.stable_by(cells, compare_cells) }
+  if descending { cells.reverse() }
+
+  var number = 1
+  let asked = server.query_param(request, "p").unwrap_or(String.new())
+  if !asked.parse_int(number) || number < 1 || number > 1000000 { number = 1 }
+  let first = (number - 1) * site.page_size
+
+  var body = String.new()
+  if may(user, "{entry.model}.add") { body.push_str("<p><a href=\"/admin/{entry.model}/add/\">Add</a></p>") }
+  body.push_str("<form method=\"get\"><input type=\"search\" name=\"q\" value=\"{template.escape(query)}\"> <button>Search</button></form>")
+  body.push_str("<table><thead><tr>")
+  for c in 0..columns.len() {
+    let name = columns.at(c).name.clone()
+    var direction = name.clone()
+    if name.eq(order) && !descending { direction = "-{name}" }
+    body.push_str("<th><a href=\"?o={direction}&amp;q={template.quote(query)}\">{template.escape(forms.label(name))}</a></th>")
+  }
+  body.push_str("<th></th></tr></thead><tbody>")
+  for r in first..cells.len() {
+    if r >= first + site.page_size { break }
+    let cell = cells.at(r)
+    body.push_str("<tr>")
+    for c in 0..cell.texts.len() { body.push_str("<td>{template.escape(cell.texts.at(c))}</td>") }
+    body.push_str("<td>")
+    if may(user, "{entry.model}.change") { body.push_str("<a href=\"/admin/{entry.model}/{cell.row.id}/\">Edit</a> ") }
+    if may(user, "{entry.model}.delete") { body.push_str("<a href=\"/admin/{entry.model}/{cell.row.id}/delete/\">Delete</a>") }
+    body.push_str("</td></tr>")
+  }
+  body.push_str("</tbody></table><p>{cells.len()} rows")
+  if number > 1 { body.push_str(" <a href=\"?p={number - 1}&amp;o={template.quote(order)}&amp;q={template.quote(query)}\">Previous</a>") }
+  if cells.len() > first + site.page_size { body.push_str(" <a href=\"?p={number + 1}&amp;o={template.quote(order)}&amp;q={template.quote(query)}\">Next</a>") }
+  body.push_str("</p>")
+  return layout(site, 200, forms.label(entry.model), user, token, body)
+}
+
+fn form_page(site: view Site, entry: view ModelAdmin, database: view db.Database, user: view auth.User, token: view String, status: Int, title: view String, values: view List < (String, String) >, errors: view validation.Errors) -> server.Response {
+  let fields = database.fields(entry.model)
+  var body = forms.messages(errors, "form")
+  body.push_str("<form method=\"post\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">")
+  for i in 0..fields.len() {
+    let spec = fields.at(i)
+    var choices = List < (String, String) >.new()
+    match spec.kind {
+      db.Kind.Reference => { choices = options(database, spec.target) }
+      _ => {}
+    }
+    var current = forms.value(values, spec.name)
+    match spec.kind {
+      db.Kind.Password => { current.clear() }
+      _ => {}
+    }
+    body.push_str("<p><label for=\"{spec.name}\">{template.escape(forms.label(spec.name))}</label>")
+    body.push_str(forms.control(spec, current, choices))
+    body.push_str(forms.messages(errors, spec.name))
+    body.push_str("</p>")
+  }
+  body.push_str("<button>Save</button></form>")
+  return layout(site, status, title, user, token, body)
+}
+
+// add when `id` is 0
+fn edit(site: view Site, entry: view ModelAdmin, database: view db.Database, sessions: view auth.Auth, user: view auth.User, token: view String, request: view server.Request, id: Int) -> server.Response {
+  var permission = "{entry.model}.add"
+  var title = "Add to {forms.label(entry.model)}"
+  var values = List < (String, String) >.new()
+  if id == 0 {
+    let fields = database.fields(entry.model)
+    for i in 0..fields.len() { values.push((fields.at(i).name.clone(), fields.at(i).initial.clone())) }
+  } else {
+    permission = "{entry.model}.change"
+    title = "Change {forms.label(entry.model)} {id}"
+    match database.get(entry.model, id) {
+      Some(row) => { values = row.pairs() }
+      None => { return server.text(404, "no such row") }
+    }
+  }
+  if !may(user, permission) { return server.text(403, "permission {permission} required") }
+  if request.method.eq("GET") || request.method.eq("HEAD") {
+    return form_page(site, entry, database, user, token, 200, title, values, validation.new())
+  }
+  if !request.method.eq("POST") { return server.text(405, "method not allowed") }
+  let sent = match forms.secure(request, sessions) {
+    Ok(value) => { move value }
+    Err(answer) => { return move answer }
+  }
+  let data = forms.complete(database.fields(entry.model), sent.fields)
+  var saved: Result<Int, validation.Errors> = Ok(0)
+  if id == 0 { saved = database.insert(entry.model, data) } else { saved = database.update(entry.model, id, data) }
+  match saved {
+    Ok(_) => { return see_other("/admin/{entry.model}/") }
+    Err(errors) => { return form_page(site, entry, database, user, token, 422, title, data, errors) }
+  }
+}
+
+fn remove(site: view Site, entry: view ModelAdmin, database: view db.Database, sessions: view auth.Auth, user: view auth.User, token: view String, request: view server.Request, id: Int) -> server.Response {
+  if !may(user, "{entry.model}.delete") { return server.text(403, "permission {entry.model}.delete required") }
+  let row = match database.get(entry.model, id) {
+    Some(found) => { move found }
+    None => { return server.text(404, "no such row") }
+  }
+  let name = row_label(database.fields(entry.model), row)
+  let title = "Delete {name}"
+  var status = 200
+  var problem = String.new()
+  if request.method.eq("POST") {
+    match forms.secure(request, sessions) {
+      Ok(_) => {}
+      Err(answer) => { return move answer }
+    }
+    match database.delete(entry.model, id) {
+      Ok(_) => { return see_other("/admin/{entry.model}/") }
+      Err(why) => {
+        status = 409
+        problem = "<p class=\"errors\">Cannot delete: {template.escape(why)}</p>"
+      }
+    }
+  }
+  var body = move problem
+  body.push_str("<p>This removes the row for good.</p><form method=\"post\">")
+  body.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{token}\"><button>Delete</button> <a href=\"/admin/{entry.model}/\">Cancel</a></form>")
+  return layout(site, status, title, user, token, body)
+}
+
+/// Serve a path under /admin/. A visitor who is not signed in is sent to the login page.
+pub fn handle(site: view Site, database: view db.Database, sessions: view auth.Auth, signed: view Option<auth.User>, request: view server.Request) -> server.Response {
+  let user = match signed {
+    Some(account) => { auth.User { name: account.name.clone(), permissions: account.permissions.clone() } }
+    None => { return see_other("/accounts/login/?next={template.quote(request.raw_path)}") }
+  }
+  var cookies = server.empty(200)
+  let token = match sessions.csrf(request, cookies) {
+    Some(value) => { move value }
+    None => { return server.text(503, "too many sessions") }
+  }
+  let path = request.raw_path.slice(7, request.raw_path.len())
+  if path.is_empty() { return index_page(site, user, token) }
+  if !path.ends_with("/") { return server.text(404, "no such page") }
+  let parts = path.slice(0, path.len() - 1).split("/")
+  var found = -1
+  for i in 0..site.models.len() {
+    if site.models.at(i).model.eq(parts.at(0)) { found = i }
+  }
+  if found < 0 { return server.text(404, "no such model") }
+  let entry = site.models.at(found)
+  if parts.len() == 1 {
+    if !may(user, "{entry.model}.view") { return server.text(403, "permission {entry.model}.view required") }
+    return list_page(site, entry, database, user, token, request)
+  }
+  if parts.len() == 2 && parts.at(1).eq("add") {
+    return edit(site, entry, database, sessions, user, token, request, 0)
+  }
+  var id = 0
+  let written = String.from(parts.at(1))
+  if !written.parse_int(id) || id <= 0 { return server.text(404, "no such page") }
+  if parts.len() == 2 { return edit(site, entry, database, sessions, user, token, request, id) }
+  if parts.len() == 3 && parts.at(2).eq("delete") {
+    return remove(site, entry, database, sessions, user, token, request, id)
+  }
+  return server.text(404, "no such page")
+}

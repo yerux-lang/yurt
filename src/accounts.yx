@@ -1,0 +1,161 @@
+// Users, roles and the login pages. A role is a named set of permissions; a user holds role names.
+import std.crypto
+import std.http.server
+import std.validation
+import auth
+import db
+import forms
+import template_engine as template
+
+struct Role { name: String, permissions: List<String> }
+
+derive Clone for Role
+
+pub struct Roles { items: List<Role> }
+
+derive Clone for Roles
+
+/// No roles but the built-in "superuser", which has every permission.
+pub fn roles() -> Roles { return Roles { items: List<Role>.new() } }
+
+impl Roles {
+  fn define(mut self, name: view String, permissions: List<String>) {
+    self.items.push(Role { name: name.clone(), permissions: move permissions })
+  }
+
+  /// The permissions of a space-separated list of role names.
+  fn permissions(view self, names: view String) -> List<String> {
+    var out = List<String>.new()
+    let wanted = names.split(" ")
+    for i in 0..wanted.len() {
+      let name = String.from(wanted.at(i))
+      if name.eq("superuser") && !out.contains("*") { out.push(String.from("*")) }
+      for r in 0..self.items.len() {
+        let role = self.items.at(r)
+        if !role.name.eq(name) { continue }
+        for p in 0..role.permissions.len() {
+          if !out.contains(role.permissions.at(p)) { out.push(role.permissions.at(p).clone()) }
+        }
+      }
+    }
+    return move out
+  }
+}
+
+/// The model "users"; put it first in the migration plan.
+pub fn migration() -> db.Migration {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("username").distinct().limit(64))
+  fields.push(db.password("password"))
+  fields.push(db.text("roles").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("users"), move fields))
+  return db.migration("accounts_0001_users", move ops)
+}
+
+/// Like Django's createsuperuser when `role_names` is "superuser".
+pub fn create_user(database: view db.Database, username: view String, password: view String, role_names: view String) -> Result<Int, validation.Errors> {
+  var pairs = List < (String, String) >.new()
+  pairs.push((String.from("username"), username.clone()))
+  pairs.push((String.from("password"), password.clone()))
+  pairs.push((String.from("roles"), role_names.clone()))
+  return database.insert("users", pairs)
+}
+
+/// The user with these credentials. Unknown names take as long as wrong passwords.
+pub fn authenticate(database: view db.Database, granted: view Roles, username: view String, password: view String) -> Option<auth.User> {
+  match database.first("users", "username", username) {
+    Some(row) => {
+      if !crypto.verify_password(password, row.text("password")) { return None }
+      return Some(auth.User { name: username.clone(), permissions: granted.permissions(row.text("roles")) })
+    }
+    None => {
+      let filler = database.first("users", "username", "").is_some()
+      let _ = crypto.verify_password(password, "pbkdf2-sha256$600000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000")
+      return None
+    }
+  }
+}
+
+/// The permissions as they are now: a removed or demoted user loses access with the next request.
+pub fn refresh(database: view db.Database, granted: view Roles, user: view Option<auth.User>) -> Option<auth.User> {
+  match user {
+    Some(account) => {
+      let row = database.first("users", "username", account.name)?
+      return Some(auth.User { name: account.name.clone(), permissions: granted.permissions(row.text("roles")) })
+    }
+    None => { return None }
+  }
+}
+
+/// A path of this site, or `fallback`: never send the browser elsewhere after signing in.
+pub fn safe_next(target: view String, fallback: view String) -> String {
+  if !target.starts_with("/") || target.starts_with("//") || target.contains("\\") { return fallback.clone() }
+  for i in 0..target.len() {
+    if target.byte(i) < 32 || target.byte(i) == 127 { return fallback.clone() }
+  }
+  return target.clone()
+}
+
+fn login_page(sessions: view auth.Auth, request: view server.Request, status: Int, target: view String, problem: view String) -> server.Response {
+  var cookies = server.empty(200)
+  let token = match sessions.csrf(request, cookies) {
+    Some(value) => { move value }
+    None => { return server.text(503, "too many sessions") }
+  }
+  var body = String.from("<!doctype html><meta charset=utf-8><title>Sign in</title><h1>Sign in</h1>")
+  if !problem.is_empty() { body.push_str("<p class=\"errors\">{template.escape(problem)}</p>") }
+  body.push_str("<form method=\"post\" action=\"/accounts/login/\">")
+  body.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">")
+  body.push_str("<input type=\"hidden\" name=\"next\" value=\"{template.escape(target)}\">")
+  body.push_str("<p><label>Username <input name=\"username\" autocomplete=\"username\" required></label></p>")
+  body.push_str("<p><label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label></p>")
+  body.push_str("<button>Sign in</button></form>")
+  var answer = server.response(status, "text/html; charset=utf-8", body)
+  for i in 0..cookies.headers.len() {
+    server.add_header(answer, cookies.headers.at(i).0, cookies.headers.at(i).1)
+  }
+  return move answer
+}
+
+fn see_other(location: view String) -> server.Response {
+  var answer = server.empty(303)
+  server.add_header(answer, "Location", location)
+  return move answer
+}
+
+/// /accounts/login/ and /accounts/logout/. `home` is where a sign-in without `next` ends.
+pub fn handle(database: view db.Database, granted: view Roles, sessions: view auth.Auth, request: view server.Request, home: view String) -> server.Response {
+  if request.raw_path.eq("/accounts/login/") {
+    if request.method.eq("GET") || request.method.eq("HEAD") {
+      let wanted = server.query_param(request, "next").unwrap_or(String.new())
+      return login_page(sessions, request, 200, safe_next(wanted, home), "")
+    }
+    if !request.method.eq("POST") { return server.text(405, "method not allowed") }
+    let sent = match forms.secure(request, sessions) {
+      Ok(value) => { move value }
+      Err(answer) => { return move answer }
+    }
+    let target = safe_next(forms.value(sent.fields, "next"), home)
+    let username = forms.value(sent.fields, "username")
+    match authenticate(database, granted, username, forms.value(sent.fields, "password")) {
+      Some(user) => {
+        var answer = see_other(target)
+        if !sessions.sign_in(request, answer, user) { return server.text(503, "could not start a session") }
+        return move answer
+      }
+      None => { return login_page(sessions, request, 401, target, "Wrong username or password.") }
+    }
+  }
+  if request.raw_path.eq("/accounts/logout/") {
+    if !request.method.eq("POST") { return server.text(405, "sign out with a POST") }
+    match forms.secure(request, sessions) {
+      Ok(_) => {}
+      Err(answer) => { return move answer }
+    }
+    var answer = see_other("/accounts/login/")
+    sessions.sign_out(request, answer)
+    return move answer
+  }
+  return server.text(404, "no such route")
+}

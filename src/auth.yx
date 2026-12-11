@@ -81,7 +81,7 @@ impl Auth {
 pub fn require(user: view Option<User>, permission: view String) -> Result<Bool, Int> {
   match user {
     Some(account) => {
-      if account.permissions.contains(permission) { return Ok(true) }
+      if account.permissions.contains(permission) || account.permissions.contains("*") { return Ok(true) }
       return Err(403)
     }
     None => { return Err(401) }

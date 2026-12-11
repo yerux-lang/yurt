@@ -1,4 +1,7 @@
+import accounts
 import auth
+import autoadmin
+import db
 import templates
 import urls
 import std.http.server
@@ -6,7 +9,7 @@ import std.net
 
 pub type Response = server.Response
 
-pub struct Services { accounts: auth.Auth, templates: templates.Templates, urls: urls.Urls }
+pub struct Services { accounts: auth.Auth, templates: templates.Templates, urls: urls.Urls, database: db.Database }
 
 pub struct Context { route: urls.Resolution, user: Option<auth.User> }
 
@@ -88,11 +91,23 @@ impl < S > Router<S> {
   }
 }
 
-pub struct App<S> { state: S, services: Services, routes: Router<S> }
+pub struct App<S> {
+  state: S,
+  services: Services,
+  routes: Router<S>,
+  roles: accounts.Roles,
+  admin: autoadmin.Site,
+  /// whether /accounts/ and /admin/ are served and permissions come from the database
+  installed: Bool,
+}
 
-pub fn app<S>(state: S, accounts: auth.Auth, pages: templates.Templates, routes: Router<S>) -> App<S> {
+pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes: Router<S>) -> App<S> {
   let names = routes.paths.clone()
-  return App<S> { state: move state, services: Services { accounts: move accounts, templates: move pages, urls: move names }, routes: move routes }
+  return App<S> {
+    state: move state,
+    services: Services { accounts: move sessions, templates: move pages, urls: move names, database: db.memory() },
+    routes: move routes, roles: accounts.roles(), admin: autoadmin.site("Administration"), installed: false,
+  }
 }
 
 fn call<S>(endpoint: view Endpoint<S>, app: view App<S>, context: view Context, request: view server.Request) -> Response {
@@ -128,8 +143,26 @@ fn dispatch<S>(app: view App<S>, req: view server.Request, user: Option<auth.Use
   return move answer
 }
 
+fn current_user<S>(app: view App<S>, req: view server.Request) -> Option<auth.User> {
+  let signed = app.services.accounts.user(req)
+  if !app.installed { return move signed }
+  return accounts.refresh(app.services.database, app.roles, signed)
+}
+
+fn builtin<S>(app: view App<S>, req: view server.Request, user: view Option<auth.User>) -> Option<Response> {
+  if !app.installed { return None }
+  if req.raw_path.starts_with("/accounts/") {
+    return Some(accounts.handle(app.services.database, app.roles, app.services.accounts, req, "/admin/"))
+  }
+  if req.raw_path.eq("/admin") { return Some(redirect("/admin/")) }
+  if req.raw_path.starts_with("/admin/") {
+    return Some(autoadmin.handle(app.admin, app.services.database, app.services.accounts, user, req))
+  }
+  return None
+}
+
 fn serve_request<S>(app: view App<S>, req: view server.Request) -> Response {
-  let user = app.services.accounts.user(req)
+  let user = current_user(app, req)
   for i in 0..app.routes.before.len() {
     let middleware = app.routes.before.at(i)
     match middleware(app.state, req, user) {
@@ -137,7 +170,21 @@ fn serve_request<S>(app: view App<S>, req: view server.Request) -> Response {
       None => {}
     }
   }
+  match builtin(app, req, user) {
+    Some(answer) => { return move answer }
+    None => {}
+  }
   return dispatch(app, req, move user)
+}
+
+impl < S > App<S> {
+  /// Use `database` (migrate it first), with the login pages under /accounts/ and the admin under /admin/.
+  fn install(mut self, database: db.Database, roles: accounts.Roles, admin: autoadmin.Site) {
+    self.services.database = move database
+    self.roles = move roles
+    self.admin = move admin
+    self.installed = true
+  }
 }
 
 impl < S > server.Handler for App<S> {
