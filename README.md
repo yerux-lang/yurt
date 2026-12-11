@@ -4,11 +4,11 @@ A small Django-style web toolkit over `std.http.server`: models with versioned m
 
 ## Install and take the tour
 
-Install Yerux 2.1.2 or newer. Add the package as a path dependency:
+Install Yerux 2.1.2 or newer. Add the pinned release to your manifest and run `yerux lock`.
 
 ```toml
 [dependencies]
-yurt = { path = "../yurt" }
+yurt = { git = "https://github.com/yerux-lang/yurt.git", tag = "v1.0.0" }
 ```
 
 New here? Follow the [polls tutorial](docs/polls/README.md), in seven parts, or start a project:

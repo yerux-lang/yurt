@@ -2,7 +2,6 @@
 
 Yurt follows [semantic versioning](https://semver.org/) from 1.0.0 on: a minor or patch release does not remove
 or change anything listed below, and a major release says how to move ([migration guide](MIGRATION.md)).
-`1.0.0-rc1` is a release candidate: the API is meant to be final, and only a defect changes it before 1.0.0.
 
 ## What the promise covers
 

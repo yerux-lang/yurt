@@ -1,14 +1,12 @@
 # Changelog
 
-## 1.0.0-rc2
+## 1.0.0
+
+Requires Yerux 2.1.2 or newer. See [Migrating to 1.0](docs/MIGRATION.md).
 
 - Count Unicode code points in form length rules. Reject malformed template URL declarations,
   unsupported upload media types and non-UTF-8 multipart text fields.
 - Add seeded properties for forms, validators and templates.
-
-## 1.0.0-rc1
-
-Release candidate. Needs Yerux 2.1.2 or newer. See [Migrating to 1.0](docs/MIGRATION.md).
 
 - The public API is listed in `docs/API.txt`, checked by `check.sh`; stability policy in `docs/STABILITY.md`.
 - Forms: `formsets`, `validators` (reusable rules and password checks), many-to-many in `model_form` and
@@ -133,7 +131,6 @@ Needs Yerux 2.1.2 or newer (WebSocket; 2.1.0 and 2.1.1 have HTTP server bugs).
 - `app.install(database, roles, admin)` serves `/accounts/` and `/admin/`.
 - Example `library`.
 - CI installs Yerux 2.0.0.
-
 
 - Polls offers a Linux SQLite backend and generic JSON list and detail routes. The SQLite test checks CSRF and persistence after reopening.
 - Polls persists votes and admin edits when `POLLS_DATABASE` is set. Failed writes leave the previous snapshot visible.
