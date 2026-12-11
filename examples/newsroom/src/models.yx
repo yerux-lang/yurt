@@ -1,0 +1,94 @@
+// The newsroom: sections, tags and articles, and what happens when they change.
+import yurt.accounts
+import yurt.auth
+import yurt.db
+import yurt.flatpages
+import yurt.history
+import yurt.jobs
+import yurt.redirects
+import yurt.rest
+import std.time
+
+fn tables() -> db.Migration {
+  var states = List<String>.new()
+  states.push(String.from("draft"))
+  states.push(String.from("published"))
+
+  var tag = List<db.Field>.new()
+  tag.push(db.text("name").distinct().limit(40))
+
+  var article = List<db.Field>.new()
+  article.push(db.text("title").limit(120))
+  article.push(db.text("slug").distinct().limit(80))
+  article.push(db.long_text("body").optional())
+  article.push(db.choice("state", move states).with_default("draft").indexed())
+  article.push(db.text("author").indexed())
+  article.push(db.integer("published").ordered_index().optional())
+
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateModel(String.from("article"), move article))
+  ops.push(db.Op.CreateRelation(String.from("article"), String.from("tags"), String.from("tag")))
+  return db.migration("newsroom_0001", move ops)
+}
+
+pub fn plan() -> List<db.Migration> {
+  var steps = List<db.Migration>.new()
+  steps.push(accounts.migration())
+  steps.push(accounts.groups_migration())
+  steps.push(tables())
+  steps.push(auth.sessions_migration())
+  steps.push(history.migration())
+  steps.push(flatpages.migration())
+  steps.push(redirects.migration())
+  steps.push(jobs.migration())
+  steps.push(rest.tokens_migration())
+  return move steps
+}
+
+fn names(list: view String) -> List<String> {
+  var out = List<String>.new()
+  let parts = list.split(" ")
+  for i in 0..parts.len() { out.push(String.from(parts.at(i))) }
+  return move out
+}
+
+/// Reporters write; editors also publish, delete and manage tags and pages.
+pub fn roles() -> accounts.Roles {
+  var roles = accounts.roles()
+  roles.define("reporter", names("article.view article.add article.change tag.view"))
+  roles.define("editor", names("article.view article.add article.change article.delete article.publish tag.view tag.add tag.change tag.delete flatpage.view flatpage.add flatpage.change redirect.view redirect.add redirect.change"))
+  return move roles
+}
+
+// a published article gets its time once, and tells the readers' list
+fn stamp(event: view db.Event) -> Option<String> {
+  // the row as it is now: another hook, or this one connected twice, may have stamped it
+  let row = event.database.get("article", event.id)?
+  if !row.text("state").eq("published") || !row.text("published").is_empty() { return None }
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("published"), "{time.unix_secs()}"))
+  if event.database.update("article", event.id, pairs).is_err() { return None }
+  let _ = jobs.queue(event.database).enqueue("announce", "{event.id}")
+  return None
+}
+
+// a published article cannot be removed by mistake
+fn keep_published(event: view db.Event) -> Option<String> {
+  if event.row.text("state").eq("published") { return Some(String.from("unpublish the article before deleting it")) }
+  return None
+}
+
+/// The hooks of the newsroom.
+pub fn connect(database: view db.Database) {
+  database.on(db.Signal.PostSave, "article", stamp)
+  database.on(db.Signal.PreDelete, "article", keep_published)
+}
+
+/// Published articles, newest first.
+pub fn latest(database: view db.Database, most: Int) -> List<db.Row> {
+  match database.query("article").filter("state", "published").order_by("-published,-id").limit(most).all() {
+    Ok(rows) => { return rows.clone() }
+    Err(_) => { return List<db.Row>.new() }
+  }
+}

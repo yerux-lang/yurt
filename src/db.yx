@@ -204,12 +204,14 @@ derive Clone for Entry
 
 struct State { models: List<Model>, applied: List<String>, generation: Int }
 
-/// When a hook runs. `PreSave` and `PreDelete` can refuse the change.
-pub enum Signal { PreSave, PostSave, PreDelete, PostDelete }
+/// When a hook runs. `PreSave` and `PreDelete` can refuse the change. `LinksChanged` runs after the links of a
+/// many-to-many relation change (`event.relation` names it, `event.row` is the owner), and `PostMigrate` after
+/// each migration applied by `migrate` (`event.model` is the migration's name).
+pub enum Signal { PreSave, PostSave, PreDelete, PostDelete, LinksChanged, PostMigrate }
 
 /// What a hook sees: the row as it is going to be saved (`id` 0 for a new one), or as it was before deletion.
 /// Hooks are `shared fn`, which carry no captures: `database` is how they reach the data.
-pub struct Event { model: String, id: Int, created: Bool, row: Row, database: Database }
+pub struct Event { model: String, id: Int, created: Bool, row: Row, database: Database, relation: String }
 
 struct Callback { run: shared fn(view Event) -> Option<String> }
 
@@ -1236,6 +1238,8 @@ fn signal_number(signal: view Signal) -> Int {
     Signal.PostSave => { return 1 }
     Signal.PreDelete => { return 2 }
     Signal.PostDelete => { return 3 }
+    Signal.LinksChanged => { return 4 }
+    Signal.PostMigrate => { return 5 }
   }
 }
 
@@ -1268,6 +1272,17 @@ impl Database {
 
   /// Apply the migrations that have not been applied, all or none. Returns how many ran.
   fn migrate(view self, plan: view List<Migration>) -> Result<Int, String> {
+    let count = self.apply_plan(plan)?
+    // outside the lock, so that a hook can write
+    for i in plan.len() - count..plan.len() {
+      let empty = Row { id: 0, names: List<String>.new(), values: List<String>.new() }
+      let event = Event { model: plan.at(i).name.clone(), id: 0, created: false, row: move empty, database: self.handle(), relation: String.new() }
+      let _ = notify(self.core, 5, event)
+    }
+    return Ok(count)
+  }
+
+  fn apply_plan(view self, plan: view List<Migration>) -> Result<Int, String> {
     if !enter(self.core) { return Err("the database is busy") }
     defer leave(self.core)
     var next = snapshot(self.core)
@@ -1530,7 +1545,7 @@ impl Database {
       Some(found) => { move found }
       None => { return Ok(false) }
     }
-    let event = Event { model: model.clone(), id: id, created: false, row: move row, database: self.handle() }
+    let event = Event { model: model.clone(), id: id, created: false, row: move row, database: self.handle(), relation: String.new() }
     let removed = delete_row(self.core, event)?
     if removed { let _ = notify(self.core, 3, event) }
     return Ok(removed)
@@ -1676,7 +1691,7 @@ fn save_row(core: view Shared<Core>, model: view String, id: Int, pairs: view Li
   let rounds = core.get().rounds
   let planned = core.get().state.with(|state| plan_write(state, model, id, pairs, hashed, rounds))?
   let row = Row { id: planned.id, names: planned.names.clone(), values: planned.values.clone() }
-  var event = Event { model: model.clone(), id: id, created: id == 0, row: move row, database: Database { core: core.clone() } }
+  var event = Event { model: model.clone(), id: id, created: id == 0, row: move row, database: Database { core: core.clone() }, relation: String.new() }
   match notify(core, 0, event) {
     Some(problem) => { return Err(single("form", problem)) }
     None => {}
@@ -1713,6 +1728,29 @@ fn write_row(core: view Shared<Core>, model: view String, id: Int, pairs: view L
 impl Database {
   /// Link `id` of `owner` with `target` through the relation `name`; true when the link is new.
   fn link(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, validation.Errors> {
+    let added = self.add_link(owner, name, id, target)?
+    if added { self.links_changed(owner, name, id) }
+    return Ok(added)
+  }
+
+  /// False when there was no such link.
+  fn unlink(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String> {
+    let removed = self.drop_link(owner, name, id, target)?
+    if removed { self.links_changed(owner, name, id) }
+    return Ok(removed)
+  }
+
+  fn links_changed(view self, owner: view String, name: view String, id: Int) {
+    match self.get(owner, id) {
+      Some(row) => {
+        let event = Event { model: owner.clone(), id: id, created: false, row: row.clone(), database: self.handle(), relation: name.clone() }
+        let _ = notify(self.core, 4, event)
+      }
+      None => {}
+    }
+  }
+
+  fn add_link(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, validation.Errors> {
     let table = "{owner}_{name}"
     let existing = self.query(table).filter("source", "{id}").filter("target", "{target}")
     if existing.count() > 0 { return Ok(false) }
@@ -1723,8 +1761,7 @@ impl Database {
     return Ok(true)
   }
 
-  /// False when there was no such link.
-  fn unlink(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String> {
+  fn drop_link(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String> {
     let table = "{owner}_{name}"
     let found = self.query(table).filter("source", "{id}").filter("target", "{target}").all()?
     for i in 0..found.len() { let _ = self.delete(table, found.at(i).id)? }
@@ -1747,15 +1784,16 @@ impl Database {
     }
     if added.is_empty() && removed.is_empty() { return Ok(false) }
     let _ = self.atomic(|tx| {
-      for i in 0..removed.len() { let _ = tx.unlink(owner, name, id, removed.at(i))? }
+      for i in 0..removed.len() { let _ = tx.drop_link(owner, name, id, removed.at(i))? }
       for i in 0..added.len() {
-        match tx.link(owner, name, id, added.at(i)) {
+        match tx.add_link(owner, name, id, added.at(i)) {
           Ok(_) => {}
           Err(problems) => { return Err(validation.display(problems)) }
         }
       }
       return Ok(true)
     })?
+    self.links_changed(owner, name, id)
     return Ok(true)
   }
 

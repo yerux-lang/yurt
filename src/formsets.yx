@@ -1,0 +1,87 @@
+// Several copies of one form in a page, as `django.forms.formsets`. Fields are named "<prefix>-<n>-<field>" and
+// "<prefix>-TOTAL" says how many there are. A row left empty is skipped, and one whose "<prefix>-<n>-DELETE"
+// is ticked is reported apart.
+import std.validation
+import db
+import forms
+import template_engine as template
+
+pub struct FormSet { rows: List<forms.Bound>, deleted: List<Int>, errors: validation.Errors }
+
+fn named(prefix: view String, at: Int, field: view String) -> String { return "{prefix}-{at}-{field}" }
+
+/// Check what was posted (from `forms.secure`) against `form`, at most `most` rows.
+pub fn bind<F: forms.Form>(form: view F, prefix: view String, pairs: view List<(String, String)>, most: Int) -> FormSet {
+  var set = FormSet { rows: List<forms.Bound>.new(), deleted: List<Int>.new(), errors: validation.new() }
+  let written = forms.value(pairs, "{prefix}-TOTAL")
+  var total = 0
+  if !written.parse_int(total) || total < 0 {
+    validation.add(set.errors, "form", "the number of forms is missing")
+    return move set
+  }
+  if total > most {
+    validation.add(set.errors, "form", "at most {most} entries")
+    return move set
+  }
+  let fields = form.fields()
+  for n in 0..total {
+    var own = List<(String, String)>.new()
+    var empty = true
+    for i in 0..fields.len() {
+      let input = forms.value(pairs, named(prefix, n, fields.at(i).name))
+      // an untouched check box or default does not make a row
+      if !input.is_empty() && !input.eq(fields.at(i).initial) { empty = false }
+      own.push((fields.at(i).name.clone(), move input))
+    }
+    if !forms.value(pairs, named(prefix, n, "DELETE")).is_empty() {
+      set.deleted.push(n)
+      continue
+    }
+    if empty { continue }
+    set.rows.push(forms.bind(form, own))
+  }
+  return move set
+}
+
+impl FormSet {
+  /// Whether the set and every row of it are acceptable.
+  fn is_valid(view self) -> Bool {
+    if !validation.is_empty(self.errors) { return false }
+    for i in 0..self.rows.len() {
+      if !self.rows.at(i).is_valid() { return false }
+    }
+    return true
+  }
+}
+
+/// The HTML of a formset: the rows of `set` followed by `extra` empty ones, inside one form.
+pub fn render<F: forms.Form>(form: view F, prefix: view String, set: view FormSet, extra: Int, token: view String, action: view String, button: view String) -> String {
+  let fields = form.fields()
+  var out = "<form method=\"post\" action=\"{template.escape(action)}\">"
+  out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{template.escape(token)}\">")
+  let total = set.rows.len() + extra
+  out.push_str("<input type=\"hidden\" name=\"{template.escape(prefix)}-TOTAL\" value=\"{total}\">")
+  out.push_str(forms.messages(set.errors, "form"))
+  for n in 0..total {
+    out.push_str("<fieldset>")
+    for i in 0..fields.len() {
+      var spec = fields.at(i).clone()
+      var current = spec.initial.clone()
+      var problems = String.new()
+      if n < set.rows.len() {
+        current = set.rows.at(n).text(spec.name)
+        problems = forms.messages(set.rows.at(n).errors, spec.name)
+      }
+      let label = template.escape(forms.label(spec.name))
+      spec.name = named(prefix, n, spec.name)
+      // an empty extra row must be able to stay empty
+      if n >= set.rows.len() { spec.required = false }
+      let none = List<(String, String)>.new()
+      out.push_str("<p><label for=\"{template.escape(spec.name)}\">{label}</label> {forms.control(spec, current, none)}</p>{problems}")
+    }
+    if n < set.rows.len() { out.push_str("<p><label><input type=\"checkbox\" name=\"{template.escape(prefix)}-{n}-DELETE\" value=\"true\"> Delete</label></p>") }
+    out.push_str("</fieldset>")
+  }
+  out.push_str("<button>{template.escape(button)}</button></form>")
+  return move out
+}

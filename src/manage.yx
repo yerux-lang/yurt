@@ -3,12 +3,124 @@ import accounts
 import auth
 import db
 import migrations
+import scaffold
+import validators
+import yurt
 import staticfiles
 import std.env
 import std.fs
 import std.validation
 
-const USAGE: Text = "commands: migrate | showmigrations | createsuperuser NAME | clearsessions | dumpdata [FILE] | loaddata FILE | flush --yes | collectstatic TARGET SOURCE..."
+const USAGE: Text = "commands: migrate | showmigrations | check | createsuperuser NAME | changepassword NAME | clearsessions | dumpdata [FILE] | loaddata FILE | flush --yes | collectstatic TARGET SOURCE... | startproject NAME YURT_PATH | startapp NAME"
+
+/// A command of the application, as a `BaseCommand` of Django: `run` gets the database and the arguments after
+/// the name.
+pub struct Command { name: String, help: String, run: fn(view db.Database, view List<String>) -> Int }
+
+pub fn command(name: view String, help: view String, run: fn(view db.Database, view List<String>) -> Int) -> Command {
+  return Command { name: name.clone(), help: help.clone(), run: move run }
+}
+
+/// `run` with commands of your own; they win over the built-in ones. "help" lists them all.
+pub fn run_with(database: view db.Database, plan: view List<db.Migration>, commands: view List<Command>, args: view List<String>) -> Int {
+  if args.is_empty() || args.at(0).eq("help") {
+    print(USAGE)
+    for i in 0..commands.len() { print("  {commands.at(i).name}  {commands.at(i).help}") }
+    if args.is_empty() { return 2 }
+    return 0
+  }
+  var rest = List<String>.new()
+  for i in 1..args.len() { rest.push(args.at(i).clone()) }
+  for i in 0..commands.len() {
+    if commands.at(i).name.eq(args.at(0)) { return commands.at(i).run(database, rest) }
+  }
+  return run(database, plan, args)
+}
+
+/// `runserver [PORT]` (8000): serve the application on 127.0.0.1. `args` includes the command name.
+pub fn runserver<S>(site: yurt.App<S>, args: view List<String>) -> Int {
+  var port = 8000
+  if args.len() > 2 || (args.len() == 2 && (!args.at(1).parse_int(port) || port < 1 || port > 65535)) {
+    print("usage: runserver [PORT]")
+    return 2
+  }
+  print("serving on http://127.0.0.1:{port}")
+  return yurt.serve(move site, port)
+}
+
+/// What `check` finds wrong: migrations to apply or unknown to the program, and accounts without a superuser.
+pub fn problems(database: view db.Database, plan: view List<db.Migration>) -> List<String> {
+  var out = List<String>.new()
+  let applied = database.applied()
+  var names = List<String>.new()
+  for i in 0..plan.len() {
+    if names.contains(plan.at(i).name) { out.push("two migrations are named '{plan.at(i).name}'") }
+    names.push(plan.at(i).name.clone())
+    if i < applied.len() && !applied.at(i).eq(plan.at(i).name) { out.push("migration {i + 1} is '{applied.at(i)}' in the database and '{plan.at(i).name}' in the program") }
+    if i >= applied.len() { out.push("migration '{plan.at(i).name}' is not applied: run migrate") }
+  }
+  for i in plan.len()..applied.len() { out.push("the database has the migration '{applied.at(i)}', which the program does not know") }
+  if !database.fields("users").is_empty() && database.filter("users", "roles", "superuser").is_empty() {
+    out.push(String.from("there is no superuser: run createsuperuser"))
+  }
+  return move out
+}
+
+// a module and model name: a lower case letter, then letters, digits or "_"
+fn usable_name(name: view String) -> Bool {
+  if name.is_empty() || name.len() > 40 || name.byte(0) < 97 || name.byte(0) > 122 { return false }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { return false }
+  }
+  return true
+}
+
+// write new files only, all or none
+fn write_new(files: view List<(String, String)>) -> Int {
+  for i in 0..files.len() {
+    if fs.exists(files.at(i).0) { print("{files.at(i).0} already exists"); return 1 }
+  }
+  for i in 0..files.len() {
+    match fs.write(files.at(i).0, files.at(i).1) {
+      Ok(_) => { print("wrote {files.at(i).0}") }
+      Err(problem) => { print(problem.message); return 1 }
+    }
+  }
+  return 0
+}
+
+fn start_project(name: view String, framework: view String) -> Int {
+  if !usable_name(name) { print("a project name is lower case letters, digits and _"); return 2 }
+  if framework.contains("\"") || framework.contains("\n") || framework.contains("\\") { print("bad path to yurt"); return 2 }
+  if fs.exists(name) { print("{name} already exists"); return 1 }
+  for part in ["src", "tests", "templates"] {
+    match fs.create_dir_all("{name}/{part}") {
+      Ok(_) => {}
+      Err(problem) => { print(problem.message); return 1 }
+    }
+  }
+  var files = List<(String, String)>.new()
+  files.push(("{name}/yerux.toml", scaffold.project_toml().replace("PROJECT", name).replace("YURTPATH", framework)))
+  files.push(("{name}/.gitignore", scaffold.gitignore()))
+  files.push(("{name}/src/main.yx", scaffold.main_yx()))
+  files.push(("{name}/src/site.yx", scaffold.site_yx()))
+  files.push(("{name}/templates/index.html", scaffold.index_html()))
+  files.push(("{name}/tests/site.yx", scaffold.test_yx()))
+  return write_new(files)
+}
+
+fn start_app(name: view String) -> Int {
+  if !usable_name(name) || name.eq("site") || name.eq("main") { print("an app name is lower case letters, digits and _"); return 2 }
+  if !fs.exists("yerux.toml") || !fs.exists("src") { print("run startapp in the directory of a project"); return 2 }
+  let _ = fs.create_dir_all("tests")
+  var files = List<(String, String)>.new()
+  files.push(("src/{name}.yx", scaffold.app_yx().replace("APPNAME", name)))
+  files.push(("tests/{name}_test.yx", scaffold.app_test_yx().replace("APPNAME", name)))
+  let code = write_new(files)
+  if code == 0 { print("add {name}.migration() to the plan and route {name}.list in src/site.yx") }
+  return code
+}
 
 fn migrate(database: view db.Database, plan: view List<db.Migration>) -> Int {
   match database.migrate(plan) {
@@ -55,6 +167,33 @@ pub fn run(database: view db.Database, plan: view List<db.Migration>, args: view
     match staticfiles.collect(sources, args.at(1)) {
       Ok(count) => { print("collected {count} files"); return 0 }
       Err(problem) => { print(problem); return 1 }
+    }
+  }
+  if command.eq("startproject") && args.len() == 3 { return start_project(args.at(1), args.at(2)) }
+  if command.eq("startapp") && args.len() == 2 { return start_app(args.at(1)) }
+  if command.eq("check") && args.len() == 1 {
+    let found = problems(database, plan)
+    for i in 0..found.len() { print("- {found.at(i)}") }
+    if !found.is_empty() { return 1 }
+    print("no problems found")
+    return 0
+  }
+  if command.eq("changepassword") && args.len() == 2 {
+    let password = match env.get("YURT_PASSWORD") {
+      Some(value) => { move value }
+      None => { print("set YURT_PASSWORD to the new password"); return 2 }
+    }
+    let refused = validators.password_problems(password, args.at(1))
+    if !refused.is_empty() { print(refused.join(" ")); return 1 }
+    let row = match database.first("users", "username", args.at(1)) {
+      Some(found) => { move found }
+      None => { print("no user '{args.at(1)}'"); return 1 }
+    }
+    var pairs = List<(String, String)>.new()
+    pairs.push((String.from("password"), move password))
+    match database.update("users", row.id, pairs) {
+      Ok(_) => { print("changed the password of {args.at(1)}"); return 0 }
+      Err(errors) => { print(validation.display(errors)); return 1 }
     }
   }
   if command.eq("migrate") && args.len() == 1 { return migrate(database, plan) }

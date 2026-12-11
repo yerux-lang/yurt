@@ -1,0 +1,111 @@
+// Reusable rules for values, as Django's validators, and the checks of a new password. A rule is a value, so a
+// list of them can be kept and used in any form.
+import std.regex
+import std.validation
+import db
+
+pub enum Rule {
+  Required,
+  MinLength(Int),
+  MaxLength(Int),
+  /// the value is an integer of at least this
+  MinValue(Int),
+  MaxValue(Int),
+  Email,
+  /// begins with http:// or https:// and has no spaces
+  Url,
+  /// letters, digits, "-" and "_"
+  Slug,
+  Digits,
+  OneOf(List<String>),
+  /// the whole value matches this expression of `std.regex`; the text is the message when it does not
+  Pattern(String, String),
+}
+
+fn only(value: view String, extra: view [Int], letters: Bool) -> Bool {
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if b >= 48 && b <= 57 { continue }
+    if letters && ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { continue }
+    var known = false
+    for k in 0..extra.len() {
+      if extra[k] == b { known = true }
+    }
+    if !known { return false }
+  }
+  return !value.is_empty()
+}
+
+/// What is wrong with `value`, if anything. An empty value passes every rule but `Required`.
+pub fn check(rule: view Rule, value: view String) -> Option<String> {
+  if value.is_empty() {
+    match rule {
+      Rule.Required => { return Some(String.from("this field is required")) }
+      _ => { return None }
+    }
+  }
+  var number = 0
+  match rule {
+    Rule.Required => {}
+    Rule.MinLength(least) => { if value.len() < least { return Some("at least {least} characters") } }
+    Rule.MaxLength(most) => { if value.len() > most { return Some("at most {most} characters") } }
+    Rule.MinValue(least) => {
+      if !value.parse_int(number) { return Some(String.from("enter a whole number")) }
+      if number < least { return Some("must be at least {least}") }
+    }
+    Rule.MaxValue(most) => {
+      if !value.parse_int(number) { return Some(String.from("enter a whole number")) }
+      if number > most { return Some("must be at most {most}") }
+    }
+    Rule.Email => {
+      let spec = db.email("value")
+      if db.check_value(spec, value).is_err() { return Some(String.from("enter a valid email address")) }
+    }
+    Rule.Url => {
+      if !(value.starts_with("http://") || value.starts_with("https://")) || value.contains(" ") || value.contains("\n") || value.contains("\r") {
+        return Some(String.from("enter a web address"))
+      }
+    }
+    Rule.Slug => { if !only(value, [45, 95], true) { return Some(String.from("use letters, digits, - and _")) } }
+    Rule.Digits => { if !only(value, [48], false) { return Some(String.from("use digits only")) } }
+    Rule.OneOf(allowed) => { if !allowed.contains(value) { return Some(String.from("not one of the choices")) } }
+    Rule.Pattern(expression, message) => {
+      let whole = "^({expression})$"
+      if !regex.is_match(whole, value) { return Some(message.clone()) }
+    }
+  }
+  return None
+}
+
+/// Add to `errors`, under `field`, what every rule finds wrong with `value`.
+pub fn validate(errors: mut validation.Errors, field: view String, value: view String, rules: view List<Rule>) {
+  for i in 0..rules.len() {
+    match check(rules.at(i), value) {
+      Some(problem) => { validation.add(errors, field, problem) }
+      None => {}
+    }
+  }
+}
+
+fn common(password: view String) -> Bool {
+  let known = ["password", "password1", "password123", "passw0rd", "12345678", "123456789", "1234567890",
+    "qwerty123", "qwertyuiop", "11111111", "iloveyou", "sunshine", "princess", "football", "baseball", "welcome1",
+    "admin123", "letmein1", "abc12345", "trustno1", "superman", "contraseña", "00000000", "1q2w3e4r"]
+  let lower = password.to_lower()
+  for i in 0..known.len() {
+    if lower.eq(String.from(known[i])) { return true }
+  }
+  return false
+}
+
+/// The problems of a new password, as `AUTH_PASSWORD_VALIDATORS`: 8 characters or more, not only digits, not
+/// one of the most used, and not containing the user name. Empty when it is acceptable.
+pub fn password_problems(password: view String, username: view String) -> List<String> {
+  var out = List<String>.new()
+  if password.len() < 8 { out.push(String.from("A password needs at least 8 characters.")) }
+  if only(password, [48], false) { out.push(String.from("A password cannot be digits only.")) }
+  if common(password) { out.push(String.from("That password is too common.")) }
+  let name = username.to_lower()
+  if name.len() >= 3 && password.to_lower().contains(name) { out.push(String.from("The password is too similar to the user name.")) }
+  return move out
+}

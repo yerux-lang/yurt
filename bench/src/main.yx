@@ -1,0 +1,89 @@
+// Requests through the whole application in process (no sockets), and the operations of the database.
+// Run `yerux build src/main.yx -o bench && ./bench`.
+import yurt
+import yurt.auth
+import yurt.db
+import yurt.templates
+import yurt.testing
+import std.http.server
+import std.fs
+import std.json
+import std.time
+
+pub struct State {}
+
+fn plain(_state: view State, _services: view yurt.Services, _context: view yurt.Context, _request: view server.Request) -> server.Response {
+  return server.text(200, "ok")
+}
+
+fn show(_state: view State, services: view yurt.Services, _context: view yurt.Context, _request: view server.Request) -> server.Response {
+  let row = match services.database.get("book", 500) {
+    Some(found) => { move found }
+    None => { return server.text(404, "no such book") }
+  }
+  var body = json.record()
+  body.put_str("title", row.text("title"))
+  return server.json(200, body.to_json())
+}
+
+fn plan() -> List<db.Migration> {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("title").distinct())
+  fields.push(db.integer("year").ordered_index())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("book"), move fields))
+  var steps = List<db.Migration>.new()
+  steps.push(db.migration("bench_0001", move ops))
+  return move steps
+}
+
+fn book(database: view db.Database, n: Int) {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("title"), "book {n}"))
+  pairs.push((String.from("year"), "{1900 + n % 120}"))
+  let _ = database.insert("book", pairs).unwrap()
+}
+
+fn report(name: view String, rounds: Int, started: Int) {
+  var elapsed = time.monotonic_ns() - started
+  if elapsed < 1 { elapsed = 1 }
+  print("{name}: {elapsed / rounds} ns each, {rounds * 1000000000 / elapsed} per second")
+}
+
+fn main() {
+  let database = db.memory()
+  database.migrate(plan()).unwrap()
+  var started = time.monotonic_ns()
+  for n in 0..1000 { book(database, n) }
+  report("insert, in memory", 1000, started)
+
+  let path = "/tmp/yurt-bench.db"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.wal")
+  let stored = db.open(path).unwrap()
+  stored.migrate(plan()).unwrap()
+  started = time.monotonic_ns()
+  for n in 0..200 { book(stored, n) }
+  report("insert, flushed to disk", 200, started)
+
+  started = time.monotonic_ns()
+  for i in 0..100000 { assert(database.get("book", 1 + i % 1000).is_some()) }
+  report("get by id", 100000, started)
+  started = time.monotonic_ns()
+  for i in 0..2000 { assert(database.query("book").filter("year", "1950").order_by("title").all().is_ok()) }
+  report("filtered and ordered query, 1000 rows", 2000, started)
+
+  var router = yurt.router<State>()
+  let _ = router.on("GET", "/", "plain", plain).unwrap()
+  let _ = router.on("GET", "/book/", "book", show).unwrap()
+  let sessions = auth.configure("a secret used only by the benchmark", server.session_config()).unwrap()
+  var app = yurt.app(State {}, move sessions, templates.registry(), move router)
+  app.use_database(database.handle())
+  var client = testing.client(move app)
+  started = time.monotonic_ns()
+  for i in 0..20000 { assert(client.get("/").unwrap().status == 200) }
+  report("plain request", 20000, started)
+  started = time.monotonic_ns()
+  for i in 0..20000 { assert(client.get("/book/").unwrap().status == 200) }
+  report("request that reads a row and answers JSON", 20000, started)
+}

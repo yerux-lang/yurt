@@ -1,6 +1,8 @@
 import auth
 import db
 import forms
+import validators
+import formsets
 import messages
 import std.http.server
 import std.validation
@@ -102,4 +104,152 @@ test "model form binding honors the displayed field list" {
   assert(saved.text("internal").eq("pending"))
   assert(saved.text("listed").eq("false"))
   assert(forms.model_data(database, "offer", shown, row(["title", "One", "title", "Two"])).is_err())
+}
+
+// ---- formsets, rules, relations and their signals ----
+
+struct Guest {}
+
+impl forms.Form for Guest {
+  fn fields(view self) -> List<db.Field> {
+    var fields = List<db.Field>.new()
+    fields.push(db.text("name"))
+    fields.push(db.integer("age").optional())
+    return move fields
+  }
+  fn clean(view self, data: view forms.Bound, errors: mut validation.Errors) {
+    var rules = List<validators.Rule>.new()
+    rules.push(validators.Rule.MinValue(18))
+    validators.validate(errors, "age", data.text("age"), rules)
+  }
+}
+
+fn posts_plan() -> List<db.Migration> {
+  var tag = List<db.Field>.new()
+  tag.push(db.text("name"))
+  var post = List<db.Field>.new()
+  post.push(db.text("title").distinct())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateModel(String.from("post"), move post))
+  ops.push(db.Op.CreateRelation(String.from("post"), String.from("tags"), String.from("tag")))
+  var steps = List<db.Migration>.new()
+  steps.push(db.migration("m_0001", move ops))
+  return move steps
+}
+
+fn named_pair(name: view String, value: view String) -> (String, String) { return (name.clone(), value.clone()) }
+
+fn tagged(database: view db.Database, id: Int) -> String {
+  let rows = database.related("post", "tags", id)
+  var out = String.new()
+  for i in 0..rows.len() { out.push_str("{rows.at(i).text("name")};") }
+  return move out
+}
+
+test "a formset checks each row, skips empty ones and reports deletions" {
+  var pairs = List<(String, String)>.new()
+  pairs.push(named_pair("guest-TOTAL", "4"))
+  pairs.push(named_pair("guest-0-name", "Ada"))
+  pairs.push(named_pair("guest-0-age", "36"))
+  pairs.push(named_pair("guest-1-name", "Kid"))
+  pairs.push(named_pair("guest-1-age", "7"))
+  pairs.push(named_pair("guest-3-name", "Old"))
+  pairs.push(named_pair("guest-3-DELETE", "true"))
+  let set = formsets.bind(Guest {}, "guest", pairs, 10)
+  assert_eq(set.rows.len(), 2)
+  assert_eq(set.deleted.len(), 1)
+  assert(set.rows.at(0).is_valid() && !set.rows.at(1).is_valid() && !set.is_valid())
+  let page = formsets.render(Guest {}, "guest", set, 1, "t", "/guests/", "Save")
+  assert(page.contains("name=\"guest-TOTAL\" value=\"3\"") && page.contains("must be at least 18") && page.contains("name=\"guest-2-name\""))
+  let few = formsets.bind(Guest {}, "guest", pairs, 2)
+  assert(!few.is_valid() && few.rows.is_empty())
+}
+
+test "rules and password checks" {
+  var rules = List<validators.Rule>.new()
+  rules.push(validators.Rule.Required)
+  rules.push(validators.Rule.Slug)
+  rules.push(validators.Rule.MaxLength(5))
+  var errors = validation.new()
+  validators.validate(errors, "slug", "a b c d", rules)
+  assert_eq(validation.len(errors), 2)
+  assert(validators.check(validators.Rule.Url, "javascript:alert(1)").is_some())
+  assert(validators.check(validators.Rule.Pattern(String.from("[a-z]+"), String.from("letters")), "abc1").is_some())
+  assert(validators.check(validators.Rule.Pattern(String.from("a|b"), String.from("a or b")), "b").is_none())
+  assert(validators.check(validators.Rule.Email, "ada@example.org").is_none())
+  assert(!validators.password_problems("12345678", "ada").is_empty())
+  assert(!validators.password_problems("password", "ada").is_empty())
+  assert(!validators.password_problems("xx-grace-99", "grace").is_empty())
+  assert(validators.password_problems("a long quiet river", "ada").is_empty())
+}
+
+test "a model form with a many-to-many relation" {
+  let database = db.test_database()
+  database.migrate(posts_plan()).unwrap()
+  var first = List<(String, String)>.new()
+  first.push(named_pair("name", "sea"))
+  let _ = database.insert("tag", first).unwrap()
+  var second = List<(String, String)>.new()
+  second.push(named_pair("name", "sky"))
+  let _ = database.insert("tag", second).unwrap()
+  var include = List<String>.new()
+  include.push(String.from("title"))
+  include.push(String.from("tags"))
+  var pairs = List<(String, String)>.new()
+  pairs.push(named_pair("title", "one"))
+  pairs.push(named_pair("tags", "1"))
+  pairs.push(named_pair("tags", "2"))
+  assert_eq(forms.save_model(database, "post", 0, include, pairs).unwrap(), 1)
+  let both = tagged(database, 1)
+  assert(both == "sea;sky;")
+  let html = forms.model_form(database, "post", include, pairs, validation.new(), "t", "/p/")
+  assert(html.contains("name=\"tags\" value=\"2\" checked"))
+  var wrong = List<(String, String)>.new()
+  wrong.push(named_pair("title", "two"))
+  wrong.push(named_pair("tags", "9"))
+  assert(forms.save_model(database, "post", 0, include, wrong).is_err())
+  // a row that cannot be saved leaves no links behind
+  assert(forms.save_model(database, "post", 0, include, pairs).is_err())
+  assert_eq(database.count("post"), 1)
+  var fewer = List<(String, String)>.new()
+  fewer.push(named_pair("title", "one"))
+  assert_eq(forms.save_model(database, "post", 1, include, fewer).unwrap(), 1)
+  let none = tagged(database, 1)
+  assert(none.is_empty())
+}
+
+fn count_links(event: view db.Event) -> Option<String> {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("name"), "{event.model}.{event.relation}.{event.id}"))
+  let _ = event.database.insert("tag", pairs)
+  return None
+}
+
+fn migrated(event: view db.Event) -> Option<String> {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("name"), "migrated {event.model}"))
+  let _ = event.database.insert("tag", pairs)
+  return None
+}
+
+test "signals of relations and migrations" {
+  let database = db.test_database()
+  database.on(db.Signal.PostMigrate, "", migrated)
+  database.migrate(posts_plan()).unwrap()
+  let note = database.get("tag", 1).unwrap().text("name")
+  assert(note == "migrated m_0001")
+  database.on(db.Signal.LinksChanged, "post", count_links)
+  var pairs = List<(String, String)>.new()
+  pairs.push(named_pair("title", "one"))
+  let _ = database.insert("post", pairs).unwrap()
+  var targets = List<Int>.new()
+  targets.push(1)
+  assert(database.set_related("post", "tags", 1, targets).unwrap())
+  // once for the whole change
+  assert_eq(database.count("tag"), 2)
+  assert(database.unlink("post", "tags", 1, 1).unwrap())
+  assert_eq(database.count("tag"), 3)
+  let seen = database.get("tag", 2).unwrap().text("name")
+  assert(seen == "post.tags.1")
 }

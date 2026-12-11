@@ -1,0 +1,60 @@
+// `migrate`, `createsuperuser`, ... (see `yurt.manage`), `runserver [PORT]` and `worker`.
+import models
+import newsroom
+import yurt.db
+import yurt.jobs
+import yurt.mail
+import yurt.manage
+import yurt.testing
+import std.env
+
+fn main() { env.exit(run()) }
+
+fn run() -> Int {
+  let args = env.args()
+  if args.len() == 1 { return demonstrate() }
+  var command = List<String>.new()
+  for i in 1..args.len() { command.push(args.at(i).clone()) }
+  let database = match db.open_shared("newsroom.db") {
+    Ok(found) => { move found }
+    Err(problem) => { print(problem); return 1 }
+  }
+  if command.at(0).eq("worker") {
+    models.connect(database)
+    let queue = jobs.queue(database)
+    queue.run(newsroom.announcer(database, mail.mailer(mail.Backend.Console)))
+    return 0
+  }
+  if command.at(0).eq("runserver") {
+    let secret = match env.get("NEWSROOM_SECRET_KEY") {
+      Some(found) => { move found }
+      None => { print("set NEWSROOM_SECRET_KEY to a secret of at least 32 bytes"); return 2 }
+    }
+    let base = env.get("NEWSROOM_URL").unwrap_or(String.from("http://localhost:8000"))
+    match newsroom.application(move database, secret, base) {
+      Ok(app) => { return manage.runserver(move app, command) }
+      Err(problem) => { print(problem); return 1 }
+    }
+  }
+  return manage.run(database, models.plan(), command)
+}
+
+// without arguments: the front page of an empty newsroom, in memory
+fn demonstrate() -> Int {
+  let database = db.memory()
+  if database.migrate(models.plan()).is_err() { return 1 }
+  match newsroom.application(move database, "only for a request made in process, no secret", "http://localhost") {
+    Ok(app) => {
+      var client = testing.client(move app)
+      match client.get("/") {
+        Ok(answer) => {
+          print(answer.body)
+          if answer.status == 200 { return 0 }
+        }
+        Err(problem) => { print(problem) }
+      }
+    }
+    Err(problem) => { print(problem) }
+  }
+  return 1
+}

@@ -1,0 +1,88 @@
+import models
+import newsroom
+import yurt.accounts
+import yurt.db
+import yurt.history
+import yurt.jobs
+import yurt.mail
+import yurt.testing
+
+const SECRET: Text = "a secret used only by the tests of the newsroom"
+
+fn prepared() -> db.Database {
+  let database = db.test_database()
+  database.migrate(models.plan()).unwrap()
+  let _ = accounts.create_user(database, "edith", "a quiet long river", "editor").unwrap()
+  let _ = accounts.create_user(database, "ray", "another long river", "reporter").unwrap()
+  return move database
+}
+
+fn pair(name: view String, value: view String) -> (String, String) { return (name.clone(), value.clone()) }
+
+test "a reporter writes, an editor publishes, readers and the worker see it" {
+  let database = prepared()
+  var reporter = testing.client(newsroom.application(database.handle(), SECRET, "https://example.org").unwrap())
+  assert(reporter.login("ray", "another long river").unwrap())
+  var tags = List<(String, String)>.new()
+  tags.push(pair("tag-TOTAL", "1"))
+  tags.push(pair("tag-0-name", "harbour"))
+  // reporters cannot make tags
+  let form = reporter.get("/write/").unwrap()
+  let token = testing.csrf_token(form).unwrap()
+  assert_eq(reporter.post("/tags/", "csrf_token={token}&tag-TOTAL=1&tag-0-name=harbour").unwrap().status, 403)
+
+  var editor = testing.client(newsroom.application(database.handle(), SECRET, "https://example.org").unwrap())
+  assert(editor.login("edith", "a quiet long river").unwrap())
+  let page = editor.get("/write/").unwrap()
+  let mine = testing.csrf_token(page).unwrap()
+  assert_eq(editor.post("/tags/", "csrf_token={mine}&tag-TOTAL=2&tag-0-name=harbour&tag-1-name=").unwrap().status, 303)
+  assert_eq(database.count("tag"), 1)
+
+  var article = List<(String, String)>.new()
+  article.push(pair("title", "The boats are back"))
+  article.push(pair("slug", "boats are back"))
+  article.push(pair("body", "All of them."))
+  article.push(pair("tags", "1"))
+  article.push(pair("author", "edith"))
+  assert_eq(reporter.submit("/write/", article).unwrap().status, 422)
+  article[1] = pair("slug", "boats-are-back")
+  assert_eq(reporter.submit("/write/", article).unwrap().status, 303)
+  let saved = database.get("article", 1).unwrap()
+  assert(saved.text("author").eq("ray") && saved.text("state").eq("draft"))
+  assert_eq(reporter.get("/a/boats-are-back/").unwrap().status, 404)
+
+  // published from the admin; the signal stamps it and queues the announcement
+  let list = editor.get("/admin/article/").unwrap()
+  let admin_token = testing.csrf_token(list).unwrap()
+  assert_eq(editor.post("/admin/article/", "csrf_token={admin_token}&action=publish&ids=1").unwrap().status, 303)
+  let published = database.get("article", 1).unwrap()
+  assert(!published.text("published").is_empty())
+  let read = editor.get("/a/boats-are-back/").unwrap()
+  assert(read.body.contains("All of them.") && read.body.contains("harbour"))
+  let feed = editor.get("/feed/").unwrap()
+  assert(feed.body.contains("https://example.org/a/boats-are-back/"))
+  let map = editor.get("/sitemap.xml").unwrap()
+  assert(map.body.contains("/a/boats-are-back/"))
+  let api = editor.get("/api/articles/?search=boats").unwrap()
+  assert(api.body.contains("boats-are-back"))
+  assert(database.delete("article", 1).is_err())
+  assert_eq(history.entries(database, "article", 1, 10).len(), 1)
+
+  let outbox = mail.mailer(mail.Backend.Memory)
+  let queue = jobs.queue(database)
+  assert_eq(queue.run_due(newsroom.announcer(database, outbox)), 1)
+  assert_eq(outbox.outbox().len(), 1)
+}
+
+test "the front page follows the language and redirects answer old addresses" {
+  let database = prepared()
+  var moved = List<(String, String)>.new()
+  moved.push(pair("old_path", "/old/"))
+  moved.push(pair("new_path", "/"))
+  let _ = database.insert("redirect", moved).unwrap()
+  var client = testing.client(newsroom.application(database.handle(), SECRET, "https://example.org").unwrap())
+  let english = client.get("/").unwrap()
+  assert(english.body.contains("Latest news"))
+  assert_eq(client.get("/old/").unwrap().status, 301)
+  assert_eq(client.get("/write/").unwrap().status, 303)
+}

@@ -1,0 +1,11 @@
+import site
+import yurt.db
+import yurt.testing
+
+test "the front page answers" {
+  let database = db.test_database()
+  database.migrate(site.plan()).unwrap()
+  var client = testing.client(site.application(move database, "a secret used only by the tests here").unwrap())
+  let page = client.get("/").unwrap()
+  assert_eq(page.status, 200)
+}

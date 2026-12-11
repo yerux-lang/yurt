@@ -1,0 +1,9 @@
+# public only so that the modules of the library can call them, or for its own tests: not part of the API
+^(filelock|wal): 
+: Auth\.fn session_(end|id|new|store_value|value)\(
+: Database\.fn (add_link|apply_plan|drop_link|links_changed|compact_if_old)\(
+: Query\.fn (clause|copy)\(
+: Hub\.fn (enter|quit|leave|take)\(
+: Templates\.fn find\(
+^channels: fn run\(
+^rest: fn handle\(

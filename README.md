@@ -11,7 +11,15 @@ Install Yerux 2.1.2 or newer. Add the package as a path dependency:
 yurt = { path = "../yurt" }
 ```
 
-New here? Follow the [polls tutorial](docs/polls/README.md), in seven parts.
+New here? Follow the [polls tutorial](docs/polls/README.md), in seven parts, or start a project:
+
+```sh
+yerux run path/to/yurt/tools/admin/src/main.yx -- startproject mysite "$PWD/path/to/yurt"
+```
+
+[Deploying](docs/DEPLOY.md) · [API](docs/API.txt) · [Stability](docs/STABILITY.md) ·
+[Migrating to 1.0](docs/MIGRATION.md) · [Benchmarks](docs/BENCHMARKS.md) ·
+[Newsroom](examples/newsroom/README.md), the large example.
 
 Start with [Hello](examples/hello/README.md) for named routes, then [Catalogue](examples/catalogue/README.md)
 for a model-backed JSON view and [Polls](examples/polls/README.md) for voting, permissions and administration. [Library](examples/library/README.md)
@@ -247,6 +255,18 @@ exported, and CSV cells that a spreadsheet would run as a formula get a leading 
 `history.migration()` in the plan, `/admin/log/` and the "History" link of a row show who changed what; call
 `history.record` for changes your own views make.
 
+## Forms: formsets, rules and relations
+
+```yerux
+let set = formsets.bind(TagForm {}, "tag", sent.fields, 20)    // "tag-0-name", ..., "tag-TOTAL"
+if !set.is_valid() { return formsets.render(TagForm {}, "tag", set, 1, token, "/tags/", "Save") }
+validators.validate(errors, "slug", value, rules)              // List<validators.Rule>
+let id = forms.save_model(database, "article", 0, include, sent.fields)?
+```
+
+`model_form` and `save_model` handle the many-to-many relations named in `include`. `app.strict_passwords()`
+refuses common, numeric and name-like passwords on the account pages.
+
 ## Contrib
 
 ```yerux
@@ -419,13 +439,13 @@ repeat. With `db.open_shared`, workers in several processes can take from one qu
 
 | Area | Covered | Pending |
 |---|---|---|
-| URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, hooks, transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | one-to-one, cascade options, annotations, `F` expressions, composite indexes, other backends, rename detection |
-| Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
+| URLs and views | named routes, converters (`str`, `int`, `slug`, `uuid`, `path`), function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | one-to-one, cascade options, annotations, `F` expressions, composite indexes, other backends, rename detection |
+| Forms | form classes, field controls, errors, CSRF, forms from models with many-to-many, formsets, reusable validators, uploads | custom widgets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
-| Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, path rules | password validators, per-object permissions, remember me, other user models |
+| Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, password validators, path rules | per-object permissions, remember me, other user models |
 | Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts, history, CSV/JSON import and export | inlines, date hierarchy |
-| Commands | migrate, makemigrations, showmigrations, createsuperuser, dumpdata, loaddata, flush, collectstatic | startproject, startapp, shell, runserver, test, check, custom commands |
+| Commands | migrate, makemigrations, showmigrations, check, createsuperuser, changepassword, clearsessions, dumpdata, loaddata, flush, collectstatic, startproject, startapp, runserver, commands of your own; tests are `yerux test` | shell (Yerux is compiled), sqlmigrate (no SQL) |
 | Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |
 | Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |
 | Tasks | in-memory and persistent queues, delays, retries, leases | results, scheduling |
@@ -434,6 +454,6 @@ repeat. With `db.open_shared`, workers in several processes can take from one qu
 | Cache | local memory with TTL | file, database and remote backends, per-view caching |
 | i18n | catalogues, plurals, negotiation | message extraction, template tags, localised formats, time zones |
 | Other contrib | pagination, messages, static files with hashed names, media served by a view, sitemaps, RSS/Atom, flatpages, redirects, database sessions | sites, humanize, logging |
-| Docs | this README, polls tutorial, example READMEs | how-to and reference guides |
+| Docs | this README, polls tutorial, deployment guide, API list, stability, migration, benchmarks, example READMEs | topic guides |
 
 See the [security policy](SECURITY.md) for deployment assumptions and private reporting.

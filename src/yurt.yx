@@ -277,6 +277,9 @@ impl < S > App<S> {
     if most <= 0 { self.account_options.limits = None } else { self.account_options.limits = Some(ratelimit.limiter(most, window_ms)) }
   }
 
+  /// New passwords chosen on the account pages must pass `validators.password_problems`.
+  fn strict_passwords(mut self) { self.account_options.strict_passwords = true }
+
   /// Serve /accounts/reset/: a link to choose a new password is mailed to users that have an e-mail address
   /// (`accounts.groups_migration` adds the field). `base` is the site's own address, as in "https://example.org".
   fn password_reset(mut self, mailer: mail.Mailer, from: view String, base: view String, minutes: Int) {

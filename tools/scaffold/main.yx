@@ -1,0 +1,29 @@
+// The command line of the project: `yerux run src/main.yx -- migrate`, `-- runserver`, ...
+import site
+import yurt.db
+import yurt.manage
+import std.env
+
+fn main() { env.exit(run()) }
+
+fn run() -> Int {
+  let args = env.args()
+  var command = List<String>.new()
+  for i in 1..args.len() { command.push(args.at(i).clone()) }
+  // shared, so that commands work while the server runs
+  let database = match db.open_shared("app.db") {
+    Ok(found) => { move found }
+    Err(problem) => { print(problem); return 1 }
+  }
+  if !command.is_empty() && command.at(0).eq("runserver") {
+    let secret = match env.get("SECRET_KEY") {
+      Some(found) => { move found }
+      None => { print("set SECRET_KEY to a secret of at least 32 bytes"); return 2 }
+    }
+    match site.application(move database, secret) {
+      Ok(app) => { return manage.runserver(move app, command) }
+      Err(problem) => { print(problem); return 1 }
+    }
+  }
+  return manage.run(database, site.plan(), command)
+}

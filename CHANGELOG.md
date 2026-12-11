@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.0-rc1
+
+Release candidate. Needs Yerux 2.1.2 or newer. See [Migrating to 1.0](docs/MIGRATION.md).
+
+- The public API is listed in `docs/API.txt`, checked by `check.sh`; stability policy in `docs/STABILITY.md`.
+- Forms: `formsets`, `validators` (reusable rules and password checks), many-to-many in `model_form` and
+  `forms.save_model`, `app.strict_passwords()`.
+- Signals `LinksChanged` (many-to-many) and `PostMigrate`; `db.Event.relation`.
+- Commands `startproject`, `startapp`, `check`, `changepassword`, `runserver`, and `manage.run_with` for your own.
+- URL converters `slug` and `uuid`.
+- Guides: deploying, migrating, benchmarks (`bench/`).
+- Large example `newsroom`.
+- Upgrade tests: databases written by 0.7.0 and 0.9.0 open.
+
 ## 0.9.0
 
 Needs Yerux 2.1.2 or newer.

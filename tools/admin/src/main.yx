@@ -1,0 +1,14 @@
+// `django-admin`: the commands that need no project, run with
+// `yerux run PATH/yurt/tools/admin/src/main.yx -- startproject NAME PATH/yurt`.
+import yurt.db
+import yurt.manage
+import std.env
+
+fn main() { env.exit(run()) }
+
+fn run() -> Int {
+  let args = env.args()
+  var command = List<String>.new()
+  for i in 1..args.len() { command.push(args.at(i).clone()) }
+  return manage.run(db.memory(), List<db.Migration>.new(), command)
+}

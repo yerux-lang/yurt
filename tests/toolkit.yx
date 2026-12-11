@@ -3,6 +3,7 @@ import db
 import manage
 import paginator
 import security
+import std.env
 import std.http.server
 
 test "pages clamp their number and elide the middle" {
@@ -53,4 +54,36 @@ test "management commands migrate, dump, flush and load" {
   assert(other.load_dump(saved).is_err())
   assert(manage.run(database, steps, args(["flush"])) == 2)
   assert(manage.run(database, steps, args(["nope"])) == 2)
+}
+
+fn hello(database: view db.Database, args: view List<String>) -> Int { return 40 + args.len() }
+
+test "check, changepassword and commands of the application" {
+  let database = db.test_database()
+  var plan = List<db.Migration>.new()
+  plan.push(accounts.migration())
+  assert_eq(manage.problems(database, plan).len(), 1)
+  database.migrate(plan).unwrap()
+  let before = manage.problems(database, plan)
+  assert(before.len() == 1 && before.at(0).contains("superuser"))
+  let _ = accounts.create_user(database, "ada", "the first password", "superuser").unwrap()
+  assert(manage.problems(database, plan).is_empty())
+  var args = List<String>.new()
+  args.push(String.from("check"))
+  assert_eq(manage.run(database, plan, args), 0)
+  var commands = List<manage.Command>.new()
+  commands.push(manage.command("hello", "says it", hello))
+  var own = List<String>.new()
+  own.push(String.from("hello"))
+  own.push(String.from("x"))
+  assert_eq(manage.run_with(database, plan, commands, own), 41)
+  assert_eq(manage.run_with(database, plan, commands, args), 0)
+  let _ = env.set("YURT_PASSWORD", "12345678").unwrap()
+  var change = List<String>.new()
+  change.push(String.from("changepassword"))
+  change.push(String.from("ada"))
+  assert_eq(manage.run(database, plan, change), 1)
+  let _ = env.set("YURT_PASSWORD", "a quiet long river").unwrap()
+  assert_eq(manage.run(database, plan, change), 0)
+  assert(accounts.authenticate(database, accounts.roles(), "ada", "a quiet long river").is_some())
 }

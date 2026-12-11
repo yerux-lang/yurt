@@ -38,6 +38,26 @@ fn digits(value: view String) -> Bool {
   return true
 }
 
+fn slug(value: view String) -> Bool {
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95) { return false }
+  }
+  return !value.is_empty()
+}
+
+// 8-4-4-4-12 hexadecimal digits
+fn uuid(value: view String) -> Bool {
+  if value.len() != 36 { return false }
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if b != 45 { return false }
+    } else if !((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { return false }
+  }
+  return true
+}
+
 fn parse(rule: view String, name: view String) -> Result<Pattern, String> {
   if !rule.starts_with("/") || rule.starts_with("//") || rule.contains("?") || rule.contains("#") { return Err("invalid URL pattern: {rule}") }
   var parts = List<Segment>.new()
@@ -59,7 +79,7 @@ fn parse(rule: view String, name: view String) -> Result<Pattern, String> {
       kind = field.slice(0, colon)
       key = field.slice(colon + 1, field.len())
     }
-    if !kind.eq("str") && !kind.eq("int") && !kind.eq("path") { return Err("unknown URL converter: {kind}") }
+    if !kind.eq("str") && !kind.eq("int") && !kind.eq("path") && !kind.eq("slug") && !kind.eq("uuid") { return Err("unknown URL converter: {kind}") }
     if kind.eq("path") && i != input.len() - 1 { return Err("path converter must be last") }
     if key.is_empty() || key.contains("<") || key.contains(">") || key.contains(":") || names.contains(key) {
       return Err("invalid or duplicate URL parameter: {key}")
@@ -89,7 +109,7 @@ fn captures(pattern: view Pattern, input: view List<String>) -> Option < List < 
     if part.kind.is_empty() {
       if !value.eq(part.value) { return None }
     } else {
-      if value.is_empty() || (part.kind.eq("int") && !digits(value)) { return None }
+      if value.is_empty() || (part.kind.eq("int") && !digits(value)) || (part.kind.eq("slug") && !slug(value)) || (part.kind.eq("uuid") && !uuid(value)) { return None }
       result.push((part.value.clone(), value.clone()))
     }
   }
@@ -116,7 +136,7 @@ fn build(pattern: view Pattern, args: view List < (String, String) >) -> Result<
     }
     if at < 0 { return Err("missing URL argument: {part.value}") }
     let value = args.at(at).1.clone()
-    if value.is_empty() || (part.kind.eq("int") && !digits(value)) { return Err("invalid URL argument: {part.value}") }
+    if value.is_empty() || (part.kind.eq("int") && !digits(value)) || (part.kind.eq("slug") && !slug(value)) || (part.kind.eq("uuid") && !uuid(value)) { return Err("invalid URL argument: {part.value}") }
     if part.kind.eq("path") {
       let pieces = value.split("/")
       for j in 0..pieces.len() {

@@ -1,0 +1,26 @@
+// The APPNAME part of the site: its model and its list page.
+import yurt
+import yurt.db
+import std.http.server
+import std.json
+
+/// Add this to the plan of the project.
+pub fn migration() -> db.Migration {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("title"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("APPNAME"), move fields))
+  return db.migration("APPNAME_0001", move ops)
+}
+
+/// The titles, newest first, as JSON. Route it with `router.on("GET", "/APPNAME/", "APPNAME:list", APPNAME.list)`.
+pub fn list<S>(_state: view S, services: view yurt.Services, _context: view yurt.Context, _request: view server.Request) -> server.Response {
+  var titles = List<json.Value>.new()
+  match services.database.query("APPNAME").order_by("-id").limit(50).values("title") {
+    Ok(found) => {
+      for i in 0..found.len() { titles.push(json.Value.Str(found.at(i).clone())) }
+    }
+    Err(problem) => { return server.text(500, problem) }
+  }
+  return server.json(200, json.to_string(json.Value.Arr(move titles)))
+}

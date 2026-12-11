@@ -212,6 +212,7 @@ pub fn model_form(database: view db.Database, model: view String, include: view 
   out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{template.escape(token)}\">")
   out.push_str(messages(errors, "form"))
   let fields = database.fields(model)
+  let relations = database.relations()
   for i in 0..fields.len() {
     let spec = fields.at(i)
     if !include.is_empty() && !include.contains(spec.name) { continue }
@@ -227,8 +228,81 @@ pub fn model_form(database: view db.Database, model: view String, include: view 
     out.push_str("</p>")
     out.push_str(messages(errors, spec.name))
   }
+  // many-to-many relations are shown when `include` names them
+  for r in 0..relations.len() {
+    let name = relations.at(r).1.clone()
+    if !relations.at(r).0.eq(model) || !include.contains(name) { continue }
+    let options = options_of(database, relations.at(r).2)
+    var ticked = List<String>.new()
+    for i in 0..current.len() {
+      if current.at(i).0.eq(name) { ticked.push(current.at(i).1.clone()) }
+    }
+    out.push_str("<fieldset><legend>{template.escape(label(name))}</legend>")
+    for i in 0..options.len() {
+      let mark = if ticked.contains(options.at(i).0) { " checked" } else { "" }
+      out.push_str("<label><input type=\"checkbox\" name=\"{template.escape(name)}\" value=\"{template.escape(options.at(i).0)}\"{mark}> {template.escape(options.at(i).1)}</label> ")
+    }
+    out.push_str("</fieldset>")
+    out.push_str(messages(errors, name))
+  }
   out.push_str("<button>Save</button></form>")
   return move out
+}
+
+/// Bind a submission of `model_form` and save it: insert when `id` is 0, else change that row. Only what
+/// `include` names is written, and the many-to-many relations among those names are set to the ticked rows, all
+/// of it or nothing. The id of the row.
+pub fn save_model(database: view db.Database, model: view String, id: Int, include: view List<String>, pairs: view List<(String, String)>) -> Result<Int, validation.Errors> {
+  let values = model_data(database, model, include, pairs)?
+  var errors = validation.new()
+  let relations = database.relations()
+  var names = List<String>.new()
+  var targets = List<List<Int>>.new()
+  for r in 0..relations.len() {
+    let name = relations.at(r).1.clone()
+    if !relations.at(r).0.eq(model) || !include.contains(name) { continue }
+    var chosen = List<Int>.new()
+    for i in 0..pairs.len() {
+      if !pairs.at(i).0.eq(name) { continue }
+      var target = 0
+      if !pairs.at(i).1.parse_int(target) || database.get(relations.at(r).2, target).is_none() {
+        validation.add(errors, name, "no such choice")
+      } else {
+        chosen.push(target)
+      }
+    }
+    names.push(move name)
+    targets.push(move chosen)
+  }
+  if !validation.is_empty(errors) { return Err(move errors) }
+  let saved = Shared.new(Locked.new((0, List<(String, String)>.new())))
+  let outcome = database.atomic(|tx| {
+    let result = if id == 0 { tx.insert(model, values) } else { tx.update(model, id, values) }
+    match result {
+      Ok(row) => {
+        for i in 0..names.len() { let _ = tx.set_related(model, names.at(i), row, targets.at(i))? }
+        saved.get().with(|slot| { slot.0 = row })
+        return Ok(true)
+      }
+      Err(problems) => {
+        saved.get().with(|slot| {
+          for i in 0..validation.len(problems) { slot.1.push((validation.field_at(problems, i).clone(), validation.message_at(problems, i).clone())) }
+        })
+        return Err(String.from("invalid"))
+      }
+    }
+  })
+  let row = saved.get().with(|slot| slot.0)
+  match outcome {
+    Ok(_) => { return Ok(row) }
+    Err(why) => {
+      let kept = saved.get().with(|slot| slot.1.clone())
+      var found = validation.new()
+      for i in 0..kept.len() { validation.add(found, kept.at(i).0, kept.at(i).1) }
+      if validation.is_empty(found) { validation.add(found, "form", why) }
+      return Err(move found)
+    }
+  }
 }
 
 // ---- form classes ----

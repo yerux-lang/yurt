@@ -1,0 +1,70 @@
+// A database written by an earlier release opens in this one, with its data, and goes on. The files of
+// tests/fixtures were written by the code of each release (tags v0.7.0 and v0.9.0) and are never rewritten.
+import accounts
+import db
+import std.fs
+
+fn plan() -> List<db.Migration> {
+  var tag = List<db.Field>.new()
+  tag.push(db.text("name").distinct())
+  var note = List<db.Field>.new()
+  note.push(db.text("title").distinct())
+  note.push(db.long_text("body").optional())
+  note.push(db.integer("stars").optional().ordered_index())
+  note.push(db.boolean("done"))
+  note.push(db.reference("author", "users").indexed())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateModel(String.from("note"), move note))
+  ops.push(db.Op.CreateRelation(String.from("note"), String.from("tags"), String.from("tag")))
+  var steps = List<db.Migration>.new()
+  steps.push(accounts.migration())
+  steps.push(accounts.groups_migration())
+  steps.push(db.migration("notes_0001", move ops))
+  return move steps
+}
+
+fn copy_of(version: view String) -> String {
+  let path = "/tmp/yurt-upgrade-{version}.db"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.wal")
+  let _ = fs.copy("tests/fixtures/yurt-{version}.db", path).unwrap()
+  let _ = fs.copy("tests/fixtures/yurt-{version}.db.wal", "{path}.wal").unwrap()
+  return move path
+}
+
+fn first_run(path: view String) {
+  let database = db.open(path).unwrap()
+  // the plan the files were made with is already applied
+  assert_eq(database.migrate(plan()).unwrap(), 0)
+  assert_eq(database.count("note"), 2)
+  let first = database.get("note", 1).unwrap()
+  let body = first.text("body")
+  assert(body == "línea uno\nline \"two\"")
+  assert(database.get("note", 2).is_none())
+  assert_eq(database.related("note", "tags", 1).len(), 1)
+  assert_eq(database.related("note", "tags", 3).len(), 1)
+  assert_eq(database.query("note").filter("stars__gte", "4").count(), 2)
+  assert(accounts.authenticate(database, accounts.roles(), "ada", "correct horse battery").is_some())
+  // ids go on after the deleted row, and unique values are still unique
+  var row = List<(String, String)>.new()
+  row.push((String.from("title"), String.from("first")))
+  row.push((String.from("author"), String.from("1")))
+  assert(database.insert("note", row).is_err())
+  var fresh = List<(String, String)>.new()
+  fresh.push((String.from("title"), String.from("fourth")))
+  fresh.push((String.from("author"), String.from("1")))
+  assert_eq(database.insert("note", fresh).unwrap(), 4)
+}
+
+fn upgraded(version: view String) {
+  let path = copy_of(version)
+  first_run(path)
+  let database = db.open(path).unwrap()
+  assert_eq(database.count("note"), 3)
+  assert(database.compact().is_ok())
+}
+
+test "a database of 0.7.0 opens" { upgraded("0.7.0") }
+
+test "a database of 0.9.0 opens" { upgraded("0.9.0") }

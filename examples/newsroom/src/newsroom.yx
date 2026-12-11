@@ -1,0 +1,274 @@
+// The site: the public pages, feeds and API, the editor's form and the admin.
+import models
+import yurt
+import yurt.accounts
+import yurt.auth
+import yurt.autoadmin
+import yurt.cache
+import yurt.db
+import yurt.feeds
+import yurt.forms
+import yurt.formsets
+import yurt.i18n
+import yurt.jobs
+import yurt.mail
+import yurt.rest
+import yurt.sitemaps
+import yurt.tasks
+import yurt.templates
+import yurt.validators
+import std.http.server
+import std.json
+import std.validation
+
+pub struct Newsroom { cache: cache.Cache, words: i18n.Catalog, base: String }
+
+fn fields_of_form() -> List<String> {
+  var include = List<String>.new()
+  include.push(String.from("title"))
+  include.push(String.from("slug"))
+  include.push(String.from("body"))
+  include.push(String.from("tags"))
+  return move include
+}
+
+fn words() -> i18n.Catalog {
+  var catalog = i18n.catalog("en")
+  catalog.add("en", "heading", "Latest news")
+  catalog.add("es", "heading", "Últimas noticias")
+  return move catalog
+}
+
+fn language(state: view Newsroom, request: view server.Request) -> String {
+  return state.words.negotiate(server.header(request, "accept-language").unwrap_or(String.new()))
+}
+
+// the front page, kept for a few seconds per language
+fn front(state: view Newsroom, services: view yurt.Services, _context: view yurt.Context, request: view server.Request) -> server.Response {
+  let lang = language(state, request)
+  let key = "front:{lang}"
+  match state.cache.get(key) {
+    Some(page) => { return server.response(200, "text/html; charset=utf-8", page) }
+    None => {}
+  }
+  let rows = models.latest(services.database, 20)
+  var articles = List<json.Value>.new()
+  for i in 0..rows.len() {
+    var entry = json.record()
+    entry.put_str("title", rows.at(i).text("title"))
+    entry.put_str("url", "/a/{rows.at(i).text("slug")}/")
+    articles.push(entry.value())
+  }
+  var data = json.record()
+  data.put_str("heading", state.words.text(lang, "heading"))
+  data.put("articles", json.Value.Arr(move articles))
+  let answer = templates.html(services.templates, "front.html", data.value())
+  if answer.status == 200 { state.cache.set(key, answer.body, 10000) }
+  return move answer
+}
+
+fn article(_state: view Newsroom, services: view yurt.Services, context: view yurt.Context, _request: view server.Request) -> server.Response {
+  let slug = context.route.param("slug").unwrap_or(String.new())
+  let row = match services.database.first("article", "slug", slug) {
+    Some(found) => { move found }
+    None => { return server.text(404, "no such article") }
+  }
+  if !row.text("state").eq("published") { return server.text(404, "no such article") }
+  let related = services.database.related("article", "tags", row.id)
+  var tags = List<json.Value>.new()
+  for i in 0..related.len() { tags.push(json.Value.Str(related.at(i).text("name"))) }
+  var data = json.record()
+  data.put_str("title", row.text("title"))
+  data.put_str("body", row.text("body"))
+  data.put_str("author", row.text("author"))
+  data.put("tags", json.Value.Arr(move tags))
+  return templates.html(services.templates, "article.html", data.value())
+}
+
+fn news_feed(state: view Newsroom, services: view yurt.Services, _context: view yurt.Context, _request: view server.Request) -> server.Response {
+  var news = feeds.feed("Newsroom", state.base, "The latest articles")
+  let rows = models.latest(services.database, 30)
+  for i in 0..rows.len() {
+    news.add(feeds.item(rows.at(i).text("title"), "{state.base}/a/{rows.at(i).text("slug")}/", rows.at(i).text("body"), rows.at(i).int("published")))
+  }
+  return news.atom()
+}
+
+fn site_map(state: view Newsroom, services: view yurt.Services, _context: view yurt.Context, _request: view server.Request) -> server.Response {
+  var map = sitemaps.sitemap(state.base)
+  map.add("/")
+  let rows = models.latest(services.database, 50000)
+  for i in 0..rows.len() { map.add("/a/{rows.at(i).text("slug")}/") }
+  return map.response()
+}
+
+fn editor_page(services: view yurt.Services, request: view server.Request, current: view List<(String, String)>, errors: view validation.Errors, status: Int) -> server.Response {
+  var cookie = server.empty(200)
+  let token = match services.accounts.csrf(request, cookie) {
+    Some(found) => { move found }
+    None => { return server.text(503, "could not start a session") }
+  }
+  let body = forms.model_form(services.database, "article", fields_of_form(), current, errors, token, "/write/")
+  var answer = server.response(status, "text/html; charset=utf-8", "<!doctype html><meta charset=\"utf-8\"><title>Write</title><h1>New article</h1>{body}")
+  for i in 0..cookie.headers.len() {
+    if cookie.headers.at(i).0.eq("Set-Cookie") { server.add_header(answer, cookie.headers.at(i).0, cookie.headers.at(i).1) }
+  }
+  return move answer
+}
+
+fn write_form(_state: view Newsroom, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  if auth.require(context.user, "article.add").is_err() { return server.text(403, "permission article.add required") }
+  return editor_page(services, request, List<(String, String)>.new(), validation.new(), 200)
+}
+
+fn write(_state: view Newsroom, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let author = match context.user {
+    Some(user) => {
+      if !auth.allows(user.permissions, "article.add") { return server.text(403, "permission article.add required") }
+      user.name.clone()
+    }
+    None => { return server.text(401, "sign in first") }
+  }
+  let sent = match forms.secure(request, services.accounts) {
+    Ok(found) => { move found }
+    Err(answer) => { return move answer }
+  }
+  var rules = List<validators.Rule>.new()
+  rules.push(validators.Rule.Slug)
+  var errors = validation.new()
+  validators.validate(errors, "slug", forms.value(sent.fields, "slug"), rules)
+  if !validation.is_empty(errors) { return editor_page(services, request, sent.fields, errors, 422) }
+  // the author is never taken from the form
+  var include = fields_of_form()
+  include.push(String.from("author"))
+  var pairs = List<(String, String)>.new()
+  for i in 0..sent.fields.len() {
+    if !sent.fields.at(i).0.eq("author") { pairs.push((sent.fields.at(i).0.clone(), sent.fields.at(i).1.clone())) }
+  }
+  pairs.push((String.from("author"), move author))
+  match forms.save_model(services.database, "article", 0, include, pairs) {
+    Ok(_) => { return yurt.redirect("/admin/article/") }
+    Err(problems) => { return editor_page(services, request, sent.fields, problems, 422) }
+  }
+}
+
+/// A tag in the formset of `/tags/`.
+pub struct TagForm {}
+
+impl forms.Form for TagForm {
+  fn fields(view self) -> List<db.Field> {
+    var fields = List<db.Field>.new()
+    fields.push(db.text("name").limit(40))
+    return move fields
+  }
+  fn clean(view self, data: view forms.Bound, errors: mut validation.Errors) {}
+}
+
+// several new tags at once, all or none
+fn add_tags(_state: view Newsroom, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  if auth.require(context.user, "tag.add").is_err() { return server.text(403, "permission tag.add required") }
+  let sent = match forms.secure(request, services.accounts) {
+    Ok(found) => { move found }
+    Err(answer) => { return move answer }
+  }
+  let set = formsets.bind(TagForm {}, "tag", sent.fields, 20)
+  if !set.is_valid() { return server.text(422, "check the tags") }
+  let added = services.database.atomic(|tx| {
+    for i in 0..set.rows.len() {
+      var pairs = List<(String, String)>.new()
+      pairs.push((String.from("name"), set.rows.at(i).text("name")))
+      if tx.insert("tag", pairs).is_err() { return Err("a tag with that name exists") }
+    }
+    return Ok(true)
+  })
+  match added {
+    Ok(_) => { return yurt.redirect("/admin/tag/") }
+    Err(why) => { return server.text(422, why) }
+  }
+}
+
+/// Sends the mail of published articles; run it with `jobs.queue(database).run(announcer)`.
+pub struct Announcer { database: db.Database, mailer: mail.Mailer }
+
+pub fn announcer(database: view db.Database, mailer: view mail.Mailer) -> Announcer {
+  return Announcer { database: database.handle(), mailer: mailer.handle() }
+}
+
+impl tasks.Worker for Announcer {
+  fn perform(view self, task: view tasks.Task) -> Result<Bool, String> {
+    var id = 0
+    if !task.payload.parse_int(id) { return Err("not an article id") }
+    let row = match self.database.get("article", id) {
+      Some(found) => { move found }
+      None => { return Ok(true) }
+    }
+    let message = mail.message("news@example.org", "readers@example.org", row.text("title"), row.text("body"))
+    return self.mailer.send(message)
+  }
+}
+
+fn columns(list: view String) -> List<String> {
+  var out = List<String>.new()
+  let parts = list.split(" ")
+  for i in 0..parts.len() { out.push(String.from(parts.at(i))) }
+  return move out
+}
+
+fn publish(database: view db.Database, id: Int) -> Result<Bool, String> {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("state"), String.from("published")))
+  if database.update("article", id, pairs).is_err() { return Err("could not publish") }
+  return Ok(true)
+}
+
+fn administration() -> autoadmin.Site {
+  var site = autoadmin.site("Newsroom")
+  site.register("article", columns("title state author"))
+  site.list_filter("article", columns("state tags"))
+  site.action("article", "publish", "Publish", publish)
+  site.chart("article", "state", "Articles by state")
+  site.register("tag", columns("name"))
+  site.register("flatpage", columns("url title"))
+  site.register("redirect", columns("old_path new_path"))
+  return move site
+}
+
+fn api() -> rest.Api {
+  var articles = rest.viewset("articles", "article")
+  articles.reads_only()
+  articles.allow(rest.Permission.IsAuthenticatedOrReadOnly)
+  articles.only("title,slug,state,author,published,tags")
+  articles.filter_by("state,author")
+  articles.search("title,body")
+  articles.cursor()
+  var api = rest.api("/api/", "Newsroom")
+  api.register(move articles)
+  return move api
+}
+
+pub fn application(database: db.Database, secret: view String, base: view String) -> Result<yurt.App<Newsroom>, String> {
+  models.connect(database)
+  let sessions = auth.configure_stored(secret, server.session_config(), database)?
+  var pages = templates.registry()
+  let _ = templates.load(pages, "front.html", "templates/front.html")?
+  let _ = templates.load(pages, "article.html", "templates/article.html")?
+  var router = yurt.router<Newsroom>()
+  let _ = router.on("GET", "/", "front", front)?
+  let _ = router.on("GET", "/a/<slug:slug>/", "article", article)?
+  let _ = router.on("GET", "/feed/", "feed", news_feed)?
+  let _ = router.on("GET", "/sitemap.xml", "sitemap", site_map)?
+  var editor = List<yurt.Endpoint<Newsroom>>.new()
+  editor.push(yurt.endpoint<Newsroom>("GET", write_form))
+  editor.push(yurt.endpoint<Newsroom>("POST", write))
+  let _ = router.route("/write/", "write", move editor)?
+  let _ = router.on("POST", "/tags/", "tags", add_tags)?
+  let state = Newsroom { cache: cache.cache(100), words: words(), base: base.clone() }
+  var app = yurt.app(move state, move sessions, move pages, move router)
+  app.install(move database, models.roles(), administration())
+  app.mount(api())
+  app.use_flatpages()
+  app.use_redirects()
+  app.require_login("/write/")
+  app.strict_passwords()
+  return Ok(move app)
+}

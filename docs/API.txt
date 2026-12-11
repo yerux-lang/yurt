@@ -1,0 +1,498 @@
+accounts: Options.fn listen(mut self, run: shared fn(view AuthEvent))
+accounts: Roles.fn define(mut self, name: view String, permissions: List<String>)
+accounts: Roles.fn permissions(view self, names: view String) -> List<String>
+accounts: const LOCKED_OUT: Text
+accounts: const LOGGED_IN: Text
+accounts: const LOGGED_OUT: Text
+accounts: const LOGIN_FAILED: Text
+accounts: const PASSWORD_CHANGED: Text
+accounts: const PASSWORD_RESET: Text
+accounts: const RESET_SENT: Text
+accounts: fn authenticate(database: view db.Database, granted: view Roles, username: view String, password: view String) -> Option<auth.User>
+accounts: fn create_user(database: view db.Database, username: view String, password: view String, role_names: view String) -> Result<Int, validation.Errors>
+accounts: fn current(database: view db.Database, granted: view Roles, sessions: view auth.Auth, request: view server.Request) -> Option<auth.User>
+accounts: fn grants(database: view db.Database, granted: view Roles, row: view db.Row) -> List<String>
+accounts: fn groups_migration() -> db.Migration
+accounts: fn handle(database: view db.Database, granted: view Roles, sessions: view auth.Auth, request: view server.Request, home: view String) -> server.Response
+accounts: fn handle_with(database: view db.Database, granted: view Roles, sessions: view auth.Auth, request: view server.Request, home: view String, options: view Options) -> server.Response
+accounts: fn join_group(database: view db.Database, username: view String, group: view String) -> Result<Bool, String>
+accounts: fn migration() -> db.Migration
+accounts: fn model_permissions(model: view String) -> List<String>
+accounts: fn options() -> Options
+accounts: fn refresh(database: view db.Database, granted: view Roles, user: view Option<auth.User>) -> Option<auth.User>
+accounts: fn reset(mailer: mail.Mailer, from: view String, base: view String, minutes: Int) -> Reset
+accounts: fn roles() -> Roles
+accounts: fn safe_next(target: view String, fallback: view String) -> String
+accounts: fn sign_in(database: view db.Database, sessions: view auth.Auth, request: view server.Request, answer: mut server.Response, user: view auth.User) -> Bool
+accounts: struct AuthEvent
+accounts: struct Options
+accounts: struct Reset
+accounts: struct Roles
+admin: Admin.fn index(view self, services: view yurt.Services, context: view yurt.Context) -> server.Response
+admin: Admin.fn register(mut self, label: view String, endpoint: view String, permission: view String, columns: List<String>) -> Result<Int, String>
+admin: Model.fn admin_fields(view self) -> json.Value
+admin: fn authorised(site: view Admin, context: view yurt.Context) -> Result<Int, Int>
+admin: fn editor(label: view String, csrf: view String, fields: view List<(String, String)>) -> server.Response
+admin: fn listing<R: Clone + Model>(site: view Admin, context: view yurt.Context, rows: view models.QuerySet<R>) -> server.Response
+admin: fn listing_with_edits<R: Clone + Model>(site: view Admin, context: view yurt.Context, rows: view models.QuerySet<R>, permission: view String) -> server.Response
+admin: fn site() -> Admin
+admin: struct Admin
+admin: struct ModelAdmin
+admin: trait Model
+auth: Auth.fn csrf(view self, request: view server.Request, answer: mut server.Response) -> Option<String>
+auth: Auth.fn csrf_valid(view self, request: view server.Request, supplied: view String) -> Bool
+auth: Auth.fn peek(view self, request: view server.Request, key: view String) -> String
+auth: Auth.fn put(view self, request: view server.Request, answer: mut server.Response, key: view String, value: view String) -> Bool
+auth: Auth.fn sign_in(view self, request: view server.Request, answer: mut server.Response, user: view User) -> Bool
+auth: Auth.fn sign_in_keeping(view self, request: view server.Request, answer: mut server.Response, user: view User, mark: view String) -> Bool
+auth: Auth.fn sign_out(view self, request: view server.Request, answer: mut server.Response)
+auth: Auth.fn signature(view self, text: view String) -> String
+auth: Auth.fn take(view self, request: view server.Request, key: view String) -> String
+auth: Auth.fn user(view self, request: view server.Request) -> Option<User>
+auth: fn allows(permissions: view List<String>, wanted: view String) -> Bool
+auth: fn clear_expired(database: view db.Database) -> Int
+auth: fn configure(key: view String, settings: view server.SessionConfig) -> Result<Auth, String>
+auth: fn configure_stored(key: view String, settings: view server.SessionConfig, database: view db.Database) -> Result<Auth, String>
+auth: fn require(user: view Option<User>, permission: view String) -> Result<Bool, Int>
+auth: fn sessions_migration() -> db.Migration
+auth: struct Auth
+auth: struct User
+autoadmin: Site.fn action(mut self, model: view String, name: view String, label: view String, run: shared fn(view db.Database, Int) -> Result<Bool, String>)
+autoadmin: Site.fn chart(mut self, model: view String, field: view String, title: view String)
+autoadmin: Site.fn list_filter(mut self, model: view String, names: view List<String>)
+autoadmin: Site.fn register(mut self, model: view String, columns: List<String>)
+autoadmin: fn handle(site: view Site, database: view db.Database, sessions: view auth.Auth, signed: view Option<auth.User>, request: view server.Request) -> server.Response
+autoadmin: fn site(title: view String) -> Site
+autoadmin: struct ModelAdmin
+autoadmin: struct Site
+cache: Cache.fn add(view self, key: view String, value: view String, ttl_ms: Int) -> Bool
+cache: Cache.fn clear(view self)
+cache: Cache.fn delete(view self, key: view String) -> Bool
+cache: Cache.fn get(view self, key: view String) -> Option<String>
+cache: Cache.fn handle(view self) -> Cache
+cache: Cache.fn incr(view self, key: view String, delta: Int) -> Option<Int>
+cache: Cache.fn set(view self, key: view String, value: view String, ttl_ms: Int)
+cache: fn cache(max_entries: Int) -> Cache
+cache: struct Cache
+channels: Connection.fn join(view self, group: view String)
+channels: Connection.fn leave(view self, group: view String)
+channels: Connection.fn publish(view self, group: view String, message: view String) -> Int
+channels: Connection.fn send(view self, message: view String)
+channels: Connection.fn username(view self) -> String
+channels: Consumer.fn admits(view self, user: view Option<auth.User>) -> Bool
+channels: Consumer.fn groups(mut self, joins: shared fn(view Connection) -> List<String>)
+channels: Consumer.fn needs(mut self, permission: view String)
+channels: Consumer.fn on_connect(mut self, connected: shared fn(view Connection))
+channels: Consumer.fn on_receive(mut self, received: shared fn(view Connection, view String))
+channels: Consumer.fn public(mut self)
+channels: Hub.fn connections(view self) -> Int
+channels: Hub.fn handle(view self) -> Hub
+channels: Hub.fn join(view self, id: Int, group: view String)
+channels: Hub.fn publish(view self, group: view String, message: view String) -> Int
+channels: Hub.fn send(view self, id: Int, message: view String)
+channels: Hub.fn size(view self, group: view String) -> Int
+channels: fn consumer() -> Consumer
+channels: fn hub() -> Hub
+channels: struct Connection
+channels: struct Consumer
+channels: struct Hub
+db: Database.fn all(view self, model: view String) -> List<Row>
+db: Database.fn applied(view self) -> List<String>
+db: Database.fn atomic(view self, work: view fn(view Database) -> Result<Bool, String>) -> Result<Bool, String>
+db: Database.fn compact(view self) -> Result<Bool, String>
+db: Database.fn compact_after(view self, lines: Int)
+db: Database.fn count(view self, model: view String) -> Int
+db: Database.fn delete(view self, model: view String, id: Int) -> Result<Bool, String>
+db: Database.fn dump(view self) -> String
+db: Database.fn fields(view self, model: view String) -> List<Field>
+db: Database.fn filter(view self, model: view String, field_name: view String, value: view String) -> List<Row>
+db: Database.fn first(view self, model: view String, field_name: view String, value: view String) -> Option<Row>
+db: Database.fn flush(view self) -> Result<Int, String>
+db: Database.fn get(view self, model: view String, id: Int) -> Option<Row>
+db: Database.fn handle(view self) -> Database
+db: Database.fn insert(view self, model: view String, pairs: view List < (String, String) >) -> Result<Int, validation.Errors>
+db: Database.fn link(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, validation.Errors>
+db: Database.fn load_dump(view self, source: view String) -> Result<Int, String>
+db: Database.fn migrate(view self, plan: view List<Migration>) -> Result<Int, String>
+db: Database.fn models(view self) -> List<String>
+db: Database.fn on(view self, signal: Signal, model: view String, run: shared fn(view Event) -> Option<String>)
+db: Database.fn query(view self, model: view String) -> Query
+db: Database.fn related(view self, owner: view String, name: view String, id: Int) -> List<Row>
+db: Database.fn relations(view self) -> List<(String, String, String)>
+db: Database.fn set_related(view self, owner: view String, name: view String, id: Int, targets: view List<Int>) -> Result<Bool, String>
+db: Database.fn sync_commits(view self, on: Bool)
+db: Database.fn unlink(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String>
+db: Database.fn update(view self, model: view String, id: Int, pairs: view List < (String, String) >) -> Result<Int, validation.Errors>
+db: Field.fn distinct(view self) -> Field
+db: Field.fn indexed(view self) -> Field
+db: Field.fn limit(view self, length: Int) -> Field
+db: Field.fn optional(view self) -> Field
+db: Field.fn ordered_index(view self) -> Field
+db: Field.fn with_default(view self, value: view String) -> Field
+db: Group.fn average(view self, field_name: view String) -> Result<Option<Float>, String>
+db: Group.fn count(view self) -> Int
+db: Group.fn sum(view self, field_name: view String) -> Result<Int, String>
+db: Kind = Text, LongText, Integer, Boolean, Email, Choice, Reference, Password
+db: Op.AddField(String, Field)
+db: Op.AlterField(String, Field)
+db: Op.CreateModel(String, List<Field>)
+db: Op.CreateRelation(String, String, String)
+db: Op.DeleteModel(String)
+db: Op.RemoveField(String, String)
+db: Op.RenameField(String, String, String)
+db: Op.Transform(String, shared fn(view Row) -> List < (String, String) >)
+db: Query.fn all(view self) -> Result<List<Row>, String>
+db: Query.fn average(view self, field_name: view String) -> Result<Option<Float>, String>
+db: Query.fn column(view self, field_name: view String) -> Result<List<String>, String>
+db: Query.fn count(view self) -> Int
+db: Query.fn exclude(view self, path: view String, value: view String) -> Query
+db: Query.fn filter(view self, path: view String, value: view String) -> Query
+db: Query.fn filter_any(view self, choices: view List<(String, String)>) -> Query
+db: Query.fn first(view self) -> Result<Option<Row>, String>
+db: Query.fn get(view self) -> Result<Row, String>
+db: Query.fn group_by(view self, field_name: view String) -> Result<List<Group>, String>
+db: Query.fn group_count(view self, group: view String) -> Result<List<(String, Int)>, String>
+db: Query.fn group_sum(view self, group: view String, field_name: view String) -> Result<List<(String, Int)>, String>
+db: Query.fn limit(view self, most: Int) -> Query
+db: Query.fn max(view self, field_name: view String) -> Result<Option<Int>, String>
+db: Query.fn min(view self, field_name: view String) -> Result<Option<Int>, String>
+db: Query.fn numbers(view self, field_name: view String) -> Result<List<Int>, String>
+db: Query.fn offset(view self, skip: Int) -> Query
+db: Query.fn order_by(view self, fields: view String) -> Query
+db: Query.fn page_after(view self, cursor: view String, size: Int) -> Result<CursorPage, String>
+db: Query.fn select_related(view self, reference: view String) -> Query
+db: Query.fn sum(view self, field_name: view String) -> Result<Int, String>
+db: Query.fn values(view self, field_name: view String) -> Result<List<String>, String>
+db: Row.fn flag(view self, name: view String) -> Bool
+db: Row.fn int(view self, name: view String) -> Int
+db: Row.fn pairs(view self) -> List < (String, String) >
+db: Row.fn text(view self, name: view String) -> String
+db: Signal = PreSave, PostSave, PreDelete, PostDelete, LinksChanged, PostMigrate
+db: enum Kind
+db: enum Op
+db: enum Signal
+db: fn boolean(name: view String) -> Field
+db: fn check_value(spec: view Field, input: view String) -> Result<String, String>
+db: fn choice(name: view String, choices: List<String>) -> Field
+db: fn email(name: view String) -> Field
+db: fn integer(name: view String) -> Field
+db: fn long_text(name: view String) -> Field
+db: fn memory() -> Database
+db: fn migration(name: view String, ops: List<Op>) -> Migration
+db: fn open(path: view String) -> Result<Database, String>
+db: fn open_shared(path: view String) -> Result<Database, String>
+db: fn password(name: view String) -> Field
+db: fn reference(name: view String, target: view String) -> Field
+db: fn test_database() -> Database
+db: fn text(name: view String) -> Field
+db: struct CursorPage
+db: struct Database
+db: struct Event
+db: struct Field
+db: struct Group
+db: struct Migration
+db: struct Query
+db: struct Row
+feeds: Feed.fn add(mut self, entry: Item)
+feeds: Feed.fn atom(view self) -> server.Response
+feeds: Feed.fn rss(view self) -> server.Response
+feeds: fn feed(title: view String, link: view String, description: view String) -> Feed
+feeds: fn item(title: view String, link: view String, summary: view String, published: Int) -> Item
+feeds: struct Feed
+feeds: struct Item
+flatpages: fn find(database: view db.Database, path: view String, signed_in: Bool) -> Option<server.Response>
+flatpages: fn migration() -> db.Migration
+forms: Bound.fn flag(view self, name: view String) -> Bool
+forms: Bound.fn int(view self, name: view String) -> Int
+forms: Bound.fn is_valid(view self) -> Bool
+forms: Bound.fn text(view self, name: view String) -> String
+forms: Form.fn clean(view self, data: view Bound, errors: mut validation.Errors)
+forms: Form.fn fields(view self) -> List<db.Field>
+forms: fn bind<F: Form>(form: view F, pairs: view List<(String, String)>) -> Bound
+forms: fn complete(fields: view List<db.Field>, pairs: view List<(String, String)>) -> List<(String, String)>
+forms: fn control(spec: view db.Field, current: view String, options: view List<(String, String)>) -> String
+forms: fn invalid(errors: view validation.Errors) -> server.Response
+forms: fn label(name: view String) -> String
+forms: fn messages(errors: view validation.Errors, name: view String) -> String
+forms: fn model_data(database: view db.Database, model: view String, include: view List<String>, pairs: view List<(String, String)>) -> Result<List<(String, String)>, validation.Errors>
+forms: fn model_form(database: view db.Database, model: view String, include: view List<String>, current: view List<(String, String)>, errors: view validation.Errors, token: view String, action: view String) -> String
+forms: fn render<F: Form>(form: view F, bound: view Bound, token: view String, action: view String, button: view String) -> String
+forms: fn save_model(database: view db.Database, model: view String, id: Int, include: view List<String>, pairs: view List<(String, String)>) -> Result<Int, validation.Errors>
+forms: fn secure(raw: view server.Request, accounts: view auth.Auth) -> Result<Submission, server.Response>
+forms: fn secure_upload(raw: view server.Request, accounts: view auth.Auth) -> Result<Upload, server.Response>
+forms: fn submission(raw: view server.Request) -> Result<Submission, server.Response>
+forms: fn unbound<F: Form>(form: view F) -> Bound
+forms: fn value(pairs: view List<(String, String)>, name: view String) -> String
+forms: struct Bound
+forms: struct Submission
+forms: struct Upload
+forms: trait Form
+formsets: FormSet.fn is_valid(view self) -> Bool
+formsets: fn bind<F: forms.Form>(form: view F, prefix: view String, pairs: view List<(String, String)>, most: Int) -> FormSet
+formsets: fn render<F: forms.Form>(form: view F, prefix: view String, set: view FormSet, extra: Int, token: view String, action: view String, button: view String) -> String
+formsets: struct FormSet
+history: fn changes(fields: view List<db.Field>, before: view db.Row, after: view db.Row) -> String
+history: fn enabled(database: view db.Database) -> Bool
+history: fn entries(database: view db.Database, model: view String, row_id: Int, most: Int) -> List<db.Row>
+history: fn migration() -> db.Migration
+history: fn record(database: view db.Database, user: view String, model: view String, row_id: Int, action: view String, note: view String) -> Result<Bool, String>
+i18n: Catalog.fn add(mut self, language: view String, key: view String, text: view String)
+i18n: Catalog.fn format(view self, language: view String, key: view String, values: view List<(String, String)>) -> String
+i18n: Catalog.fn load(mut self, language: view String, source: view String) -> Result<Bool, String>
+i18n: Catalog.fn negotiate(view self, accept: view String) -> String
+i18n: Catalog.fn plural(view self, language: view String, key: view String, count: Int) -> String
+i18n: Catalog.fn text(view self, language: view String, key: view String) -> String
+i18n: fn catalog(fallback: view String) -> Catalog
+i18n: struct Catalog
+jobs: Jobs.fn claim(view self) -> Option<tasks.Task>
+jobs: Jobs.fn complete(view self, id: Int)
+jobs: Jobs.fn enqueue(view self, name: view String, payload: view String) -> Result<Int, String>
+jobs: Jobs.fn enqueue_in(view self, name: view String, payload: view String, delay_ms: Int) -> Result<Int, String>
+jobs: Jobs.fn fail(view self, id: Int, problem: view String)
+jobs: Jobs.fn failed(view self) -> List<db.Row>
+jobs: Jobs.fn handle(view self) -> Jobs
+jobs: Jobs.fn lease(mut self, ms: Int)
+jobs: Jobs.fn limit_attempts(mut self, most: Int)
+jobs: Jobs.fn pending(view self) -> Int
+jobs: Jobs.fn retry(view self, id: Int) -> Bool
+jobs: Jobs.fn retry_after(mut self, ms: Int)
+jobs: Jobs.fn run<W: tasks.Worker>(view self, worker: view W)
+jobs: Jobs.fn run_due<W: tasks.Worker>(view self, worker: view W) -> Int
+jobs: Jobs.fn stop(view self)
+jobs: fn migration() -> db.Migration
+jobs: fn queue(database: view db.Database) -> Jobs
+jobs: struct Jobs
+mail: Backend.Console
+mail: Backend.Files(String)
+mail: Backend.Memory
+mail: Backend.Smtp(String, Int)
+mail: Mailer.fn handle(view self) -> Mailer
+mail: Mailer.fn outbox(view self) -> List<String>
+mail: Mailer.fn send(view self, mail: view Message) -> Result<Bool, String>
+mail: enum Backend
+mail: fn mailer(backend: Backend) -> Mailer
+mail: fn message(from: view String, to: view String, subject: view String, text: view String) -> Message
+mail: fn render(mail: view Message) -> Result<String, String>
+mail: struct Mailer
+mail: struct Message
+manage: fn command(name: view String, help: view String, run: fn(view db.Database, view List<String>) -> Int) -> Command
+manage: fn problems(database: view db.Database, plan: view List<db.Migration>) -> List<String>
+manage: fn run(database: view db.Database, plan: view List<db.Migration>, args: view List<String>) -> Int
+manage: fn run_with(database: view db.Database, plan: view List<db.Migration>, commands: view List<Command>, args: view List<String>) -> Int
+manage: fn run_with_models(database: view db.Database, plan: view List<db.Migration>, models: view migrations.Models, args: view List<String>) -> Int
+manage: fn runserver<S>(site: yurt.App<S>, args: view List<String>) -> Int
+manage: struct Command
+messages: Batch.fn add(mut self, level: view String, text: view String)
+messages: Batch.fn error(mut self, text: view String)
+messages: Batch.fn info(mut self, text: view String)
+messages: Batch.fn save(view self, accounts: view auth.Auth, request: view server.Request, answer: mut server.Response) -> Bool
+messages: Batch.fn success(mut self, text: view String)
+messages: Batch.fn warning(mut self, text: view String)
+messages: fn batch() -> Batch
+messages: fn data(items: view List<Message>) -> json.Value
+messages: fn html(items: view List<Message>) -> String
+messages: fn take(accounts: view auth.Auth, request: view server.Request) -> List<Message>
+messages: struct Batch
+messages: struct Message
+migrations: Models.fn model(mut self, name: view String, fields: List<db.Field>)
+migrations: Models.fn relation(mut self, owner: view String, name: view String, target: view String)
+migrations: fn make(plan: view List<db.Migration>, wanted: view Models, label: view String) -> Result<Option<Draft>, String>
+migrations: fn models() -> Models
+migrations: struct Draft
+migrations: struct Models
+models: GetError = DoesNotExist, MultipleObjects
+models: QuerySet.fn count(view self) -> Int
+models: QuerySet.fn exclude(view self, predicate: view fn(view R) -> Bool) -> QuerySet<R>
+models: QuerySet.fn filter(view self, predicate: view fn(view R) -> Bool) -> QuerySet<R>
+models: QuerySet.fn get(view self) -> Result<R, GetError>
+models: QuerySet.fn order_by(view self, compare: view fn(view R, view R) -> Int) -> QuerySet<R>
+models: Table.fn all(view self) -> QuerySet<R>
+models: Table.fn insert(mut self, row: R)
+models: enum GetError
+models: fn migrate<R: Clone>(target: mut Table<R>, plan: view List<Migration<R>>) -> Result<Int, String>
+models: fn table<R>() -> Table<R>
+models: struct Migration
+models: struct QuerySet
+models: struct Table
+paginator: Page.fn elided_range(view self, around: Int) -> List<Int>
+paginator: Page.fn end_index(view self) -> Int
+paginator: Page.fn has_next(view self) -> Bool
+paginator: Page.fn has_previous(view self) -> Bool
+paginator: Page.fn start_index(view self) -> Int
+paginator: fn number(value: view String, pages: Int) -> Int
+paginator: fn page<T: Clone>(items: view List<T>, per_page: Int, number: Int) -> Page<T>
+paginator: struct Page
+portability: fn export_csv(database: view db.Database, model: view String) -> String
+portability: fn export_json(database: view db.Database, model: view String) -> String
+portability: fn parse_csv(source: view String) -> Result<List<List<(String, String)>>, String>
+portability: fn parse_json(source: view String) -> Result<List<List<(String, String)>>, String>
+ratelimit: Limiter.fn allow(view self, key: view String) -> Bool
+ratelimit: Limiter.fn forget(view self, key: view String)
+ratelimit: Limiter.fn handle(view self) -> Limiter
+ratelimit: Limiter.fn hit(view self, key: view String)
+ratelimit: Limiter.fn wait_ms(view self, key: view String) -> Int
+ratelimit: fn limiter(most: Int, window_ms: Int) -> Limiter
+ratelimit: struct Limiter
+redirects: fn find(database: view db.Database, path: view String) -> Option<server.Response>
+redirects: fn migration() -> db.Migration
+rest: Api.fn covers(view self, path: view String) -> Bool
+rest: Api.fn register(mut self, view_set: Viewset)
+rest: Api.fn throttle(mut self, limiter: ratelimit.Limiter)
+rest: Api.fn trust_proxy(mut self, header: view String)
+rest: Permission = AllowAny, IsAuthenticatedOrReadOnly, IsAuthenticated, ModelPermissions, Has(String)
+rest: Viewset.fn action(mut self, name: view String, detail: Bool, method: view String, run: shared fn(view Call, view server.Request) -> server.Response)
+rest: Viewset.fn allow(mut self, permission: Permission)
+rest: Viewset.fn broadcast(mut self, group: view String)
+rest: Viewset.fn check(mut self, rule: shared fn(view db.Database, view List<(String, String)>, mut validation.Errors))
+rest: Viewset.fn cursor(mut self)
+rest: Viewset.fn filter_by(mut self, list: view String)
+rest: Viewset.fn nest(mut self, reference: view String, list: view String)
+rest: Viewset.fn only(mut self, list: view String)
+rest: Viewset.fn ordering(mut self, list: view String, otherwise: view String)
+rest: Viewset.fn owned_by(mut self, field: view String)
+rest: Viewset.fn page(mut self, size: Int, largest: Int)
+rest: Viewset.fn private_to(mut self, field: view String)
+rest: Viewset.fn read_only(mut self, list: view String)
+rest: Viewset.fn reads_only(mut self)
+rest: Viewset.fn search(mut self, list: view String)
+rest: Viewset.fn throttle(mut self, limiter: ratelimit.Limiter)
+rest: Viewset.fn write_only(mut self, list: view String)
+rest: enum Permission
+rest: fn api(prefix: view String, title: view String) -> Api
+rest: fn create_token(database: view db.Database, username: view String, label: view String) -> Result<String, String>
+rest: fn revoke_tokens(database: view db.Database, username: view String) -> Int
+rest: fn schema(database: view db.Database, api: view Api) -> json.Value
+rest: fn serialize(database: view db.Database, set: view Viewset, row: view db.Row) -> json.Value
+rest: fn tokens_migration() -> db.Migration
+rest: fn viewset(name: view String, model: view String) -> Viewset
+rest: struct Api
+rest: struct Call
+rest: struct Viewset
+security: fn apply(policy: view Policy, answer: mut server.Response)
+security: fn defaults() -> Policy
+security: struct Policy
+sitemaps: Sitemap.fn add(mut self, path: view String)
+sitemaps: Sitemap.fn add_full(mut self, path: view String, lastmod: view String, changefreq: view String, priority: view String)
+sitemaps: Sitemap.fn add_model(mut self, database: view db.Database, model: view String, pattern: view String)
+sitemaps: Sitemap.fn response(view self) -> server.Response
+sitemaps: Sitemap.fn xml(view self) -> String
+sitemaps: fn sitemap(base: view String) -> Sitemap
+sitemaps: struct Sitemap
+staticfiles: Static.fn serve(view self, request: view server.Request) -> Option<server.Response>
+staticfiles: Static.fn url(view self, name: view String) -> String
+staticfiles: fn collect(sources: view List<String>, target: view String) -> Result<Int, String>
+staticfiles: fn collected(prefix: view String, directory: view String) -> Result<Static, String>
+staticfiles: fn disabled() -> Static
+staticfiles: fn files(prefix: view String, directories: List<String>) -> Static
+staticfiles: struct Static
+storage: Record.fn encode(view self) -> json.Value
+storage: fn decode_table<R: Record>(source: view String, decode_row: view fn(view json.Value) -> Result<R, String>) -> Result<models.Table<R>, String>
+storage: fn encode_table<R: Record>(table: view models.Table<R>) -> String
+storage: fn load<R: Record>(store: view kv.Store, key: view String, decode_row: view fn(view json.Value) -> Result<R, String>) -> Result<models.Table<R>, String>
+storage: fn replace_snapshot<R: Record>(path: view String, key: view String, table: view models.Table<R>) -> Result<Int, String>
+storage: fn save<R: Record>(store: view kv.Store, key: view String, table: view models.Table<R>) -> Result<Int, String>
+storage: trait Record
+tasks: Queue.fn enqueue(view self, name: view String, payload: view String) -> Int
+tasks: Queue.fn enqueue_in(view self, name: view String, payload: view String, delay_ms: Int) -> Int
+tasks: Queue.fn failures(view self) -> List<Failure>
+tasks: Queue.fn handle(view self) -> Queue
+tasks: Queue.fn pending(view self) -> Int
+tasks: Queue.fn run<W: Worker>(view self, worker: view W)
+tasks: Queue.fn run_due<W: Worker>(view self, worker: view W) -> Int
+tasks: Queue.fn stop(view self)
+tasks: Queue.fn take_due(view self) -> List<Task>
+tasks: Worker.fn perform(view self, task: view Task) -> Result<Bool, String>
+tasks: fn queue(attempts: Int, retry_ms: Int) -> Queue
+tasks: struct Failure
+tasks: struct Queue
+tasks: struct Task
+tasks: trait Worker
+template_engine: Templates.fn add(mut self, name: view String, source: view String)
+template_engine: fn escape(s: view String) -> String
+template_engine: fn quote(s: view String) -> String
+template_engine: fn render(templates: view Templates, name: view String, data: json.Value, links: view List<Link>) -> Result<String, String>
+template_engine: fn templates() -> Templates
+template_engine: fn url(links: view List<Link>, endpoint: view String, params: view List < (String, String) >) -> Result<String, String>
+template_engine: struct Link
+template_engine: struct Templates
+templates: fn html(templates: view Templates, name: view String, data: json.Value) -> server.Response
+templates: fn load(templates: mut Templates, name: view String, path: view String) -> Result<Bool, String>
+templates: fn registry() -> Templates
+templates: fn render(templates: view Templates, name: view String, data: json.Value) -> Result<String, String>
+testing: Client.fn authorize(mut self, token: view String)
+testing: Client.fn get(mut self, target: view String) -> Result<server.Response, String>
+testing: Client.fn held_cookie(view self) -> String
+testing: Client.fn login(mut self, username: view String, password: view String) -> Result<Bool, String>
+testing: Client.fn post(mut self, target: view String, body: view String) -> Result<server.Response, String>
+testing: Client.fn send(mut self, method: view String, target: view String, content_type: view String, body: view String) -> Result<server.Response, String>
+testing: Client.fn submit(mut self, target: view String, pairs: view List<(String, String)>) -> Result<server.Response, String>
+testing: Client.fn upload(mut self, form_page: view String, target: view String, pairs: view List<(String, String)>, field: view String, filename: view String, data: view String) -> Result<server.Response, String>
+testing: Client.fn use_cookie(mut self, cookie: view String)
+testing: fn client<S>(site: yurt.App<S>) -> Client<S>
+testing: fn csrf_token(answer: view server.Response) -> Option<String>
+testing: fn header(answer: view server.Response, name: view String) -> Option<String>
+testing: struct Client
+uploads: fn check(part: view server.Part, allowed: view Rules) -> Result<String, String>
+uploads: fn images(max_bytes: Int) -> Rules
+uploads: fn rules(max_bytes: Int, extensions: List<String>) -> Rules
+uploads: fn save(part: view server.Part, directory: view String, allowed: view Rules) -> Result<String, String>
+uploads: struct Rules
+urls: Resolution.fn param(view self, key: view String) -> Option<String>
+urls: Urls.fn add(mut self, rule: view String, name: view String) -> Result<Int, String>
+urls: Urls.fn resolve(view self, raw_path: view String) -> Option<Resolution>
+urls: Urls.fn reverse(view self, name: view String, args: view List < (String, String) >) -> Result<String, String>
+urls: Urls.fn url(view self, name: view String) -> Result<String, String>
+urls: fn conf() -> Urls
+urls: struct Resolution
+urls: struct Urls
+validators: Rule.Digits
+validators: Rule.Email
+validators: Rule.MaxLength(Int)
+validators: Rule.MaxValue(Int)
+validators: Rule.MinLength(Int)
+validators: Rule.MinValue(Int)
+validators: Rule.OneOf(List<String>)
+validators: Rule.Pattern(String, String)
+validators: Rule.Required
+validators: Rule.Slug
+validators: Rule.Url
+validators: enum Rule
+validators: fn check(rule: view Rule, value: view String) -> Option<String>
+validators: fn password_problems(password: view String, username: view String) -> List<String>
+validators: fn validate(errors: mut validation.Errors, field: view String, value: view String, rules: view List<Rule>)
+views: fn detail<R: Clone>(rows: view models.QuerySet<R>, project: view fn(view R) -> json.Value) -> server.Response
+views: fn list<R>(rows: view models.QuerySet<R>, project: view fn(view R) -> json.Value) -> server.Response
+yurt: App.fn channel(mut self, path: view String, consumer: channels.Consumer)
+yurt: App.fn install(mut self, database: db.Database, roles: accounts.Roles, admin: autoadmin.Site)
+yurt: App.fn limit_connections(mut self, most: Int)
+yurt: App.fn limit_logins(mut self, most: Int, window_ms: Int)
+yurt: App.fn mount(mut self, api: rest.Api)
+yurt: App.fn on_auth(mut self, receiver: shared fn(view accounts.AuthEvent))
+yurt: App.fn password_reset(mut self, mailer: mail.Mailer, from: view String, base: view String, minutes: Int)
+yurt: App.fn require_login(mut self, prefix: view String)
+yurt: App.fn require_permission(mut self, prefix: view String, permission: view String)
+yurt: App.fn secure(mut self, policy: security.Policy)
+yurt: App.fn static_files(mut self, assets: staticfiles.Static)
+yurt: App.fn strict_passwords(mut self)
+yurt: App.fn use_database(mut self, database: db.Database)
+yurt: App.fn use_flatpages(mut self)
+yurt: App.fn use_redirects(mut self)
+yurt: Router.fn after_request(mut self, middleware: shared fn(view S, view server.Request, mut Response))
+yurt: Router.fn before_request(mut self, middleware: shared fn(view S, view server.Request, view Option<auth.User>) -> Option<Response>)
+yurt: Router.fn on(mut self, method: view String, path: view String, name: view String, handler: shared fn(view S, view Services, view Context, view server.Request) -> Response) -> Result<Int, String>
+yurt: Router.fn route(mut self, path: view String, name: view String, methods: List<Endpoint<S>>) -> Result<Int, String>
+yurt: View.fn get(view self, services: view Services, context: view Context, request: view server.Request) -> Response
+yurt: View.fn post(view self, services: view Services, context: view Context, request: view server.Request) -> Response
+yurt: fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes: Router<S>) -> App<S>
+yurt: fn as_view<S: View>() -> List<Endpoint<S>>
+yurt: fn endpoint<S>(method: view String, handler: shared fn(view S, view Services, view Context, view server.Request) -> Response) -> Endpoint<S>
+yurt: fn redirect(location: view String) -> Response
+yurt: fn redirect_to(services: view Services, name: view String, args: view List < (String, String) >) -> Response
+yurt: fn router<S>() -> Router<S>
+yurt: fn serve<S>(site: App<S>, port: Int) -> Int
+yurt: struct App
+yurt: struct Context
+yurt: struct Endpoint
+yurt: struct Router
+yurt: struct Services
+yurt: trait View

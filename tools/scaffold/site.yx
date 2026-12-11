@@ -1,0 +1,38 @@
+// The settings, models, views and URLs of the project.
+import yurt
+import yurt.accounts
+import yurt.auth
+import yurt.autoadmin
+import yurt.db
+import yurt.history
+import yurt.templates
+import std.http.server
+import std.json
+
+pub struct State {}
+
+/// The migrations, in order. Add new ones at the end.
+pub fn plan() -> List<db.Migration> {
+  var steps = List<db.Migration>.new()
+  steps.push(accounts.migration())
+  steps.push(history.migration())
+  steps.push(auth.sessions_migration())
+  return move steps
+}
+
+fn index(_state: view State, services: view yurt.Services, _context: view yurt.Context, _request: view server.Request) -> server.Response {
+  var data = json.record()
+  data.put_str("title", "It works")
+  return templates.html(services.templates, "index.html", data.value())
+}
+
+pub fn application(database: db.Database, secret: view String) -> Result<yurt.App<State>, String> {
+  let sessions = auth.configure_stored(secret, server.session_config(), database)?
+  var pages = templates.registry()
+  let _ = templates.load(pages, "index.html", "templates/index.html")?
+  var router = yurt.router<State>()
+  let _ = router.on("GET", "/", "index", index)?
+  var app = yurt.app(State {}, move sessions, move pages, move router)
+  app.install(move database, accounts.roles(), autoadmin.site("Administration"))
+  return Ok(move app)
+}

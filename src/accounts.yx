@@ -7,6 +7,7 @@ import std.time
 import std.validation
 import auth
 import db
+import validators
 import forms
 import mail
 import ratelimit
@@ -221,6 +222,10 @@ fn change_password(database: view db.Database, granted: view Roles, sessions: vi
   let fresh = forms.value(sent.fields, "password")
   if !fresh.eq(forms.value(sent.fields, "again")) { return password_page(sessions, request, 422, "The new passwords differ.") }
   if fresh.len() < 8 { return password_page(sessions, request, 422, "A password needs at least 8 characters.") }
+  if options.strict_passwords {
+    let refused = validators.password_problems(fresh, user.name)
+    if !refused.is_empty() { return password_page(sessions, request, 422, refused.join(" ")) }
+  }
   let row = match database.first("users", "username", user.name) {
     Some(found) => { move found }
     None => { return server.text(404, "no such user") }
@@ -302,9 +307,15 @@ pub struct AuthEvent { signal: String, username: String, database: db.Database }
 struct Listener { run: shared fn(view AuthEvent) }
 
 /// What the account pages may do besides signing in and out.
-pub struct Options { limits: Option<ratelimit.Limiter>, reset: Option<Reset>, listeners: List<Shared<Listener>> }
+pub struct Options {
+  limits: Option<ratelimit.Limiter>,
+  reset: Option<Reset>,
+  listeners: List<Shared<Listener>>,
+  /// refuse common, numeric and name-like new passwords (see `validators.password_problems`)
+  strict_passwords: Bool,
+}
 
-pub fn options() -> Options { return Options { limits: None, reset: None, listeners: List<Shared<Listener>>.new() } }
+pub fn options() -> Options { return Options { limits: None, reset: None, listeners: List<Shared<Listener>>.new(), strict_passwords: false } }
 
 impl Options {
   /// Call `run` for every `AuthEvent` of the account pages.
@@ -435,6 +446,10 @@ fn reset_pages(database: view db.Database, sessions: view auth.Auth, request: vi
   var problem = String.new()
   if !fresh.eq(forms.value(sent, "again")) { problem = String.from("The new passwords differ.") }
   if fresh.len() < 8 { problem = String.from("A password needs at least 8 characters.") }
+  if problem.is_empty() && options.strict_passwords {
+    let refused = validators.password_problems(fresh, row.text("username"))
+    if !refused.is_empty() { problem = refused.join(" ") }
+  }
   if !problem.is_empty() { return form_page(sessions, request, 422, "Choose a new password", problem, request.raw_path, inputs) }
   var pairs = List<(String, String)>.new()
   pairs.push((String.from("password"), move fresh))

@@ -1,0 +1,12 @@
+import APPNAME
+import yurt.db
+
+test "the APPNAME model accepts a row" {
+  let database = db.test_database()
+  var plan = List<db.Migration>.new()
+  plan.push(APPNAME.migration())
+  database.migrate(plan).unwrap()
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("title"), String.from("first")))
+  assert_eq(database.insert("APPNAME", pairs).unwrap(), 1)
+}
