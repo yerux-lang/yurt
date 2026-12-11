@@ -74,6 +74,7 @@ fn fill(rule: view String, params: view List < (String, String) >) -> Result<Str
       out.push_str(segment)
       continue
     }
+    if segment.len() < 3 || !segment.ends_with(">") { return Err("invalid URL parameter: {segment}") }
     var name = segment.slice(1, segment.len() - 1)
     var rest = false
     let colon = name.find(":")

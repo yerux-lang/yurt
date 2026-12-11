@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-rc2
+
+- Count Unicode code points in form length rules. Reject malformed template URL declarations,
+  unsupported upload media types and non-UTF-8 multipart text fields.
+- Add seeded properties for forms, validators and templates.
+
 ## 1.0.0-rc1
 
 Release candidate. Needs Yerux 2.1.2 or newer. See [Migrating to 1.0](docs/MIGRATION.md).

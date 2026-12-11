@@ -36,6 +36,16 @@ fn only(value: view String, extra: view [Int], letters: Bool) -> Bool {
   return !value.is_empty()
 }
 
+// Count UTF-8 code points without allocating a list.
+fn characters(value: view String) -> Int {
+  var count = 0
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if b < 128 || b >= 192 { count = count + 1 }
+  }
+  return count
+}
+
 /// What is wrong with `value`, if anything. An empty value passes every rule but `Required`.
 pub fn check(rule: view Rule, value: view String) -> Option<String> {
   if value.is_empty() {
@@ -47,8 +57,8 @@ pub fn check(rule: view Rule, value: view String) -> Option<String> {
   var number = 0
   match rule {
     Rule.Required => {}
-    Rule.MinLength(least) => { if value.len() < least { return Some("at least {least} characters") } }
-    Rule.MaxLength(most) => { if value.len() > most { return Some("at most {most} characters") } }
+    Rule.MinLength(least) => { if characters(value) < least { return Some("at least {least} characters") } }
+    Rule.MaxLength(most) => { if characters(value) > most { return Some("at most {most} characters") } }
     Rule.MinValue(least) => {
       if !value.parse_int(number) { return Some(String.from("enter a whole number")) }
       if number < least { return Some("must be at least {least}") }
