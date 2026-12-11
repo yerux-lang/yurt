@@ -2,6 +2,7 @@
 # Test the library and run the local examples without starting listeners.
 set -euo pipefail
 cd "$(dirname "$0")"
+python3 -I docs/check_snippets.py
 yerux test src tests
 for manifest in examples/*/yerux.toml; do
   (

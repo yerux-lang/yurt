@@ -1,0 +1,28 @@
+// Pages kept in the database and edited in the admin, as `django.contrib.flatpages`. The content is HTML and
+// is served as it is: whoever may change a flatpage can put script on the site.
+import std.http.server
+import db
+import template_engine as template
+
+/// The model "flatpage": url (as "/about/"), title, content, published, members_only.
+pub fn migration() -> db.Migration {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("url").distinct())
+  fields.push(db.text("title"))
+  fields.push(db.long_text("content").optional())
+  fields.push(db.boolean("published").with_default("true"))
+  fields.push(db.boolean("members_only"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("flatpage"), move fields))
+  return db.migration("flatpages_0001", move ops)
+}
+
+/// The page at `path`, if there is a published one this visitor may read.
+pub fn find(database: view db.Database, path: view String, signed_in: Bool) -> Option<server.Response> {
+  let row = database.first("flatpage", "url", path)?
+  if !row.flag("published") || (row.flag("members_only") && !signed_in) { return None }
+  let title = template.escape(row.text("title"))
+  let content = row.text("content")
+  let page = "<!doctype html><html><meta charset=\"utf-8\"><title>{title}</title><body><h1>{title}</h1>{content}</body></html>"
+  return Some(server.response(200, "text/html; charset=utf-8", page))
+}

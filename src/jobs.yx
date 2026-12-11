@@ -27,8 +27,6 @@ pub fn migration() -> db.Migration {
 
 pub struct Jobs {
   database: db.Database,
-  /// held while a task is picked, so two threads never take the same one
-  gate: Shared<Atomic<Bool>>,
   attempts: Int,
   retry_ms: Int,
   lease_ms: Int,
@@ -39,7 +37,7 @@ pub struct Jobs {
 /// and a lease of 5 minutes. All handles of one queue must come from `handle()`.
 pub fn queue(database: view db.Database) -> Jobs {
   return Jobs {
-    database: database.handle(), gate: Shared.new(Atomic<Bool>.new(false)), attempts: 5, retry_ms: 1000, lease_ms: 300000,
+    database: database.handle(), attempts: 5, retry_ms: 1000, lease_ms: 300000,
     stopped: Shared.new(Atomic<Bool>.new(false)),
   }
 }
@@ -60,10 +58,16 @@ fn due(database: view db.Database, state: view String, now: Int) -> Int {
   }
 }
 
+fn next_due(database: view db.Database, now: Int) -> Int {
+  let id = due(database, "queued", now)
+  if id != 0 { return id }
+  return due(database, "running", now)
+}
+
 impl Jobs {
   fn handle(view self) -> Jobs {
     return Jobs {
-      database: self.database.handle(), gate: self.gate.clone(), attempts: self.attempts, retry_ms: self.retry_ms,
+      database: self.database.handle(), attempts: self.attempts, retry_ms: self.retry_ms,
       lease_ms: self.lease_ms, stopped: self.stopped.clone(),
     }
   }
@@ -96,22 +100,37 @@ impl Jobs {
     }
   }
 
-  /// Take the next due task and mark it as running.
+  /// Take the next due task and mark it as running. It is picked and marked in one transaction, so two threads,
+  /// or two processes on a shared database, never take the same one.
   fn claim(view self) -> Option<tasks.Task> {
-    while !self.gate.get().compare_swap(false, true) { time.sleep_ms(1) }
-    defer self.gate.get().store(false)
-    let now = time.unix_millis()
-    var id = due(self.database, "queued", now)
-    if id == 0 { id = due(self.database, "running", now) }
+    // a transaction copies the database: only when there is something to take
+    if next_due(self.database, time.unix_millis()) == 0 { return None }
+    let taken = Shared.new(Locked.new(0))
+    let lease = self.lease_ms
+    let committed = self.database.atomic(|draft| {
+      let now = time.unix_millis()
+      let id = next_due(draft, now)
+      if id == 0 { return Ok(false) }
+      let row = match draft.get("job", id) {
+        Some(found) => { move found }
+        None => { return Ok(false) }
+      }
+      var pairs = List<(String, String)>.new()
+      pairs.push(pair("state", "running"))
+      pairs.push(pair("run_at", "{now + lease}"))
+      pairs.push(pair("attempts", "{row.int("attempts") + 1}"))
+      if draft.update("job", id, pairs).is_err() { return Err("could not claim") }
+      taken.get().with(|slot| {
+        slot = id
+        return 0
+      })
+      return Ok(true)
+    })
+    if committed.is_err() { return None }
+    let id = taken.get().with(|slot| slot)
     if id == 0 { return None }
     let row = self.database.get("job", id)?
-    let attempts = row.int("attempts")
-    var pairs = List<(String, String)>.new()
-    pairs.push(pair("state", "running"))
-    pairs.push(pair("run_at", "{now + self.lease_ms}"))
-    pairs.push(pair("attempts", "{attempts + 1}"))
-    if self.database.update("job", id, pairs).is_err() { return None }
-    return Some(tasks.Task { id: id, name: row.text("name"), payload: row.text("payload"), run_at_ms: row.int("run_at"), attempts: attempts })
+    return Some(tasks.Task { id: id, name: row.text("name"), payload: row.text("payload"), run_at_ms: row.int("run_at"), attempts: row.int("attempts") - 1 })
   }
 
   /// A claimed task is done: remove it.

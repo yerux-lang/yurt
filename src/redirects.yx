@@ -1,0 +1,26 @@
+// Moved addresses kept in the database, as `django.contrib.redirects`.
+import std.http.server
+import db
+
+/// The model "redirect": old_path, new_path (empty: the page is gone), permanent.
+pub fn migration() -> db.Migration {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("old_path").distinct())
+  fields.push(db.text("new_path").optional())
+  fields.push(db.boolean("permanent").with_default("true"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("redirect"), move fields))
+  return db.migration("redirects_0001", move ops)
+}
+
+/// The answer for an address that moved: 301, 302, or 410 when there is no new one.
+pub fn find(database: view db.Database, path: view String) -> Option<server.Response> {
+  let row = database.first("redirect", "old_path", path)?
+  let target = row.text("new_path")
+  if target.is_empty() { return Some(server.text(410, "this page is gone")) }
+  // a line break must not make another header
+  if target.contains("\r") || target.contains("\n") { return None }
+  var answer = server.empty(if row.flag("permanent") { 301 } else { 302 })
+  server.add_header(answer, "Location", target)
+  return Some(move answer)
+}

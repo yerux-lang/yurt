@@ -5,6 +5,8 @@ import channels
 import mail
 import ratelimit
 import db
+import flatpages
+import redirects
 import rest
 import security
 import staticfiles
@@ -118,6 +120,9 @@ pub struct App<S> {
   /// (path, consumer) of the WebSocket endpoints
   sockets: List<(String, channels.Consumer)>,
   most_sockets: Int,
+  /// answer unknown addresses from the database
+  moved: Bool,
+  pages: Bool,
 }
 
 fn first_options() -> accounts.Options {
@@ -135,7 +140,7 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
     headers: security.defaults(), installed: false, assets: staticfiles.disabled(), rules: List<(String, String)>.new(),
     // ten wrong passwords for a name lock it for the rest of a quarter of an hour
     account_options: first_options(),
-    apis: List<rest.Api>.new(), sockets: List<(String, channels.Consumer)>.new(), most_sockets: 32,
+    apis: List<rest.Api>.new(), sockets: List<(String, channels.Consumer)>.new(), most_sockets: 32, moved: false, pages: false,
   }
 }
 
@@ -282,6 +287,12 @@ impl < S > App<S> {
   /// `event.signal` is `accounts.LOGGED_IN` and so on.
   fn on_auth(mut self, receiver: shared fn(view accounts.AuthEvent)) { self.account_options.listen(move receiver) }
 
+  /// For an address with no page, follow the "redirect" model (see `redirects`).
+  fn use_redirects(mut self) { self.moved = true }
+
+  /// For an address with no page, serve the "flatpage" model (see `flatpages`).
+  fn use_flatpages(mut self) { self.pages = true }
+
   /// Serve a REST API (see `rest`) under its prefix, on the app's database.
   fn mount(mut self, api: rest.Api) { self.apis.push(move api) }
 
@@ -330,6 +341,26 @@ fn refused_socket<S>(app: view App<S>, req: view server.Request, at: Int) -> Res
   return server.text(status, reason)
 }
 
+// what the database knows about an address that has no page
+fn fall_back<S>(app: view App<S>, req: view server.Request, answer: mut Response) {
+  if !(app.moved || app.pages) || !(req.method.eq("GET") || req.method.eq("HEAD")) { return }
+  if app.moved {
+    match redirects.find(app.services.database, req.path) {
+      Some(found) => {
+        answer = move found
+        return
+      }
+      None => {}
+    }
+  }
+  if app.pages {
+    match flatpages.find(app.services.database, req.path, current_user(app, req).is_some()) {
+      Some(found) => { answer = move found }
+      None => {}
+    }
+  }
+}
+
 impl < S > server.Handler for App<S> {
   fn upgrades(view self, req: view server.Request) -> Bool {
     let at = consumer_of(self, req)
@@ -349,6 +380,7 @@ impl < S > server.Handler for App<S> {
     let at = consumer_of(self, req)
     if at >= 0 { return refused_socket(self, req, at) }
     var answer = serve_request(self, req)
+    if answer.status == 404 { fall_back(self, req, answer) }
     for i in 0..self.routes.after.len() {
       let middleware = self.routes.after.at(self.routes.after.len() - i - 1)
       middleware(self.state, req, answer)

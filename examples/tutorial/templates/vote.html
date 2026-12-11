@@ -1,0 +1,10 @@
+{% extends 'base.html' %}
+{% block content %}
+<h1>{{ text }}</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<form method="post" action="{{ action }}">
+<input type="hidden" name="csrf_token" value="{{ csrf }}">
+{% for choice in choices %}<p><label><input type="radio" name="choice" value="{{ choice.id }}"> {{ choice.label }}</label></p>{% endfor %}
+<button>Vote</button>
+</form>
+{% endblock %}

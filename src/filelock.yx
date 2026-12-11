@@ -1,0 +1,72 @@
+// Advisory locks between processes, with flock(2): Linux only.
+import std.fs
+import std.time
+
+link "libc.so.6"
+
+extern "C" {
+  fn flock(fd: Int, operation: Int) -> Int32
+}
+
+const SHARED: Int = 1
+const EXCLUSIVE: Int = 2
+const NO_WAIT: Int = 4
+const RELEASE: Int = 8
+
+/// A lock file. The lock is dropped by `release`, and by the system when the value or the process goes away.
+pub struct FileLock { file: fs.File, path: String }
+
+/// Open (and create, for its owner only) the lock file at `path`; nothing is locked yet.
+pub fn open(path: view String) -> Result<FileLock, String> {
+  var options = fs.options()
+  options.write = true
+  options.create = true
+  options.mode = 384
+  match fs.open_with(path, options) {
+    Ok(file) => { return Ok(FileLock { file: move file, path: path.clone() }) }
+    Err(problem) => { return Err("{path}: {problem.message}") }
+  }
+}
+
+fn apply(lock: view FileLock, operation: Int) -> Bool {
+  var done = false
+  unsafe { done = flock(lock.file.raw_fd(), operation) == 0 }
+  return done
+}
+
+fn wait(lock: view FileLock, operation: Int, most_ms: Int) -> Bool {
+  let started = time.monotonic_ns()
+  while !apply(lock, operation + NO_WAIT) {
+    if time.monotonic_ns() - started >= most_ms * 1000000 { return false }
+    time.sleep_ms(1)
+  }
+  return true
+}
+
+impl FileLock {
+  /// Lock for reading, with others that read; false when a writer still holds it after `most_ms`.
+  fn read_lock(view self, most_ms: Int) -> Bool { return wait(self, SHARED, most_ms) }
+
+  /// Lock alone; false when it is still held by another after `most_ms`.
+  fn write_lock(view self, most_ms: Int) -> Bool { return wait(self, EXCLUSIVE, most_ms) }
+
+  fn release(view self) { let _ = apply(self, RELEASE) }
+
+  /// The number kept in the lock file, 0 when there is none.
+  fn counter(view self) -> Int {
+    var value = 0
+    match fs.read_to_string(self.path) {
+      Ok(text) => { if !String.from(text.trim()).parse_int(value) { return 0 } }
+      Err(_) => {}
+    }
+    return value
+  }
+
+  /// Keep `value` in the file. Only the holder of the write lock may.
+  fn set_counter(view self, value: Int) -> Result<Bool, String> {
+    match fs.write(self.path, "{value}\n") {
+      Ok(_) => { return Ok(true) }
+      Err(problem) => { return Err("{self.path}: {problem.message}") }
+    }
+  }
+}

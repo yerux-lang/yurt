@@ -26,6 +26,17 @@ pub fn read(path: view String) -> Result<String, String> {
 
 fn checksum(generation: Int, payload: view String) -> Int { return hash.crc32("{generation}|{payload}") }
 
+/// What the file holds from byte `offset` on.
+pub fn read_from(path: view String, offset: Int) -> Result<String, String> {
+  var file = fs.open(path).map_err(|problem| problem.message.clone())?
+  let _ = file.seek(offset).map_err(|problem| problem.message.clone())?
+  let bytes = file.read_to_end().map_err(|problem| problem.message.clone())?
+  var out = String.new()
+  out.reserve(bytes.len())
+  for i in 0..bytes.len() { out.push_byte(bytes.at(i).to_int()) }
+  return Ok(move out)
+}
+
 pub fn frame(generation: Int, payload: view String) -> String {
   return "{payload.len()} {checksum(generation, payload)} {generation}\n{payload}\n"
 }

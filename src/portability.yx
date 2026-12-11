@@ -1,0 +1,137 @@
+// Rows in and out as CSV or JSON, for the admin and for scripts.
+import std.csv
+import std.json
+import db
+import std.validation
+
+fn secret(spec: view db.Field) -> Bool {
+  match spec.kind {
+    db.Kind.Password => { return true }
+    _ => { return false }
+  }
+}
+
+// a spreadsheet runs a cell that starts like a formula
+fn dangerous(text: view String) -> Bool {
+  if text.is_empty() { return false }
+  let first = text.byte(0)
+  return first == 61 || first == 43 || first == 45 || first == 64 || first == 9 || first == 13
+}
+
+fn number_like(text: view String) -> Bool {
+  var value = 0
+  return text.parse_int(value)
+}
+
+fn guarded(text: view String) -> String {
+  if dangerous(text) && !number_like(text) { return "'{text}" }
+  return text.clone()
+}
+
+fn unguarded(text: view String) -> String {
+  if text.len() > 1 && text.byte(0) == 39 {
+    let rest = text.slice(1, text.len())
+    if dangerous(rest) { return move rest }
+  }
+  return text.clone()
+}
+
+/// A header line and one record per row: `id` and every field but passwords. Cells that a spreadsheet would
+/// take for a formula get a leading apostrophe, which `parse_csv` removes.
+pub fn export_csv(database: view db.Database, model: view String) -> String {
+  let fields = database.fields(model)
+  let rows = database.all(model)
+  var table = List<List<String>>.new()
+  var head = List<String>.new()
+  head.push(String.from("id"))
+  for i in 0..fields.len() {
+    if !secret(fields.at(i)) { head.push(fields.at(i).name.clone()) }
+  }
+  table.push(move head)
+  for r in 0..rows.len() {
+    var line = List<String>.new()
+    line.push("{rows.at(r).id}")
+    for i in 0..fields.len() {
+      if !secret(fields.at(i)) { line.push(guarded(rows.at(r).text(fields.at(i).name))) }
+    }
+    table.push(move line)
+  }
+  return csv.write(table)
+}
+
+/// An array of objects, with numbers and booleans as such.
+pub fn export_json(database: view db.Database, model: view String) -> String {
+  let fields = database.fields(model)
+  let rows = database.all(model)
+  var items = List<json.Value>.new()
+  for r in 0..rows.len() {
+    var item = json.record()
+    item.put_int("id", rows.at(r).id)
+    for i in 0..fields.len() {
+      let spec = fields.at(i)
+      if secret(spec) { continue }
+      let text = rows.at(r).text(spec.name)
+      var number = 0
+      match spec.kind {
+        db.Kind.Boolean => { item.put_bool(spec.name, text.eq("true")) }
+        db.Kind.Integer => { if text.parse_int(number) { item.put_int(spec.name, number) } else { item.put(spec.name, json.Value.Null) } }
+        db.Kind.Reference => { if text.parse_int(number) { item.put_int(spec.name, number) } else { item.put(spec.name, json.Value.Null) } }
+        _ => { item.put_str(spec.name, text) }
+      }
+    }
+    items.push(item.value())
+  }
+  return json.to_pretty(json.Value.Arr(move items))
+}
+
+/// The records of a CSV file as (column, value) pairs; the first line names the columns.
+pub fn parse_csv(source: view String) -> Result<List<List<(String, String)>>, String> {
+  var text = source.clone()
+  // the mark some spreadsheets put at the start
+  if text.len() >= 3 && text.byte(0) == 239 && text.byte(1) == 187 && text.byte(2) == 191 { text = text.slice(3, text.len()) }
+  let table = csv.parse_checked(text)?
+  var out = List<List<(String, String)>>.new()
+  if table.is_empty() { return Ok(move out) }
+  for r in 1..table.len() {
+    if table.at(r).len() == 1 && table.at(r).at(0).is_empty() { continue }
+    if table.at(r).len() != table.at(0).len() { return Err("record {r}: expected {table.at(0).len()} fields") }
+    var pairs = List<(String, String)>.new()
+    for c in 0..table.at(0).len() { pairs.push((String.from(table.at(0).at(c).trim()), unguarded(table.at(r).at(c)))) }
+    out.push(move pairs)
+  }
+  return Ok(move out)
+}
+
+/// The objects of a JSON array as (name, value) pairs.
+pub fn parse_json(source: view String) -> Result<List<List<(String, String)>>, String> {
+  let parsed = match json.parse(source) {
+    Ok(value) => { move value }
+    Err(problem) => { return Err("invalid JSON: {problem.message}") }
+  }
+  var out = List<List<(String, String)>>.new()
+  match parsed {
+    json.Value.Arr(items) => {
+      for i in 0..items.len() {
+        match items.at(i) {
+          json.Value.Obj(members) => {
+            var pairs = List<(String, String)>.new()
+            for m in 0..members.len() {
+              let key = members.at(m).key.clone()
+              match members.at(m).value {
+                json.Value.Str(text) => { pairs.push((move key, String.from(text))) }
+                json.Value.Int(number) => { pairs.push((move key, "{number}")) }
+                json.Value.Bool(flag) => { pairs.push((move key, "{flag}")) }
+                json.Value.Null => { pairs.push((move key, String.new())) }
+                _ => { return Err("record {i + 1}: '{key}' is not a simple value") }
+              }
+            }
+            out.push(move pairs)
+          }
+          _ => { return Err("record {i + 1} is not an object") }
+        }
+      }
+    }
+    _ => { return Err("expected an array of objects") }
+  }
+  return Ok(move out)
+}

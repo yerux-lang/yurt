@@ -1,0 +1,157 @@
+import accounts
+import auth
+import autoadmin
+import db
+import feeds
+import flatpages
+import history
+import portability
+import redirects
+import sitemaps
+import testing
+import templates
+import urls
+import yurt
+import std.http.server
+
+struct State {}
+
+fn plan() -> List<db.Migration> {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("title").distinct())
+  fields.push(db.integer("stars").optional())
+  fields.push(db.boolean("done"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("note"), move fields))
+  var plan = List<db.Migration>.new()
+  plan.push(accounts.migration())
+  plan.push(db.migration("notes_0001", move ops))
+  plan.push(auth.sessions_migration())
+  plan.push(history.migration())
+  plan.push(flatpages.migration())
+  plan.push(redirects.migration())
+  return move plan
+}
+
+fn prepared() -> db.Database {
+  let database = db.test_database()
+  database.migrate(plan()).unwrap()
+  let _ = accounts.create_user(database, "root", "correct horse", "superuser").unwrap()
+  return move database
+}
+
+fn site(database: db.Database) -> yurt.App<State> {
+  let settings = server.session_config()
+  var sessions = auth.configure_stored("0123456789abcdef0123456789abcdef", settings, database).unwrap()
+  var app = yurt.app(State {}, move sessions, templates.registry(), yurt.router<State>())
+  var admin = autoadmin.site("Notes")
+  var columns = List<String>.new()
+  columns.push(String.from("title"))
+  admin.register("note", move columns)
+  app.install(move database, accounts.roles(), move admin)
+  app.use_redirects()
+  app.use_flatpages()
+  return move app
+}
+
+fn pair(name: view String, value: view String) -> (String, String) { return (name.clone(), value.clone()) }
+
+test "sessions in the database outlive the application and end at logout" {
+  let database = prepared()
+  var first = testing.client(site(database.handle()))
+  assert(first.login("root", "correct horse").unwrap())
+  assert_eq(database.count("session"), 1)
+  // another application on the same database, as after a restart
+  var second = testing.client(site(database.handle()))
+  second.use_cookie(first.held_cookie())
+  assert_eq(second.get("/admin/").unwrap().status, 200)
+  let page = second.get("/admin/note/add/").unwrap()
+  let token = testing.csrf_token(page).unwrap()
+  assert_eq(second.post("/accounts/logout/", "csrf_token={token}").unwrap().status, 303)
+  assert_eq(database.count("session"), 0)
+  assert_eq(first.get("/admin/").unwrap().status, 303)
+}
+
+test "redirects and flatpages answer addresses without a page" {
+  let database = prepared()
+  var about = List<(String, String)>.new()
+  about.push(pair("url", "/about/"))
+  about.push(pair("title", "About <us>"))
+  about.push(pair("content", "<p>We write.</p>"))
+  about.push(pair("published", "true"))
+  let _ = database.insert("flatpage", about).unwrap()
+  var moved = List<(String, String)>.new()
+  moved.push(pair("old_path", "/old/"))
+  moved.push(pair("new_path", "/about/"))
+  moved.push(pair("permanent", "true"))
+  let _ = database.insert("redirect", moved).unwrap()
+  var gone = List<(String, String)>.new()
+  gone.push(pair("old_path", "/gone/"))
+  let _ = database.insert("redirect", gone).unwrap()
+  var client = testing.client(site(database.handle()))
+  let page = client.get("/about/").unwrap()
+  assert_eq(page.status, 200)
+  assert(page.body.contains("About &lt;us&gt;") && page.body.contains("<p>We write.</p>"))
+  let old = client.get("/old/").unwrap()
+  assert_eq(old.status, 301)
+  let target = testing.header(old, "Location").unwrap_or(String.new())
+  assert(target == "/about/")
+  assert_eq(client.get("/gone/").unwrap().status, 410)
+  assert_eq(client.get("/nowhere/").unwrap().status, 404)
+}
+
+test "the admin keeps who changed what, and imports and exports" {
+  let database = prepared()
+  var client = testing.client(site(database.handle()))
+  assert(client.login("root", "correct horse").unwrap())
+  var fields = List<(String, String)>.new()
+  fields.push(pair("title", "first"))
+  assert_eq(client.submit("/admin/note/add/", fields).unwrap().status, 303)
+  var changed = List<(String, String)>.new()
+  changed.push(pair("title", "=SUM(A1)"))
+  changed.push(pair("stars", "3"))
+  assert_eq(client.submit("/admin/note/1/", changed).unwrap().status, 303)
+  let log = client.get("/admin/note/1/history/").unwrap()
+  assert(log.body.contains("added") && log.body.contains("title: &#39;first&#39; -&gt; &#39;=SUM(A1)&#39;") && log.body.contains("root"))
+
+  let exported = client.get("/admin/note/export/?format=csv").unwrap()
+  assert(exported.body.contains("id,title,stars,done") && exported.body.contains("1,'=SUM(A1),3,false"))
+  let as_json = client.get("/admin/note/export/?format=json").unwrap()
+  assert(as_json.body.contains("\"stars\": 3"))
+  let rows = portability.parse_csv(exported.body).unwrap()
+  assert_eq(rows.len(), 1)
+  let title = rows.at(0).at(1).1.clone()
+  assert(title == "=SUM(A1)")
+
+  let none = List<(String, String)>.new()
+  let bad = client.upload("/admin/note/import/", "/admin/note/import/", none, "file", "n.csv", "title,stars\nsecond,2\nfirst,x\n").unwrap()
+  assert_eq(bad.status, 422)
+  assert(bad.body.contains("row 2"))
+  assert_eq(database.count("note"), 1)
+  let good = client.upload("/admin/note/import/", "/admin/note/import/", none, "file", "n.csv", "id,title,stars\n1,renamed,4\n,second,2\n").unwrap()
+  assert_eq(good.status, 303)
+  assert_eq(database.count("note"), 2)
+  let recent = client.get("/admin/log/").unwrap()
+  assert(recent.body.contains("imported") && recent.body.contains("renamed"))
+  assert_eq(history.entries(database, "note", 0, 50).len(), 4)
+}
+
+test "sitemaps and feeds are well formed" {
+  let database = prepared()
+  var fields = List<(String, String)>.new()
+  fields.push(pair("title", "a & b"))
+  let _ = database.insert("note", fields).unwrap()
+  var map = sitemaps.sitemap("https://example.org/")
+  map.add("/")
+  map.add_model(database, "note", "/notes/{{id}}/{{title}}/")
+  let xml = map.xml()
+  assert(xml.contains("<loc>https://example.org/</loc>"))
+  assert(xml.contains("<loc>https://example.org/notes/1/a%20%26%20b/</loc>"))
+  var news = feeds.feed("News & more", "https://example.org/", "what happened")
+  news.add(feeds.item("<one>", "https://example.org/1/", "first", 1796981400))
+  let rss = news.rss()
+  assert(rss.body.contains("News &amp; more") && rss.body.contains("&lt;one&gt;"))
+  assert(rss.body.contains("<pubDate>Fri, 11 Dec 2026 09:30:00 +0000</pubDate>"))
+  let atom = news.atom()
+  assert(atom.body.contains("<updated>2026-12-11T09:30:00Z</updated>"))
+}

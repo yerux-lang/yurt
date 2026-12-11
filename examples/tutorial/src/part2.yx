@@ -1,0 +1,86 @@
+import part1
+import yurt
+import yurt.accounts
+import yurt.auth
+import yurt.autoadmin
+import yurt.db
+import yurt.history
+import yurt.templates
+import std.http.server
+import std.time
+
+// a question and its choices, as the models.py of the Django tutorial
+fn polls_models() -> db.Migration {
+  var question = List<db.Field>.new()
+  question.push(db.text("text"))
+  question.push(db.integer("published").ordered_index())
+
+  var choice = List<db.Field>.new()
+  choice.push(db.reference("question", "question"))
+  choice.push(db.text("label"))
+  choice.push(db.integer("votes").with_default("0"))
+
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("question"), move question))
+  ops.push(db.Op.CreateModel(String.from("choice"), move choice))
+  return db.migration("polls_0001", move ops)
+}
+
+pub fn plan() -> List<db.Migration> {
+  var steps = List<db.Migration>.new()
+  steps.push(accounts.migration())
+  steps.push(polls_models())
+  steps.push(history.migration())
+  return move steps
+}
+
+/// Add a question with its choices, all or nothing.
+pub fn ask(database: view db.Database, text: view String, published: Int, labels: view List<String>) -> Result<Bool, String> {
+  return database.atomic(|tx| {
+    var question = List<(String, String)>.new()
+    question.push((String.from("text"), text.clone()))
+    question.push((String.from("published"), "{published}"))
+    let id = match tx.insert("question", question) {
+      Ok(found) => { found }
+      Err(_) => { return Err("invalid question") }
+    }
+    for i in 0..labels.len() {
+      var choice = List<(String, String)>.new()
+      choice.push((String.from("question"), "{id}"))
+      choice.push((String.from("label"), labels.at(i).clone()))
+      if tx.insert("choice", choice).is_err() { return Err("invalid choice") }
+    }
+    return Ok(true)
+  })
+}
+
+pub fn seed(database: view db.Database) -> Result<Bool, String> {
+  if database.count("question") > 0 { return Ok(false) }
+  var labels = List<String>.new()
+  labels.push(String.from("Not much"))
+  labels.push(String.from("The sky"))
+  return ask(database, "What's up?", time.unix_secs() - 60, labels)
+}
+
+pub fn admin_pages() -> autoadmin.Site {
+  var site = autoadmin.site("Polls administration")
+  var questions = List<String>.new()
+  questions.push(String.from("text"))
+  questions.push(String.from("published"))
+  site.register("question", move questions)
+  var choices = List<String>.new()
+  choices.push(String.from("question"))
+  choices.push(String.from("label"))
+  choices.push(String.from("votes"))
+  site.register("choice", move choices)
+  return move site
+}
+
+pub fn application(database: db.Database, secret: view String) -> Result<yurt.App<part1.State>, String> {
+  let sessions = auth.configure(secret, server.session_config())?
+  var router = yurt.router<part1.State>()
+  let _ = router.on("GET", "/", "polls:index", part1.index)?
+  var app = yurt.app(part1.State {}, move sessions, templates.registry(), move router)
+  app.install(move database, accounts.roles(), admin_pages())
+  return Ok(move app)
+}

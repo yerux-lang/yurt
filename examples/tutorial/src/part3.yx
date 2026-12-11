@@ -1,0 +1,100 @@
+import part1
+import part2
+import yurt
+import yurt.accounts
+import yurt.auth
+import yurt.db
+import yurt.templates
+import std.http.server
+import std.json
+import std.time
+
+/// The number captured from the address, 0 when there is none.
+pub fn id_of(context: view yurt.Context) -> Int {
+  let text = match context.route.param("id") {
+    Some(found) => { move found }
+    None => { return 0 }
+  }
+  var id = 0
+  if !text.parse_int(id) { return 0 }
+  return id
+}
+
+pub fn link_to(services: view yurt.Services, name: view String, id: Int) -> String {
+  var args = List<(String, String)>.new()
+  args.push((String.from("id"), "{id}"))
+  match services.urls.reverse(name, args) {
+    Ok(path) => { return move path }
+    Err(_) => { return String.from("/") }
+  }
+}
+
+/// The five newest questions.
+pub fn latest(database: view db.Database) -> List<db.Row> {
+  match database.query("question").order_by("-published").limit(5).all() {
+    Ok(rows) => { return rows.clone() }
+    Err(_) => { return List<db.Row>.new() }
+  }
+}
+
+pub fn question_list(services: view yurt.Services, rows: view List<db.Row>) -> server.Response {
+  var questions = List<json.Value>.new()
+  for i in 0..rows.len() {
+    var entry = json.record()
+    entry.put_str("text", rows.at(i).text("text"))
+    entry.put_str("url", link_to(services, "polls:detail", rows.at(i).id))
+    questions.push(entry.value())
+  }
+  var data = json.record()
+  data.put("questions", json.Value.Arr(move questions))
+  return templates.html(services.templates, "index.html", data.value())
+}
+
+fn index(_state: view part1.State, services: view yurt.Services, _context: view yurt.Context, _request: view server.Request) -> server.Response {
+  return question_list(services, latest(services.database))
+}
+
+pub fn choices_of(database: view db.Database, id: Int) -> List<json.Value> {
+  let rows = database.filter("choice", "question", "{id}")
+  var choices = List<json.Value>.new()
+  for i in 0..rows.len() {
+    var entry = json.record()
+    entry.put_int("id", rows.at(i).id)
+    entry.put_str("label", rows.at(i).text("label"))
+    entry.put_int("votes", rows.at(i).int("votes"))
+    choices.push(entry.value())
+  }
+  return move choices
+}
+
+fn detail(_state: view part1.State, services: view yurt.Services, context: view yurt.Context, _request: view server.Request) -> server.Response {
+  let id = id_of(context)
+  let question = match services.database.get("question", id) {
+    Some(found) => { move found }
+    None => { return server.text(404, "no such question") }
+  }
+  var data = json.record()
+  data.put_str("text", question.text("text"))
+  data.put("choices", json.Value.Arr(choices_of(services.database, id)))
+  return templates.html(services.templates, "detail.html", data.value())
+}
+
+pub fn pages() -> Result<templates.Templates, String> {
+  var pages = templates.registry()
+  let _ = templates.load(pages, "base.html", "templates/base.html")?
+  let _ = templates.load(pages, "index.html", "templates/index.html")?
+  let _ = templates.load(pages, "detail.html", "templates/detail.html")?
+  let _ = templates.load(pages, "vote.html", "templates/vote.html")?
+  let _ = templates.load(pages, "results.html", "templates/results.html")?
+  return Ok(move pages)
+}
+
+pub fn application(database: db.Database, secret: view String) -> Result<yurt.App<part1.State>, String> {
+  let sessions = auth.configure(secret, server.session_config())?
+  var router = yurt.router<part1.State>()
+  let _ = router.on("GET", "/", "polls:index", index)?
+  let _ = router.on("GET", "/<int:id>/", "polls:detail", detail)?
+  var app = yurt.app(part1.State {}, move sessions, pages()?, move router)
+  app.install(move database, accounts.roles(), part2.admin_pages())
+  return Ok(move app)
+}

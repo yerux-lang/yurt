@@ -1,0 +1,74 @@
+// RSS 2.0 and Atom feeds, as `django.contrib.syndication`.
+import std.http.server
+import std.time
+import template_engine as template
+
+/// `published` in seconds since 1970 (UTC), 0 when unknown. `link` is absolute.
+pub struct Item { title: String, link: String, summary: String, author: String, published: Int }
+
+pub fn item(title: view String, link: view String, summary: view String, published: Int) -> Item {
+  return Item { title: title.clone(), link: link.clone(), summary: summary.clone(), author: String.new(), published: published }
+}
+
+pub struct Feed { title: String, link: String, description: String, items: List<Item> }
+
+pub fn feed(title: view String, link: view String, description: view String) -> Feed {
+  return Feed { title: title.clone(), link: link.clone(), description: description.clone(), items: List<Item>.new() }
+}
+
+fn two(value: Int) -> String {
+  if value < 10 { return "0{value}" }
+  return "{value}"
+}
+
+// "Fri, 11 Dec 2026 09:30:00 +0000", as RSS wants dates
+fn rfc822(seconds: Int) -> String {
+  let at = time.utc_from_unix(seconds)
+  let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+  let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  return "{days[at.weekday - 1]}, {two(at.day)} {months[at.month - 1]} {at.year} {two(at.hour)}:{two(at.minute)}:{two(at.second)} +0000"
+}
+
+fn iso(seconds: Int) -> String {
+  let at = time.utc_from_unix(seconds)
+  return time.format_iso(at)
+}
+
+// when the newest item was published
+fn newest(items: view List<Item>) -> Int {
+  var latest = 0
+  for i in 0..items.len() {
+    if items.at(i).published > latest { latest = items.at(i).published }
+  }
+  return latest
+}
+
+impl Feed {
+  fn add(mut self, entry: Item) { self.items.push(move entry) }
+
+  fn rss(view self) -> server.Response {
+    var out = String.from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel>")
+    out.push_str("<title>{template.escape(self.title)}</title><link>{template.escape(self.link)}</link><description>{template.escape(self.description)}</description>")
+    for i in 0..self.items.len() {
+      let entry = self.items.at(i)
+      out.push_str("\n<item><title>{template.escape(entry.title)}</title><link>{template.escape(entry.link)}</link><guid>{template.escape(entry.link)}</guid><description>{template.escape(entry.summary)}</description>")
+      if entry.published > 0 { out.push_str("<pubDate>{rfc822(entry.published)}</pubDate>") }
+      out.push_str("</item>")
+    }
+    out.push_str("\n</channel></rss>\n")
+    return server.response(200, "application/rss+xml; charset=utf-8", out)
+  }
+
+  fn atom(view self) -> server.Response {
+    var out = String.from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">")
+    out.push_str("<title>{template.escape(self.title)}</title><subtitle>{template.escape(self.description)}</subtitle>")
+    out.push_str("<link href=\"{template.escape(self.link)}\"/><id>{template.escape(self.link)}</id><updated>{iso(newest(self.items))}</updated>")
+    for i in 0..self.items.len() {
+      let entry = self.items.at(i)
+      let author = if entry.author.is_empty() { self.title.clone() } else { entry.author.clone() }
+      out.push_str("\n<entry><title>{template.escape(entry.title)}</title><link href=\"{template.escape(entry.link)}\"/><id>{template.escape(entry.link)}</id><updated>{iso(entry.published)}</updated><author><name>{template.escape(author)}</name></author><summary>{template.escape(entry.summary)}</summary></entry>")
+    }
+    out.push_str("\n</feed>\n")
+    return server.response(200, "application/atom+xml; charset=utf-8", out)
+  }
+}

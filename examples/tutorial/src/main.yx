@@ -1,0 +1,58 @@
+import part2
+import part7
+import yurt
+import yurt.db
+import yurt.manage
+import yurt.testing
+import std.env
+
+fn main() { env.exit(run()) }
+
+fn run() -> Int {
+  let args = env.args()
+  if args.len() == 1 { return demonstrate() }
+  let database = match db.open("polls.db") {
+    Ok(found) => { move found }
+    Err(problem) => { print(problem); return 1 }
+  }
+  // `serve PORT` runs the site; anything else is a management command
+  if args.len() == 3 && args.at(1).eq("serve") {
+    var port = 0
+    if !args.at(2).parse_int(port) { print("bad port"); return 2 }
+    let secret = match env.get("POLLS_SESSION_KEY") {
+      Some(found) => { move found }
+      None => { print("set POLLS_SESSION_KEY to a secret of at least 32 bytes"); return 2 }
+    }
+    match database.migrate(part7.plan()) {
+      Ok(_) => {}
+      Err(problem) => { print(problem); return 1 }
+    }
+    let _ = part2.seed(database)
+    match part7.application(move database, secret) {
+      Ok(site) => { return yurt.serve(move site, port) }
+      Err(problem) => { print(problem); return 1 }
+    }
+  }
+  var command = List<String>.new()
+  for i in 1..args.len() { command.push(args.at(i).clone()) }
+  return manage.run(database, part7.plan(), command)
+}
+
+// without arguments: one request on a database in memory
+fn demonstrate() -> Int {
+  let database = db.memory()
+  if database.migrate(part7.plan()).is_err() || part2.seed(database).is_err() { return 1 }
+  let site = match part7.application(move database, "only for a request made in process, not a secret") {
+    Ok(found) => { move found }
+    Err(problem) => { print(problem); return 1 }
+  }
+  var client = testing.client(move site)
+  match client.get("/") {
+    Ok(answer) => {
+      print(answer.body)
+      if answer.status != 200 { return 1 }
+    }
+    Err(problem) => { print(problem); return 1 }
+  }
+  return 0
+}

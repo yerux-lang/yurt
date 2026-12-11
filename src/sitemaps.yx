@@ -1,0 +1,55 @@
+// A sitemap.xml, as `django.contrib.sitemaps`.
+import std.http.server
+import std.time
+import db
+import template_engine as template
+
+pub struct Sitemap { base: String, entries: List<String> }
+
+/// `base` is the site's address, as "https://example.org".
+pub fn sitemap(base: view String) -> Sitemap {
+  var root = base.clone()
+  if root.ends_with("/") { root = root.slice(0, root.len() - 1) }
+  return Sitemap { base: move root, entries: List<String>.new() }
+}
+
+impl Sitemap {
+  fn add(mut self, path: view String) { self.add_full(path, "", "", "") }
+
+  /// `lastmod` as "2026-01-31", `changefreq` as "daily", `priority` as "0.8"; "" leaves one out.
+  fn add_full(mut self, path: view String, lastmod: view String, changefreq: view String, priority: view String) {
+    var entry = String.from("<url><loc>{template.escape(self.base)}{template.escape(path)}</loc>")
+    if !lastmod.is_empty() { entry.push_str("<lastmod>{template.escape(lastmod)}</lastmod>") }
+    if !changefreq.is_empty() { entry.push_str("<changefreq>{template.escape(changefreq)}</changefreq>") }
+    if !priority.is_empty() { entry.push_str("<priority>{template.escape(priority)}</priority>") }
+    entry.push_str("</url>")
+    self.entries.push(move entry)
+  }
+
+  /// One address per row: `pattern` is a path with "{{id}}" or "{{<field>}}" in it, as "/notes/{{id}}/".
+  fn add_model(mut self, database: view db.Database, model: view String, pattern: view String) {
+    let rows = database.all(model)
+    for i in 0..rows.len() {
+      var path = pattern.replace("{{id}}", "{rows.at(i).id}")
+      for f in 0..rows.at(i).names.len() {
+        let slot = "{{{rows.at(i).names.at(f)}}}"
+        if path.contains(slot) { path = path.replace(slot, template.quote(rows.at(i).values.at(f))) }
+      }
+      self.add(path)
+    }
+  }
+
+  /// The XML; a sitemap holds at most 50000 addresses, the rest is left out.
+  fn xml(view self) -> String {
+    var out = String.from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+    for i in 0..self.entries.len() {
+      if i >= 50000 { break }
+      out.push_str(self.entries.at(i))
+      out.push_str("\n")
+    }
+    out.push_str("</urlset>\n")
+    return move out
+  }
+
+  fn response(view self) -> server.Response { return server.response(200, "application/xml; charset=utf-8", self.xml()) }
+}

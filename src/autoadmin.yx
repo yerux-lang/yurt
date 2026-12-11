@@ -2,10 +2,13 @@
 // guarded by the permissions "<model>.view", ".add", ".change" and ".delete".
 import std.http.server
 import std.sort
+import std.time
 import std.validation
 import auth
 import db
 import forms
+import history
+import portability
 import template_engine as template
 
 pub struct ModelAdmin { model: String, columns: List<String>, filters: List<String> }
@@ -202,6 +205,7 @@ fn index_page(site: view Site, database: view db.Database, user: view auth.User,
     let data = chart_data(database, chart)
     if !data.is_empty() { body.push_str(bars(chart.title, data)) }
   }
+  if history.enabled(database) { body.push_str("<p><a href=\"/admin/log/\">Recent changes</a></p>") }
   return layout(site, 200, "Administration", user, token, body)
 }
 
@@ -373,6 +377,9 @@ fn list_page(site: view Site, entry: view ModelAdmin, database: view db.Database
 
   var body = problem.clone()
   if may(user, "{entry.model}.add") { body.push_str("<p><a href=\"/admin/{entry.model}/add/\">Add</a></p>") }
+  body.push_str("<p>Export <a href=\"/admin/{entry.model}/export/?format=csv\">CSV</a> <a href=\"/admin/{entry.model}/export/?format=json\">JSON</a>")
+  if may(user, "{entry.model}.add") { body.push_str(" | <a href=\"/admin/{entry.model}/import/\">Import</a>") }
+  body.push_str("</p>")
   body.push_str("<form method=\"get\"><input type=\"search\" name=\"q\" value=\"{template.escape(query)}\">")
   for i in 0..chosen.len() {
     body.push_str("<input type=\"hidden\" name=\"f_{template.escape(chosen.at(i).0)}\" value=\"{template.escape(chosen.at(i).1)}\">")
@@ -490,8 +497,10 @@ fn bulk(site: view Site, entry: view ModelAdmin, database: view db.Database, ses
       if tx.get(entry.model, ids.at(i)).is_none() { continue }
       if deleting {
         let _ = tx.delete(entry.model, ids.at(i))?
+        let _ = history.record(tx, user.name, entry.model, ids.at(i), "deleted", "")?
       } else {
         let _ = call_run(site.actions.at(chosen).run.get(), tx, ids.at(i))?
+        let _ = history.record(tx, user.name, entry.model, ids.at(i), "action", action)?
       }
     }
     return Ok(true)
@@ -543,6 +552,8 @@ fn form_page(site: view Site, entry: view ModelAdmin, database: view db.Database
     body.push_str("</fieldset>")
   }
   body.push_str("<button>Save</button></form>")
+  let editing = forms.value(values, "id")
+  if !editing.is_empty() && history.enabled(database) { body.push_str("<p><a href=\"/admin/{entry.model}/{template.escape(editing)}/history/\">History</a></p>") }
   return layout(site, status, title, user, token, body)
 }
 
@@ -600,6 +611,7 @@ fn edit(site: view Site, entry: view ModelAdmin, database: view db.Database, ses
     sent_links.push(present)
   }
   if !validation.is_empty(errors) { return form_page(site, entry, database, user, token, 422, title, data, errors) }
+  let before = database.get(entry.model, id)
   var saved: Result<Int, validation.Errors> = Ok(0)
   if id == 0 { saved = database.insert(entry.model, data) } else { saved = database.update(entry.model, id, data) }
   match saved {
@@ -610,6 +622,24 @@ fn edit(site: view Site, entry: view ModelAdmin, database: view db.Database, ses
           Ok(_) => {}
           Err(why) => { return server.text(409, "saved, but not its {relations.at(i).0}: {why}") }
         }
+      }
+      match database.get(entry.model, row) {
+        Some(after) => {
+          var action = "added"
+          var note = row_label(database.fields(entry.model), after)
+          match before {
+            Some(old) => {
+              action = "changed"
+              note = history.changes(database.fields(entry.model), old, after)
+              for i in 0..relations.len() {
+                if sent_links.at(i) { note.push_str("\n{relations.at(i).0} saved") }
+              }
+            }
+            None => {}
+          }
+          let _ = history.record(database, user.name, entry.model, row, action, note)
+        }
+        None => {}
       }
       return see_other("/admin/{entry.model}/")
     }
@@ -633,7 +663,10 @@ fn remove(site: view Site, entry: view ModelAdmin, database: view db.Database, s
       Err(answer) => { return move answer }
     }
     match database.delete(entry.model, id) {
-      Ok(_) => { return see_other("/admin/{entry.model}/") }
+      Ok(_) => {
+        let _ = history.record(database, user.name, entry.model, id, "deleted", name)
+        return see_other("/admin/{entry.model}/")
+      }
       Err(why) => {
         status = 409
         problem = "<p class=\"errors\">Cannot delete: {template.escape(why)}</p>"
@@ -644,6 +677,118 @@ fn remove(site: view Site, entry: view ModelAdmin, database: view db.Database, s
   body.push_str("<p>This removes the row for good.</p><form method=\"post\">")
   body.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{token}\"><button>Delete</button> <a href=\"/admin/{entry.model}/\">Cancel</a></form>")
   return layout(site, status, title, user, token, body)
+}
+
+fn two(value: Int) -> String {
+  if value < 10 { return "0{value}" }
+  return "{value}"
+}
+
+fn when(seconds: Int) -> String {
+  let at = time.utc_from_unix(seconds)
+  return "{at.year}-{two(at.month)}-{two(at.day)} {two(at.hour)}:{two(at.minute)} UTC"
+}
+
+// the log entries as a table, those of models the user may view
+fn log_table(user: view auth.User, entries: view List<db.Row>) -> String {
+  var out = String.from("<table><thead><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead><tbody>")
+  for i in 0..entries.len() {
+    let entry = entries.at(i)
+    let model = entry.text("model")
+    if !may_access_model(user, model) || !may(user, "{model}.view") { continue }
+    let note = template.escape(entry.text("note")).replace("\n", "<br>")
+    out.push_str("<tr><td>{when(entry.int("at"))}</td><td>{template.escape(entry.text("user"))}</td><td>{template.escape(entry.text("action"))} {template.escape(model)} {entry.int("row_id")}</td><td>{note}</td></tr>")
+  }
+  out.push_str("</tbody></table>")
+  return move out
+}
+
+fn export(entry: view ModelAdmin, database: view db.Database, request: view server.Request) -> server.Response {
+  let wanted = server.query_param(request, "format").unwrap_or(String.from("csv"))
+  var answer = server.empty(200)
+  if wanted.eq("csv") {
+    answer = server.response(200, "text/csv; charset=utf-8", portability.export_csv(database, entry.model))
+  } else if wanted.eq("json") {
+    answer = server.response(200, "application/json", portability.export_json(database, entry.model))
+  } else { return server.text(400, "format is csv or json") }
+  server.add_header(answer, "Content-Disposition", "attachment; filename=\"{entry.model}.{wanted}\"")
+  return move answer
+}
+
+fn import_page(site: view Site, entry: view ModelAdmin, user: view auth.User, token: view String, status: Int, problem: view String) -> server.Response {
+  var body = problem.clone()
+  body.push_str("<p>A CSV file whose first line names the fields, or a JSON array of objects. A row whose <code>id</code> exists is changed, any other is added. Nothing is saved unless every row is valid.</p>")
+  body.push_str("<form method=\"post\" enctype=\"multipart/form-data\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">")
+  body.push_str("<p><label>Format <select name=\"format\"><option>csv</option><option>json</option></select></label></p>")
+  body.push_str("<p><label>File <input type=\"file\" name=\"file\"></label></p><p><label>or text <textarea name=\"data\" rows=\"8\" cols=\"60\"></textarea></label></p>")
+  body.push_str("<button>Import</button></form>")
+  return layout(site, status, "Import {forms.label(entry.model)}", user, token, body)
+}
+
+fn refuse_import(site: view Site, entry: view ModelAdmin, user: view auth.User, token: view String, why: view String) -> server.Response {
+  return import_page(site, entry, user, token, 422, "<p class=\"errors\">Nothing was imported: {template.escape(why)}</p>")
+}
+
+fn import_rows(site: view Site, entry: view ModelAdmin, database: view db.Database, sessions: view auth.Auth, user: view auth.User, token: view String, request: view server.Request) -> server.Response {
+  if !may(user, "{entry.model}.add") { return server.text(403, "permission {entry.model}.add required") }
+  if !request.method.eq("POST") { return import_page(site, entry, user, token, 200, "") }
+  let sent = match forms.secure_upload(request, sessions) {
+    Ok(value) => { move value }
+    Err(answer) => { return move answer }
+  }
+  var source = forms.value(sent.fields, "data")
+  if !sent.files.is_empty() && !sent.files.at(0).data.is_empty() { source = sent.files.at(0).data.clone() }
+  let parsed = if forms.value(sent.fields, "format").eq("json") { portability.parse_json(source) } else { portability.parse_csv(source) }
+  let records = match move parsed {
+    Ok(read) => { move read }
+    Err(why) => { return refuse_import(site, entry, user, token, why) }
+  }
+  if records.is_empty() { return refuse_import(site, entry, user, token, "no rows") }
+  if records.len() > 5000 { return refuse_import(site, entry, user, token, "more than 5000 rows") }
+  let fields = database.fields(entry.model)
+  let changes_allowed = may(user, "{entry.model}.change")
+  let outcome = database.atomic(|tx| {
+    for r in 0..records.len() {
+      var id = 0
+      var values = List<(String, String)>.new()
+      for i in 0..records.at(r).len() {
+        let name = records.at(r).at(i).0.clone()
+        if name.eq("id") {
+          let written = records.at(r).at(i).1.clone()
+          if !written.is_empty() && !written.parse_int(id) { return Err("row {r + 1}: id is not a number") }
+          continue
+        }
+        if find_field(fields, name) < 0 { return Err("row {r + 1}: unknown field '{name}'") }
+        values.push((move name, records.at(r).at(i).1.clone()))
+      }
+      let before = tx.get(entry.model, id)
+      let existing = before.is_some()
+      if existing && !changes_allowed { return Err("row {r + 1}: permission {entry.model}.change required to change row {id}") }
+      let saved = if existing { tx.update(entry.model, id, values) } else { tx.insert(entry.model, values) }
+      match saved {
+        Ok(at) => {
+          match tx.get(entry.model, at) {
+            Some(after) => {
+              match before {
+                Some(old) => {
+                  let note = history.changes(fields, old, after)
+                  if !note.is_empty() { let _ = history.record(tx, user.name, entry.model, at, "changed", note)? }
+                }
+                None => { let _ = history.record(tx, user.name, entry.model, at, "added", "imported")? }
+              }
+            }
+            None => {}
+          }
+        }
+        Err(problems) => { return Err("row {r + 1}: {validation.display(problems)}") }
+      }
+    }
+    return Ok(true)
+  })
+  match outcome {
+    Ok(_) => { return see_other("/admin/{entry.model}/") }
+    Err(why) => { return refuse_import(site, entry, user, token, why) }
+  }
 }
 
 /// Serve a path under /admin/. A visitor who is not signed in is sent to the login page.
@@ -665,6 +810,9 @@ pub fn handle(site: view Site, database: view db.Database, sessions: view auth.A
   for i in 0..site.models.len() {
     if site.models.at(i).model.eq(parts.at(0)) { found = i }
   }
+  if found < 0 && parts.len() == 1 && parts.at(0).eq("log") && history.enabled(database) {
+    return layout(site, 200, "Recent changes", user, token, log_table(user, history.entries(database, "", 0, 100)))
+  }
   if found < 0 { return server.text(404, "no such model") }
   let entry = site.models.at(found)
   // Editing account rows or their groups can change any account's effective permissions.
@@ -676,6 +824,13 @@ pub fn handle(site: view Site, database: view db.Database, sessions: view auth.A
     if request.method.eq("POST") { return bulk(site, entry, database, sessions, user, token, request) }
     return list_page(site, entry, database, user, token, request, 200, "")
   }
+  if parts.len() == 2 && parts.at(1).eq("export") {
+    if !may(user, "{entry.model}.view") { return server.text(403, "permission {entry.model}.view required") }
+    return export(entry, database, request)
+  }
+  if parts.len() == 2 && parts.at(1).eq("import") {
+    return import_rows(site, entry, database, sessions, user, token, request)
+  }
   if parts.len() == 2 && parts.at(1).eq("add") {
     return edit(site, entry, database, sessions, user, token, request, 0)
   }
@@ -685,6 +840,10 @@ pub fn handle(site: view Site, database: view db.Database, sessions: view auth.A
   if parts.len() == 2 { return edit(site, entry, database, sessions, user, token, request, id) }
   if parts.len() == 3 && parts.at(2).eq("delete") {
     return remove(site, entry, database, sessions, user, token, request, id)
+  }
+  if parts.len() == 3 && parts.at(2).eq("history") {
+    if !may(user, "{entry.model}.view") { return server.text(403, "permission {entry.model}.view required") }
+    return layout(site, 200, "History of {forms.label(entry.model)} {id}", user, token, log_table(user, history.entries(database, entry.model, id, 200)))
   }
   return server.text(404, "no such page")
 }

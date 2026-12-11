@@ -1,0 +1,8 @@
+{% extends 'base.html' %}
+{% block content %}
+<h1>{{ text }}</h1>
+<ul>
+{% for choice in choices %}<li>{{ choice.label }}: {{ choice.votes }}</li>{% endfor %}
+</ul>
+<p><a href="{{ again }}">Vote again?</a></p>
+{% endblock %}

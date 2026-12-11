@@ -7,6 +7,7 @@ import std.time
 import std.validation
 import std.base64
 import std.sort
+import filelock
 import wal
 
 pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password }
@@ -237,6 +238,13 @@ struct Core {
   /// the private copy of a transaction: changes are kept in `journal` for its commit
   recording: Bool,
   journal: Locked<List<String>>,
+  /// held while the database is open: alone by `open`, with others by `open_shared`
+  owner: Option<filelock.FileLock>,
+  /// of a database shared between processes: locked for each change, and counting the snapshots
+  gate: Option<filelock.FileLock>,
+  seen_epoch: Atomic<Int>,
+  /// bytes of the log that are in `state`
+  seen_wal: Atomic<Int>,
 }
 
 /// A handle to the database; `handle()` gives another one to the same data.
@@ -266,6 +274,10 @@ pub fn migration(name: view String, ops: List<Op>) -> Migration {
 // ---- opening ----
 
 fn core(state: State, path: view String, rounds: Int) -> Database {
+  return core_locked(move state, path, rounds, None, None)
+}
+
+fn core_locked(state: State, path: view String, rounds: Int, owner: Option<filelock.FileLock>, gate: Option<filelock.FileLock>) -> Database {
   return Database {
     core: Shared.new(Core {
       state: Locked.new(move state),
@@ -279,6 +291,10 @@ fn core(state: State, path: view String, rounds: Int) -> Database {
       durable: Atomic<Bool>.new(true),
       recording: false,
       journal: Locked.new(List<String>.new()),
+      owner: move owner,
+      gate: move gate,
+      seen_epoch: Atomic<Int>.new(-1),
+      seen_wal: Atomic<Int>.new(0),
     })
   }
 }
@@ -298,6 +314,10 @@ fn draft_of(state: State, rounds: Int) -> Database {
       durable: Atomic<Bool>.new(false),
       recording: true,
       journal: Locked.new(List<String>.new()),
+      owner: None,
+      gate: None,
+      seen_epoch: Atomic<Int>.new(-1),
+      seen_wal: Atomic<Int>.new(0),
     })
   }
 }
@@ -314,22 +334,54 @@ pub fn test_database() -> Database { return core(empty_state(), "", 1000) }
 /// transaction, is one checksummed record, flushed to the device before the call returns, so a crash or a power
 /// cut leaves the database with every acknowledged commit and no half of one. The log is folded into a new
 /// snapshot when it has more changes than the compaction limit and than the database has rows. Files written by
-/// Yurt 0.6 (`<path>.log`) are read and converted. One process at a time may use the files.
+/// Yurt 0.6 (`<path>.log`) are read and converted. The process has the files to itself (`<path>.owner` is
+/// locked): a second `open` fails. For several processes use `open_shared`.
 pub fn open(path: view String) -> Result<Database, String> {
   if path.is_empty() { return Err("the database needs a path") }
-  let journal = "{path}.wal"
-  let legacy = "{path}.log"
+  let owner = filelock.open("{path}.owner")?
+  if !owner.write_lock(0) { return Err("{path} is in use by another process (see db.open_shared)") }
   // a snapshot that was being written when the program stopped
   let _ = fs.remove_file("{path}.tmp")
+  var found = load(path)?
+  if found.torn { let _ = wal.truncate("{path}.wal", found.good)? }
+  let replayed = found.replayed
+  let rewrite_now = found.old || found.stale
+  let database = core_locked(found.state.clone(), path, 600000, Some(move owner), None)
+  database.core.get().logged.store(replayed)
+  if rewrite_now { let _ = database.compact()? }
+  return Ok(move database)
+}
+
+/// `open` for several processes on the same files, such as servers behind one proxy and a command run beside
+/// them: each change is made under a file lock on `<path>.lock`, after reading what the others wrote, and reads
+/// pick up the commits of others. One value per process, shared through `handle()`. A read-then-write that must
+/// not be interleaved belongs in `atomic`. Linux, on a local file system.
+pub fn open_shared(path: view String) -> Result<Database, String> {
+  if path.is_empty() { return Err("the database needs a path") }
+  let owner = filelock.open("{path}.owner")?
+  if !owner.read_lock(0) { return Err("{path} is opened by another process for itself alone") }
+  let gate = filelock.open("{path}.lock")?
+  let database = core_locked(empty_state(), path, 600000, Some(move owner), Some(move gate))
+  // loads, and converts or repairs what needs it, under the lock
+  let _ = database.compact_if_old()?
+  return Ok(move database)
+}
+
+struct Loaded { state: State, replayed: Int, good: Int, torn: Bool, stale: Bool, old: Bool }
+
+// the snapshot and the log as they are on disk; nothing is changed
+fn load(path: view String) -> Result<Loaded, String> {
+  let journal = "{path}.wal"
+  let legacy = "{path}.log"
   if !fs.exists(path) {
     if fs.exists(journal) && fs.file_size(journal).unwrap_or(0) > 0 { return Err("{journal} has changes but {path} is missing") }
-    return Ok(core(empty_state(), path, 600000))
+    return Ok(Loaded { state: empty_state(), replayed: 0, good: 0, torn: false, stale: false, old: false })
   }
   let content = wal.unseal(wal.read(path)?)?
   var state = decode(content)?
-  var old_format = false
+  var old = false
   if fs.exists(legacy) {
-    old_format = true
+    old = true
     let text = wal.read(legacy)?
     let lines = text.split("\n")
     for i in 0..lines.len() {
@@ -341,6 +393,8 @@ pub fn open(path: view String) -> Result<Database, String> {
   }
   var replayed = 0
   var stale = false
+  var good = 0
+  var torn = false
   if fs.exists(journal) {
     let found = wal.scan(wal.read(journal)?)?
     for i in 0..found.records.len() {
@@ -350,12 +404,90 @@ pub fn open(path: view String) -> Result<Database, String> {
       if record.generation > state.generation { return Err("{journal} is newer than {path}: the snapshot is not the one it follows") }
       replayed = replayed + replay_record(state, record.payload)?
     }
-    if found.torn { let _ = wal.truncate(journal, found.good)? }
+    good = found.good
+    torn = found.torn
   }
-  let database = core(move state, path, 600000)
-  database.core.get().logged.store(replayed)
-  if old_format || stale { let _ = database.compact()? }
-  return Ok(move database)
+  return Ok(Loaded { state: move state, replayed: replayed, good: good, torn: torn, stale: stale, old: old })
+}
+
+// ---- sharing between processes ----
+
+fn log_size(path: view String) -> Int { return fs.file_size("{path}.wal").unwrap_or(0) }
+
+// whether another process has written since `state` was read
+fn behind(core: view Shared<Core>) -> Bool {
+  match core.get().gate {
+    Some(gate) => { return gate.counter() != core.get().seen_epoch.load() || log_size(core.get().path) != core.get().seen_wal.load() }
+    None => { return false }
+  }
+}
+
+// Bring `state` up to date. The caller holds the gate (`alone` when for writing) and the `writing` flag.
+fn refresh(core: view Shared<Core>, alone: Bool) -> Result<Bool, String> {
+  var epoch = 0
+  match core.get().gate {
+    Some(gate) => { epoch = gate.counter() }
+    None => { return Ok(true) }
+  }
+  let path = core.get().path.clone()
+  let seen = core.get().seen_wal.load()
+  let size = log_size(path)
+  if epoch == core.get().seen_epoch.load() && size == seen { return Ok(true) }
+  if epoch == core.get().seen_epoch.load() && size > seen {
+    // only records were added
+    let found = wal.scan(wal.read_from("{path}.wal", seen)?)?
+    let applied = core.get().state.with(|state| {
+      var count = 0
+      for i in 0..found.records.len() {
+        let record = found.records.at(i)
+        if record.generation != state.generation { return -1 }
+        match replay_record(state, record.payload) {
+          Ok(more) => { count = count + more }
+          Err(_) => { return -1 }
+        }
+      }
+      return count
+    })
+    if applied >= 0 {
+      let _ = core.get().logged.add(applied)
+      core.get().seen_wal.store(seen + found.good)
+      if found.torn && alone { let _ = wal.truncate("{path}.wal", seen + found.good)? }
+      return Ok(true)
+    }
+  }
+  var loaded = load(path)?
+  if loaded.torn && alone { let _ = wal.truncate("{path}.wal", loaded.good)? }
+  let replayed = loaded.replayed
+  let good = loaded.good
+  core.get().state.with(|state| {
+    state.models = loaded.state.models.clone()
+    state.applied = loaded.state.applied.clone()
+    state.generation = loaded.state.generation
+    return 0
+  })
+  core.get().logged.store(replayed)
+  core.get().seen_epoch.store(epoch)
+  core.get().seen_wal.store(good)
+  return Ok(true)
+}
+
+// Before a read: pick up the commits of other processes. When a writer of this process is at work it has done so
+// itself.
+fn catch_up(core: view Shared<Core>) {
+  if !behind(core) { return }
+  if !core.get().writing.compare_swap(false, true) { return }
+  defer core.get().writing.store(false)
+  match core.get().gate {
+    Some(gate) => {
+      if !gate.read_lock(5000) { return }
+      match refresh(core, false) {
+        Ok(_) => {}
+        Err(problem) => { print("yurt.db: {problem}") }
+      }
+      gate.release()
+    }
+    None => {}
+  }
 }
 
 // the changes of one commit, a JSON list; how many there were
@@ -922,10 +1054,36 @@ fn enter(core: view Shared<Core>) -> Bool {
     if time.monotonic_ns() - started >= 5000000000 { return false }
     time.sleep_ms(1)
   }
+  match core.get().gate {
+    Some(gate) => {
+      var ready = gate.write_lock(5000)
+      if ready {
+        match refresh(core, true) {
+          Ok(_) => {}
+          Err(problem) => {
+            print("yurt.db: {problem}")
+            gate.release()
+            ready = false
+          }
+        }
+      }
+      if !ready {
+        core.get().writing.store(false)
+        return false
+      }
+    }
+    None => {}
+  }
   return true
 }
 
-fn leave(core: view Shared<Core>) { core.get().writing.store(false) }
+fn leave(core: view Shared<Core>) {
+  match core.get().gate {
+    Some(gate) => { gate.release() }
+    None => {}
+  }
+  core.get().writing.store(false)
+}
 
 fn snapshot(core: view Shared<Core>) -> State {
   return core.get().state.with(|state| state.clone())
@@ -935,6 +1093,16 @@ fn snapshot(core: view Shared<Core>) -> State {
 // crash between the two be ignored.
 fn publish(core: view Shared<Core>, next: mut State) -> Result<Bool, String> {
   next.generation = core.get().state.with(|state| state.generation) + 1
+  // told before the files change: after a crash in between, the others only read them again for nothing
+  match core.get().gate {
+    Some(gate) => {
+      let epoch = gate.counter() + 1
+      let _ = gate.set_counter(epoch)?
+      core.get().seen_epoch.store(epoch)
+      core.get().seen_wal.store(0)
+    }
+    None => {}
+  }
   let _ = store(core.get().path, next)?
   if !core.get().path.is_empty() {
     // if a crash keeps them, their generation says they are old
@@ -1035,6 +1203,7 @@ fn append(core: view Shared<Core>, lines: view List<String>) -> Result<Bool, Str
     Err(problem) => { core.get().torn.store(true); return Err(problem.clone()) }
   }
   let _ = core.get().logged.add(lines.len())
+  if core.get().gate.is_some() { core.get().seen_wal.store(log_size(core.get().path)) }
   return Ok(true)
 }
 
@@ -1127,6 +1296,7 @@ impl Database {
 
   /// The whole database as JSON, password hashes included.
   fn dump(view self) -> String {
+    catch_up(self.core)
     let state = snapshot(self.core)
     return encode(state)
   }
@@ -1204,6 +1374,7 @@ impl Database {
 
   /// The many-to-many relations, as (owner, name, target).
   fn relations(view self) -> List<(String, String, String)> {
+    catch_up(self.core)
     return self.core.get().state.with(|state| {
       var out = List<(String, String, String)>.new()
       for i in 0..state.models.len() {
@@ -1218,11 +1389,13 @@ impl Database {
 
   /// Names of the applied migrations, oldest first.
   fn applied(view self) -> List<String> {
+    catch_up(self.core)
     return self.core.get().state.with(|state| state.applied.clone())
   }
 
   /// Names of the models.
   fn models(view self) -> List<String> {
+    catch_up(self.core)
     return self.core.get().state.with(|state| {
       var names = List<String>.new()
       for i in 0..state.models.len() { names.push(state.models.at(i).name.clone()) }
@@ -1232,6 +1405,7 @@ impl Database {
 
   /// The fields of a model, empty when there is no such model.
   fn fields(view self, model: view String) -> List<Field> {
+    catch_up(self.core)
     return self.core.get().state.with(|state| {
       let at = model_index(state, model)
       if at < 0 { return List<Field>.new() }
@@ -1240,6 +1414,7 @@ impl Database {
   }
 
   fn all(view self, model: view String) -> List<Row> {
+    catch_up(self.core)
     return self.core.get().state.with(|state| {
       var rows = List<Row>.new()
       let at = model_index(state, model)
@@ -1251,6 +1426,7 @@ impl Database {
   }
 
   fn get(view self, model: view String, id: Int) -> Option<Row> {
+    catch_up(self.core)
     return self.core.get().state.with(|state| {
       let at = model_index(state, model)
       if at < 0 { return Option<Row>.None }
@@ -1262,6 +1438,7 @@ impl Database {
 
   /// The rows whose `field` is exactly `value`.
   fn filter(view self, model: view String, field_name: view String, value: view String) -> List<Row> {
+    catch_up(self.core)
     return self.core.get().state.with(|state| {
       var rows = List<Row>.new()
       let at = model_index(state, model)
@@ -1289,6 +1466,7 @@ impl Database {
   }
 
   fn count(view self, model: view String) -> Int {
+    catch_up(self.core)
     return self.core.get().state.with(|state| {
       let at = model_index(state, model)
       if at < 0 { return 0 }
@@ -1321,6 +1499,22 @@ impl Database {
   }
 
   /// Fold the log into the snapshot now.
+  // `open_shared`: read the files under the lock, and rewrite those of an old format
+  fn compact_if_old(view self) -> Result<Bool, String> {
+    match self.core.get().gate {
+      Some(gate) => {
+        if !gate.write_lock(5000) { return Err("the database is busy") }
+        defer gate.release()
+        let _ = fs.remove_file("{self.core.get().path}.tmp")
+        let found = load(self.core.get().path)?
+        let _ = refresh(self.core, true)?
+        if found.old || found.stale { let _ = rewrite(self.core)? }
+      }
+      None => {}
+    }
+    return Ok(true)
+  }
+
   fn compact(view self) -> Result<Bool, String> {
     if !enter(self.core) { return Err("the database is busy") }
     defer leave(self.core)
@@ -1685,6 +1879,7 @@ impl Query {
   }
 
   fn all(view self) -> Result<List<Row>, String> {
+    catch_up(self.database.core)
     let found = self.database.core.get().state.with(|state| run_query(state, self))?
     var rows = List<Row>.new()
     for i in 0..found.len() { rows.push(found.at(i).row.clone()) }
@@ -1702,6 +1897,7 @@ impl Query {
     next.most = size + 1
     next.skip = 0
     let database = next.database.handle()
+    catch_up(database.core)
     let found = database.core.get().state.with(|state| run_query(state, next))?
     var page = CursorPage { rows: List<Row>.new(), next: String.new() }
     for i in 0..found.len() {

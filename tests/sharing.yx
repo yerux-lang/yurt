@@ -1,0 +1,78 @@
+// Several openers of the same files, as several processes would be: flock locks belong to each open file.
+import db
+import jobs
+import std.fs
+
+fn plan() -> List<db.Migration> {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("title").distinct())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("note"), move fields))
+  var plan = List<db.Migration>.new()
+  plan.push(db.migration("notes_0001", move ops))
+  plan.push(jobs.migration())
+  return move plan
+}
+
+fn clean(path: view String) {
+  let endings = ["", ".wal", ".lock", ".owner", ".tmp", ".log"]
+  for i in 0..endings.len() { let _ = fs.remove_file("{path}{endings[i]}") }
+}
+
+fn titled(title: view String) -> List<(String, String)> {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("title"), title.clone()))
+  return move pairs
+}
+
+test "two shared openers see each other's commits, ids and unique values" {
+  let path = "/tmp/yurt-shared-test.db"
+  clean(path)
+  let first = db.open_shared(path).unwrap()
+  let second = db.open_shared(path).unwrap()
+  assert_eq(first.migrate(plan()).unwrap(), 2)
+  assert_eq(second.migrate(plan()).unwrap(), 0)
+  assert_eq(first.insert("note", titled("one")).unwrap(), 1)
+  assert_eq(second.insert("note", titled("two")).unwrap(), 2)
+  assert(second.insert("note", titled("one")).is_err())
+  assert_eq(first.count("note"), 2)
+  assert_eq(second.count("note"), 2)
+  let _ = first.delete("note", 1).unwrap()
+  assert(second.get("note", 1).is_none())
+  // a new snapshot: the other reads it all again
+  let _ = first.compact().unwrap()
+  assert_eq(second.insert("note", titled("three")).unwrap(), 3)
+  let titles = first.query("note").order_by("id").values("title").unwrap()
+  assert_eq(titles.len(), 2)
+  assert(db.open(path).is_err())
+
+  for i in 0..20 {
+    let _ = first.insert("note", titled("a{i}")).unwrap()
+    let _ = second.insert("note", titled("b{i}")).unwrap()
+  }
+  assert_eq(first.count("note"), 42)
+  assert_eq(second.count("note"), 42)
+
+  let mine = jobs.queue(first)
+  let yours = jobs.queue(second)
+  let _ = mine.enqueue("work", "x").unwrap()
+  assert(mine.claim().is_some())
+  assert(yours.claim().is_none())
+}
+
+fn write_alone(path: view String) {
+  let database = db.open(path).unwrap()
+  database.migrate(plan()).unwrap()
+  let _ = database.insert("note", titled("alone")).unwrap()
+  let again = db.open(path)
+  assert(again.is_err())
+  assert(db.open_shared(path).is_err())
+}
+
+test "an exclusive opener keeps the others out until it is gone" {
+  let path = "/tmp/yurt-alone-test.db"
+  clean(path)
+  write_alone(path)
+  let shared = db.open_shared(path).unwrap()
+  assert_eq(shared.count("note"), 1)
+}

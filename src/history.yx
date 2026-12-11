@@ -1,0 +1,75 @@
+// Who changed what, as the history of the Django admin. The admin writes it when the model "admin_log" is in
+// the migration plan.
+import std.time
+import db
+
+/// The model "admin_log".
+pub fn migration() -> db.Migration {
+  var actions = List<String>.new()
+  actions.push(String.from("added"))
+  actions.push(String.from("changed"))
+  actions.push(String.from("deleted"))
+  actions.push(String.from("action"))
+  var fields = List<db.Field>.new()
+  fields.push(db.text("user").limit(64))
+  fields.push(db.text("model").limit(100).indexed())
+  fields.push(db.integer("row_id"))
+  fields.push(db.choice("action", move actions))
+  fields.push(db.long_text("note").optional())
+  fields.push(db.integer("at"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("admin_log"), move fields))
+  return db.migration("history_0001", move ops)
+}
+
+pub fn enabled(database: view db.Database) -> Bool { return !database.fields("admin_log").is_empty() }
+
+fn short(text: view String, most: Int) -> String {
+  if text.len() <= most { return text.clone() }
+  var end = most
+  // not in the middle of a character
+  while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 { end = end - 1 }
+  return "{text.slice(0, end)}..."
+}
+
+/// Add an entry; nothing happens without the model.
+pub fn record(database: view db.Database, user: view String, model: view String, row_id: Int, action: view String, note: view String) -> Result<Bool, String> {
+  if !enabled(database) { return Ok(false) }
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("user"), user.clone()))
+  pairs.push((String.from("model"), model.clone()))
+  pairs.push((String.from("row_id"), "{row_id}"))
+  pairs.push((String.from("action"), action.clone()))
+  pairs.push((String.from("note"), short(note, 4000)))
+  pairs.push((String.from("at"), "{time.unix_secs()}"))
+  if database.insert("admin_log", pairs).is_err() { return Err("the history entry could not be saved") }
+  return Ok(true)
+}
+
+/// What differs between two states of a row, one line per field; a password is only named.
+pub fn changes(fields: view List<db.Field>, before: view db.Row, after: view db.Row) -> String {
+  var lines = List<String>.new()
+  for i in 0..fields.len() {
+    let spec = fields.at(i)
+    let old = before.text(spec.name)
+    let new = after.text(spec.name)
+    if old.eq(new) { continue }
+    match spec.kind {
+      db.Kind.Password => { lines.push("{spec.name} changed") }
+      _ => { lines.push("{spec.name}: '{short(old, 80)}' -> '{short(new, 80)}'") }
+    }
+  }
+  return lines.join("\n")
+}
+
+/// The entries of a row, or with `row_id` 0 of every row of `model`, or with "" of everything; newest first,
+/// at most `most`.
+pub fn entries(database: view db.Database, model: view String, row_id: Int, most: Int) -> List<db.Row> {
+  var query = database.query("admin_log")
+  if !model.is_empty() { query = query.filter("model", model) }
+  if row_id > 0 { query = query.filter("row_id", "{row_id}") }
+  match query.order_by("-id").limit(most).all() {
+    Ok(rows) => { return rows.clone() }
+    Err(_) => { return List<db.Row>.new() }
+  }
+}

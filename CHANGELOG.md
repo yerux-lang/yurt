@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0
+
+Needs Yerux 2.1.2 or newer.
+
+- Changed: `db.open` now takes the database for its process; a second open of the same file is refused.
+- `db.open_shared(path)`: several processes on one database, with file locks (`flock`).
+- `auth.configure_stored` and `auth.sessions_migration()`: sessions kept in the database; `clearsessions`.
+- Contrib: `sitemaps`, `feeds` (RSS 2.0 and Atom), `flatpages` and `redirects`
+  (`app.use_flatpages()`, `app.use_redirects()`).
+- Admin: history of who added, changed and deleted what (`history.migration()`), and CSV/JSON export and
+  import of every model (`portability`).
+- `client.held_cookie()` and `client.use_cookie()` in tests.
+- A polls tutorial in seven parts (`docs/polls/`), with its code compiled and tested in CI.
+
 ## 0.8.0
 
 Needs Yerux 2.1.2 or newer (WebSocket; 2.1.0 and 2.1.1 have HTTP server bugs).

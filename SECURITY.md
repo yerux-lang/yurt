@@ -16,6 +16,11 @@ application owns its business authorization and any access to shared storage.
 
 - Auth cookies use HMAC and a server-side store. Keep the default Secure flag for HTTPS deployments.
   Sign-in replaces the session, sign-out destroys it, and CSRF tokens are tied to the live session.
+- Database sessions store a digest of the cookie, not the cookie. Whoever can write the database can still
+  create sessions for anyone, as they can change passwords.
+- The admin's import writes with the permissions of the person importing, and exports leave out passwords
+  only: grant `view` with the whole row in mind. Flatpage content is unescaped HTML.
+- `db.open_shared` relies on `flock` on a local file system; keep the `.lock` and `.owner` files with the data.
 - The generated admin checks CSRF and model-specific permissions. Account and group models require a
   global administrator because changing their roles, credentials, or grants can affect any account.
   Treat custom bulk-action callbacks as privileged code. Give app views their own field allowlists

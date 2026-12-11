@@ -19,6 +19,12 @@ impl < S > Client<S> {
   /// Send `Authorization: Token <token>` from now on, "" to stop.
   fn authorize(mut self, token: view String) { self.token = token.clone() }
 
+  /// The session cookie the client holds, as "name=value".
+  fn held_cookie(view self) -> String { return self.cookie.clone() }
+
+  /// Send this cookie from now on.
+  fn use_cookie(mut self, cookie: view String) { self.cookie = cookie.clone() }
+
   /// Send one request through the same parser and handler as the socket server.
   /// The client retains the session cookie between calls.
   fn send(mut self, method: view String, target: view String, content_type: view String, body: view String) -> Result<server.Response, String> {

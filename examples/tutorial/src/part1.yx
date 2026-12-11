@@ -1,0 +1,17 @@
+import yurt
+import yurt.auth
+import yurt.templates
+import std.http.server
+
+pub struct State {}
+
+pub fn index(_state: view State, _services: view yurt.Services, _context: view yurt.Context, _request: view server.Request) -> server.Response {
+  return server.text(200, "Hello, world. You're at the polls index.")
+}
+
+pub fn application(secret: view String) -> Result<yurt.App<State>, String> {
+  let sessions = auth.configure(secret, server.session_config())?
+  var router = yurt.router<State>()
+  let _ = router.on("GET", "/", "polls:index", index)?
+  return Ok(yurt.app(State {}, move sessions, templates.registry(), move router))
+}

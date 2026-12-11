@@ -6,7 +6,7 @@ dependencies = ["yurt"]
 
 [[package]]
 name = "yurt"
-version = "0.8.0"
+version = "0.9.0"
 kind = "path"
 source = "../.."
 dependencies = []

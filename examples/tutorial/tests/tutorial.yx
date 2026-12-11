@@ -1,0 +1,101 @@
+import part1
+import part2
+import part3
+import part4
+import part5
+import part6
+import part7
+import yurt.db
+import yurt.accounts
+import yurt.testing
+import std.time
+
+const SECRET: Text = "a secret used only by the tests of the tutorial"
+
+fn prepared() -> db.Database {
+  let database = db.test_database()
+  database.migrate(part7.plan()).unwrap()
+  assert(part2.seed(database).unwrap())
+  return move database
+}
+
+test "part 1: the first view" {
+  var client = testing.client(part1.application(SECRET).unwrap())
+  let page1 = client.get("/").unwrap()
+  assert(page1.body.contains("polls index"))
+}
+
+test "part 2: models, and the admin" {
+  let database = prepared()
+  assert_eq(database.count("question"), 1)
+  assert_eq(database.count("choice"), 2)
+  let _ = accounts.create_user(database, "admin", "a long password", "superuser").unwrap()
+  var client = testing.client(part2.application(database.handle(), SECRET).unwrap())
+  assert(client.login("admin", "a long password").unwrap())
+  let page2 = client.get("/admin/question/").unwrap()
+  assert(page2.body.contains("What&#39;s up?"))
+}
+
+test "part 3: pages from templates" {
+  var client = testing.client(part3.application(prepared(), SECRET).unwrap())
+  let index = client.get("/").unwrap()
+  assert(index.body.contains("<a href=\"/1/\">What&#39;s up?</a>"))
+  let page3 = client.get("/1/").unwrap()
+  assert(page3.body.contains("Not much"))
+  assert_eq(client.get("/99/").unwrap().status, 404)
+}
+
+test "part 4: voting" {
+  let database = prepared()
+  var client = testing.client(part4.application(database.handle(), SECRET).unwrap())
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("choice"), String.from("2")))
+  let page = client.get("/1/").unwrap()
+  let token = testing.csrf_token(page).unwrap()
+  let answer = client.post("/1/vote/", "csrf_token={token}&choice=2").unwrap()
+  assert_eq(answer.status, 303)
+  let page4 = client.get("/1/results/").unwrap()
+  assert(page4.body.contains("The sky: 1"))
+  assert_eq(client.post("/1/vote/", "csrf_token={token}").unwrap().status, 422)
+  assert_eq(client.post("/1/vote/", "choice=2").unwrap().status, 403)
+}
+
+test "part 5: questions from the future stay hidden" {
+  let now = time.unix_secs()
+  assert(part5.was_published_recently(now - 60, now))
+  assert(!part5.was_published_recently(now + 60, now))
+  assert(!part5.was_published_recently(now - 100000, now))
+
+  let database = prepared()
+  var labels = List<String>.new()
+  labels.push(String.from("yes"))
+  assert(part2.ask(database, "Tomorrow?", now + 86400, labels).unwrap())
+  var client = testing.client(part5.application(database.handle(), SECRET).unwrap())
+  let page5 = client.get("/").unwrap()
+  assert(!page5.body.contains("Tomorrow?"))
+  assert_eq(client.get("/2/").unwrap().status, 404)
+  assert_eq(client.get("/2/results/").unwrap().status, 404)
+}
+
+test "part 6: the style sheet" {
+  var client = testing.client(part6.application(prepared(), SECRET).unwrap())
+  let sheet = client.get("/static/polls.css").unwrap()
+  assert_eq(sheet.status, 200)
+  assert(sheet.body.contains("color: green"))
+}
+
+test "part 7: the admin with filters, actions and history" {
+  let database = prepared()
+  let _ = accounts.create_user(database, "admin", "a long password", "superuser").unwrap()
+  var client = testing.client(part7.application(database.handle(), SECRET).unwrap())
+  assert(client.login("admin", "a long password").unwrap())
+  assert_eq(database.count("session"), 1)
+  let list = client.get("/admin/choice/").unwrap()
+  assert(list.body.contains("Reset the votes"))
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("text"), String.from("What's new?")))
+  pairs.push((String.from("published"), "{time.unix_secs()}"))
+  assert_eq(client.submit("/admin/question/1/", pairs).unwrap().status, 303)
+  let page6 = client.get("/admin/question/1/history/").unwrap()
+  assert(page6.body.contains("admin"))
+}

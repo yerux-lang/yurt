@@ -1,8 +1,14 @@
 import std.crypto
 import std.hash
 import std.http.server
+import std.json
+import std.time
+import db
 
-pub struct Auth { sessions: server.SessionStore, csrf_key: String }
+// sessions kept in a database, so that they outlive a restart and are shared by processes
+struct Stored { database: db.Database, cookie_name: String, lifetime_ms: Int, secure: Bool, most: Int, key: String, gate: Shared<Atomic<Bool>> }
+
+pub struct Auth { sessions: server.SessionStore, csrf_key: String, stored: Option<Stored> }
 
 pub struct User { name: String, permissions: List<String> }
 
@@ -10,7 +16,108 @@ derive Clone for User
 
 pub fn configure(key: view String, settings: view server.SessionConfig) -> Result<Auth, String> {
   let sessions = server.session_store(key, settings)?
-  return Ok(Auth { sessions: move sessions, csrf_key: hash.hmac_sha256(key, "yerux-yurt-csrf") })
+  return Ok(Auth { sessions: move sessions, csrf_key: hash.hmac_sha256(key, "yerux-yurt-csrf"), stored: None })
+}
+
+/// The model "session", for `configure_stored`.
+pub fn sessions_migration() -> db.Migration {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("digest").distinct().limit(64))
+  fields.push(db.long_text("data").optional())
+  fields.push(db.integer("expires").ordered_index())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("session"), move fields))
+  return db.migration("sessions_0001", move ops)
+}
+
+/// `configure` with the sessions in `database` (add `sessions_migration()` to its plan): signing in lasts
+/// through restarts and is the same in every process of a shared database. A session ends `lifetime_ms` after
+/// it began (`idle_ms` is not used). Only a digest of each cookie is kept.
+pub fn configure_stored(key: view String, settings: view server.SessionConfig, database: view db.Database) -> Result<Auth, String> {
+  var auth = configure(key, settings)?
+  auth.stored = Some(Stored {
+    database: database.handle(), cookie_name: settings.cookie_name.clone(), lifetime_ms: settings.lifetime_ms,
+    secure: settings.secure, most: settings.max_sessions, key: hash.hmac_sha256(key, "yerux-yurt-session-id"),
+    gate: Shared.new(Atomic<Bool>.new(false)),
+  })
+  return Ok(move auth)
+}
+
+/// Delete the stored sessions that have expired; how many there were.
+pub fn clear_expired(database: view db.Database) -> Int {
+  var removed = 0
+  match database.query("session").filter("expires__lte", "{time.unix_millis()}").all() {
+    Ok(rows) => {
+      for i in 0..rows.len() {
+        if database.delete("session", rows.at(i).id).is_ok() { removed = removed + 1 }
+      }
+    }
+    Err(_) => {}
+  }
+  return removed
+}
+
+fn session_row(store: view Stored, id: view String) -> Option<db.Row> {
+  let row = store.database.first("session", "digest", id)?
+  if row.int("expires") <= time.unix_millis() { return None }
+  return Some(move row)
+}
+
+fn cookie_line(store: view Stored, value: view String, seconds: Int) -> String {
+  let secure = if store.secure { "; Secure" } else { "" }
+  return "{store.cookie_name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={seconds}{secure}"
+}
+
+fn stored_create(store: view Stored, answer: mut server.Response) -> Option<String> {
+  if store.database.count("session") >= store.most {
+    let _ = clear_expired(store.database)
+    if store.database.count("session") >= store.most { return None }
+  }
+  let value = match crypto.random_hex(32) {
+    Ok(found) => { move found }
+    Err(_) => { return None }
+  }
+  let id = hash.hmac_sha256(store.key, value)
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("digest"), id.clone()))
+  pairs.push((String.from("data"), String.new()))
+  pairs.push((String.from("expires"), "{time.unix_millis() + store.lifetime_ms}"))
+  if store.database.insert("session", pairs).is_err() { return None }
+  server.add_header(answer, "Set-Cookie", cookie_line(store, value, store.lifetime_ms / 1000))
+  return Some(move id)
+}
+
+// the values of a session row
+fn values_of(row: view db.Row) -> List<json.Member> {
+  match json.parse(row.text("data")) {
+    Ok(value) => {
+      match value {
+        json.Value.Obj(members) => { return members.clone() }
+        _ => {}
+      }
+    }
+    Err(_) => {}
+  }
+  return List<json.Member>.new()
+}
+
+fn stored_set(store: view Stored, id: view String, name: view String, value: view String) -> Bool {
+  // one change at a time in this process, so that two requests do not drop each other's values
+  while !store.gate.get().compare_swap(false, true) { time.sleep_ms(1) }
+  defer store.gate.get().store(false)
+  let row = match session_row(store, id) {
+    Some(found) => { move found }
+    None => { return false }
+  }
+  let members = values_of(row)
+  var kept = json.record()
+  for i in 0..members.len() {
+    if !members.at(i).key.eq(name) { kept.put(members.at(i).key, members.at(i).value.clone()) }
+  }
+  kept.put_str(name, value)
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("data"), kept.to_json()))
+  return store.database.update("session", row.id, pairs).is_ok()
 }
 
 fn token(auth: view Auth, id: view String) -> String { return hash.hmac_sha256(auth.csrf_key, id) }
@@ -24,14 +131,68 @@ pub fn allows(permissions: view List<String>, wanted: view String) -> Bool {
 }
 
 impl Auth {
+  // the five things the sessions do, in memory or in the database
+  fn session_id(view self, request: view server.Request) -> Option<String> {
+    match self.stored {
+      Some(store) => {
+        let value = server.cookie(request, store.cookie_name)?
+        let id = hash.hmac_sha256(store.key, value)
+        if session_row(store, id).is_none() { return None }
+        return Some(move id)
+      }
+      None => { return self.sessions.id(request) }
+    }
+  }
+
+  fn session_new(view self, answer: mut server.Response) -> Option<String> {
+    match self.stored {
+      Some(store) => { return stored_create(store, answer) }
+      None => { return self.sessions.create(answer) }
+    }
+  }
+
+  fn session_value(view self, id: view String, name: view String) -> Option<String> {
+    match self.stored {
+      Some(store) => {
+        let row = session_row(store, id)?
+        let members = values_of(row)
+        for i in 0..members.len() {
+          if members.at(i).key.eq(name) { return json.as_str(members.at(i).value) }
+        }
+        return None
+      }
+      None => { return self.sessions.get(id, name) }
+    }
+  }
+
+  fn session_store_value(view self, id: view String, name: view String, value: view String) -> Bool {
+    match self.stored {
+      Some(store) => { return stored_set(store, id, name, value) }
+      None => { return self.sessions.set(id, name, value) }
+    }
+  }
+
+  fn session_end(view self, id: view String, answer: mut server.Response) {
+    match self.stored {
+      Some(store) => {
+        match store.database.first("session", "digest", id) {
+          Some(row) => { let _ = store.database.delete("session", row.id) }
+          None => {}
+        }
+        server.add_header(answer, "Set-Cookie", cookie_line(store, "", 0))
+      }
+      None => { self.sessions.destroy(id, answer) }
+    }
+  }
+
   /// A signature of `text` with this application's key, for links that must not be forged. Put what the text
   /// is for in it, so that a signature cannot be used for something else.
   fn signature(view self, text: view String) -> String { return hash.hmac_sha256(self.csrf_key, "signature|{text}") }
 
   fn user(view self, request: view server.Request) -> Option<User> {
-    let id = self.sessions.id(request)?
-    let name = self.sessions.get(id, "username")?
-    let grants = self.sessions.get(id, "permissions")?
+    let id = self.session_id(request)?
+    let name = self.session_value(id, "username")?
+    let grants = self.session_value(id, "permissions")?
     var permissions = List<String>.new()
     let values = grants.split(" ")
     for i in 0..values.len() {
@@ -51,50 +212,50 @@ impl Auth {
     for i in 0..user.permissions.len() {
       if user.permissions.at(i).is_empty() || user.permissions.at(i).contains(" ") { return false }
     }
-    match self.sessions.id(request) {
+    match self.session_id(request) {
       Some(prior) => {
         // Keep the deletion cookie off the response: only the new cookie should be sent.
         var discarded = server.empty(204)
-        self.sessions.destroy(prior, discarded)
+        self.session_end(prior, discarded)
       }
       None => {}
     }
-    let id = match self.sessions.create(answer) {
+    let id = match self.session_new(answer) {
       Some(value) => { move value }
       None => { return false }
     }
-    if !self.sessions.set(id, "permissions", user.permissions.join(" ")) || !self.sessions.set(id, "username", user.name) || !self.sessions.set(id, "auth_mark", mark) {
-      self.sessions.destroy(id, answer)
+    if !self.session_store_value(id, "permissions", user.permissions.join(" ")) || !self.session_store_value(id, "username", user.name) || !self.session_store_value(id, "auth_mark", mark) {
+      self.session_end(id, answer)
       return false
     }
     return true
   }
 
   fn sign_out(view self, request: view server.Request, answer: mut server.Response) {
-    match self.sessions.id(request) {
-      Some(id) => { self.sessions.destroy(id, answer) }
+    match self.session_id(request) {
+      Some(id) => { self.session_end(id, answer) }
       None => {}
     }
   }
 
   /// Keep a value in the visitor's session, starting one if there is none (its cookie goes on `answer`).
   fn put(view self, request: view server.Request, answer: mut server.Response, key: view String, value: view String) -> Bool {
-    match self.sessions.id(request) {
-      Some(id) => { if self.sessions.set(id, key, value) { return true } }
+    match self.session_id(request) {
+      Some(id) => { if self.session_store_value(id, key, value) { return true } }
       None => {}
     }
-    let id = match self.sessions.create(answer) {
+    let id = match self.session_new(answer) {
       Some(found) => { move found }
       None => { return false }
     }
-    return self.sessions.set(id, key, value)
+    return self.session_store_value(id, key, value)
   }
 
   /// A value of the session, "" when there is none.
   fn peek(view self, request: view server.Request, key: view String) -> String {
-    match self.sessions.id(request) {
+    match self.session_id(request) {
       Some(id) => {
-        match self.sessions.get(id, key) {
+        match self.session_value(id, key) {
           Some(found) => { return found.clone() }
           None => {}
         }
@@ -108,8 +269,8 @@ impl Auth {
   fn take(view self, request: view server.Request, key: view String) -> String {
     let found = self.peek(request, key)
     if !found.is_empty() {
-      match self.sessions.id(request) {
-        Some(id) => { let _ = self.sessions.set(id, key, "") }
+      match self.session_id(request) {
+        Some(id) => { let _ = self.session_store_value(id, key, "") }
         None => {}
       }
     }
@@ -118,16 +279,16 @@ impl Auth {
 
   /// Issue or reuse an anonymous session for a form. Set the returned token in its hidden field.
   fn csrf(view self, request: view server.Request, answer: mut server.Response) -> Option<String> {
-    match self.sessions.id(request) {
+    match self.session_id(request) {
       Some(id) => { return Some(token(self, id)) }
       None => {}
     }
-    let id = self.sessions.create(answer)?
+    let id = self.session_new(answer)?
     return Some(token(self, id))
   }
 
   fn csrf_valid(view self, request: view server.Request, supplied: view String) -> Bool {
-    let id = match self.sessions.id(request) {
+    let id = match self.session_id(request) {
       Some(value) => { move value }
       None => { return false }
     }

@@ -1,5 +1,6 @@
 // The management commands of `django-admin` for a database and its migration plan.
 import accounts
+import auth
 import db
 import migrations
 import staticfiles
@@ -7,7 +8,7 @@ import std.env
 import std.fs
 import std.validation
 
-const USAGE: Text = "commands: migrate | showmigrations | createsuperuser NAME | dumpdata [FILE] | loaddata FILE | flush --yes | collectstatic TARGET SOURCE..."
+const USAGE: Text = "commands: migrate | showmigrations | createsuperuser NAME | clearsessions | dumpdata [FILE] | loaddata FILE | flush --yes | collectstatic TARGET SOURCE..."
 
 fn migrate(database: view db.Database, plan: view List<db.Migration>) -> Int {
   match database.migrate(plan) {
@@ -75,6 +76,10 @@ pub fn run(database: view db.Database, plan: view List<db.Migration>, args: view
       Ok(id) => { print("created user {id}"); return 0 }
       Err(errors) => { print(validation.display(errors)); return 1 }
     }
+  }
+  if command.eq("clearsessions") && args.len() == 1 {
+    print("deleted {auth.clear_expired(database)} expired sessions")
+    return 0
   }
   if command.eq("dumpdata") && args.len() <= 2 {
     let dumped = database.dump()

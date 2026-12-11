@@ -11,6 +11,8 @@ Install Yerux 2.1.2 or newer. Add the package as a path dependency:
 yurt = { path = "../yurt" }
 ```
 
+New here? Follow the [polls tutorial](docs/polls/README.md), in seven parts.
+
 Start with [Hello](examples/hello/README.md) for named routes, then [Catalogue](examples/catalogue/README.md)
 for a model-backed JSON view and [Polls](examples/polls/README.md) for voting, permissions and administration. [Library](examples/library/README.md)
 shows models, migrations, accounts and the generated admin. [Help desk](examples/helpdesk/README.md) shows the
@@ -87,8 +89,14 @@ unfinished record at the end of the log is cut off. Damage with committed record
 whose checksum fails, is an error and nothing is thrown away. Snapshots are written aside, synced and renamed
 over the old one. `database.sync_commits(false)` trades the latest commits after a power cut for speed.
 
-The data lives in memory and each snapshot writes all of it: this suits small and medium applications, one
-process per database. Files written by Yurt 0.6 are converted when opened.
+The data lives in memory and each snapshot writes all of it: this suits small and medium applications. Files
+written by Yurt 0.6 are converted when opened.
+
+`db.open` takes the database for one process, and a second open is refused. When several processes need it (a
+web server and a worker, or management commands while the site runs), open it with `db.open_shared(path)` in
+all of them. A change takes the lock in `<path>.lock`, and each process reads what the others committed before
+it reads or writes. Locks are `flock` locks: use a local disk, not a network file system. Signals run only in
+the process that makes the change.
 
 ## Ordered indexes and cursor pagination
 
@@ -232,6 +240,31 @@ the Yerux source of the new migration, to review and add to the plan, and `makem
 when something is missing (use it in CI, or assert in a test that `migrations.make` returns `None`). Renames
 are seen as a removal plus an addition, and data transforms are yours to write.
 
+The admin can also export a model as CSV or JSON and import it back: rows with an existing `id` are changed,
+the others added, and one invalid row cancels the whole file (at most 5000 rows). Passwords are never
+exported, and CSV cells that a spreadsheet would run as a formula get a leading apostrophe. With
+`history.migration()` in the plan, `/admin/log/` and the "History" link of a row show who changed what; call
+`history.record` for changes your own views make.
+
+## Contrib
+
+```yerux
+var map = sitemaps.sitemap("https://example.org")
+map.add("/")
+map.add_model(database, "post", "/posts/{{id}}/")        // return map.response() from a view
+
+var news = feeds.feed("News", "https://example.org/", "What happened")
+news.add(feeds.item("Title", "https://example.org/posts/1/", "Summary", published))
+// return news.rss() or news.atom()
+
+app.use_redirects()      // model "redirect", plan redirects.migration()
+app.use_flatpages()      // model "flatpage", plan flatpages.migration()
+```
+
+Redirects and flatpages answer only addresses that would be a 404, and both are edited in the admin once
+registered. A flatpage's content is HTML served as it is, so give `flatpage.change` only to people you trust.
+One-time messages (`django.contrib.messages`) are in `messages`.
+
 ## Sessions and access rules
 
 `app.require_login("/account/")` and `app.require_permission("/reports/", "reports.view")` guard a path
@@ -239,6 +272,12 @@ prefix before any view runs: visitors are sent to the login page (other methods 
 permission get 403. With `app.install`, `/accounts/password/` lets a user change their password; sessions
 started with the old one end. A login view of your own should call `accounts.sign_in` for the same guarantee,
 and `services.accounts.put`, `peek` and `take` keep values in the visitor's session.
+
+Sessions live in memory unless you ask for the database: add `auth.sessions_migration()` to the plan and use
+`auth.configure_stored(key, settings, database)`. They then survive restarts and are shared by the processes of
+a shared database. Only a digest of each cookie is stored. A session ends `lifetime_ms` after it began
+(`idle_ms` is not applied), and two processes writing values to one session at the same instant may keep only
+one of them. `clearsessions` deletes the expired ones.
 
 ## Groups, password reset and login limit
 
@@ -373,18 +412,18 @@ scope {
 
 A failed task is retried after 1 s, 2 s, 4 s, ... up to 5 attempts and then kept with its reason (`failed()`,
 `retry(id)`). A task whose process died runs again when its lease (5 minutes) ends, so make the work safe to
-repeat. One process at a time uses a database.
+repeat. With `db.open_shared`, workers in several processes can take from one queue.
 
 ## Coverage against Django
 
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, hooks, transactions (nested ones act as savepoints), checksummed storage | one-to-one, cascade options, annotations, `F` expressions, composite indexes, other backends, rename detection |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, hooks, transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | one-to-one, cascade options, annotations, `F` expressions, composite indexes, other backends, rename detection |
 | Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, path rules | password validators, per-object permissions, remember me, other user models |
-| Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts | inlines, history, date hierarchy |
+| Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts, history, CSV/JSON import and export | inlines, date hierarchy |
 | Commands | migrate, makemigrations, showmigrations, createsuperuser, dumpdata, loaddata, flush, collectstatic | startproject, startapp, shell, runserver, test, check, custom commands |
 | Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |
 | Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |
@@ -393,7 +432,7 @@ repeat. One process at a time uses a database.
 | Channels | WebSocket consumers, groups, publishing from views | several processes (channel layers), binary messages |
 | Cache | local memory with TTL | file, database and remote backends, per-view caching |
 | i18n | catalogues, plurals, negotiation | message extraction, template tags, localised formats, time zones |
-| Other contrib | pagination, messages, static files with hashed names, media served by a view | sitemaps, syndication, humanize, logging |
-| Docs | this README, example READMEs | tutorial, how-to and reference guides |
+| Other contrib | pagination, messages, static files with hashed names, media served by a view, sitemaps, RSS/Atom, flatpages, redirects, database sessions | sites, humanize, logging |
+| Docs | this README, polls tutorial, example READMEs | how-to and reference guides |
 
 See the [security policy](SECURITY.md) for deployment assumptions and private reporting.
