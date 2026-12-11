@@ -1,7 +1,8 @@
 # Shop
 
 Catalogue with pages and a cache, cart, checkout with stock control, a confirmation mail sent by a background
-task, image uploads, a form generated from a model, a model hook, English and Spanish, and the admin.
+task, search, tags (many to many) and sorting, image uploads, a form generated from a model, a form class for
+the contact page, one-time messages, a static stylesheet, a model hook, English and Spanish, and the admin.
 
 ```sh
 yerux test src tests

@@ -1,6 +1,7 @@
 // An e-commerce site: catalogue with pages and cache, cart, checkout with stock, mail sent by a background
 // task, image uploads, a generated form, model hooks, two languages and the admin.
 import yurt
+import yurt.template_engine as template
 import yurt.accounts
 import yurt.auth
 import yurt.autoadmin
@@ -9,6 +10,8 @@ import yurt.db
 import yurt.forms
 import yurt.i18n
 import yurt.mail
+import yurt.messages
+import yurt.staticfiles
 import yurt.paginator
 import yurt.tasks
 import yurt.templates
@@ -16,6 +19,7 @@ import yurt.uploads
 import std.fs
 import std.http.server
 import std.json
+import std.text
 import std.time
 import std.validation
 
@@ -35,6 +39,16 @@ pub struct Postman { database: db.Database, mailer: mail.Mailer, words: i18n.Cat
 
 impl tasks.Worker for Postman {
   fn perform(view self, task: view tasks.Task) -> Result<Bool, String> {
+    if task.name.eq("contact_mail") {
+      let sent = match json.parse(task.payload) {
+        Ok(value) => { move value }
+        Err(_) => { return Err("bad payload") }
+      }
+      let email = json.get_str(sent, "email").unwrap_or(String.new())
+      let subject = json.get_str(sent, "subject").unwrap_or(String.new())
+      let body = json.get_str(sent, "body").unwrap_or(String.new())
+      return self.mailer.send(mail.message("shop@example.com", "support@example.com", subject, "From {email}\n\n{body}"))
+    }
     let parts = task.payload.split(" ")
     if parts.len() != 2 { return Err("bad payload") }
     var id = 0
@@ -103,16 +117,27 @@ fn catalogue() -> db.Migration {
   return db.migration("shop_0001_catalogue", move ops)
 }
 
+// a later migration: tags, many to many
+fn tags() -> db.Migration {
+  var tag = List<db.Field>.new()
+  tag.push(db.text("name").distinct())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateRelation(String.from("product"), String.from("tags"), String.from("tag")))
+  return db.migration("shop_0002_tags", move ops)
+}
+
 pub fn plan() -> List<db.Migration> {
   var steps = List<db.Migration>.new()
   steps.push(accounts.migration())
   steps.push(catalogue())
+  steps.push(tags())
   return move steps
 }
 
 pub fn roles() -> accounts.Roles {
   var roles = accounts.roles()
-  roles.define("staff", names(["category.view", "category.add", "category.change", "product.view", "product.add", "product.change", "order.view"]))
+  roles.define("staff", names(["tag.view", "tag.add", "category.view", "category.add", "category.change", "product.view", "product.add", "product.change", "order.view"]))
   return move roles
 }
 
@@ -130,7 +155,7 @@ fn base(state: view Shop, lang: view String) -> json.Record {
   var data = json.record()
   data.put_str("lang", lang)
   var texts = List<json.Member>.new()
-  let keys = names(["shop", "cart", "orders", "sign_in", "add", "checkout", "email", "total", "empty", "previous", "next"])
+  let keys = names(["search", "contact", "send", "shop", "cart", "orders", "sign_in", "add", "checkout", "email", "total", "empty", "previous", "next"])
   for i in 0..keys.len() { texts.push(json.member(keys.at(i), json.Value.Str(state.words.text(lang, keys.at(i))))) }
   data.put("t", json.object(move texts))
   return move data
@@ -168,16 +193,41 @@ fn route_id(context: view yurt.Context) -> Int {
   return id
 }
 
+// /?q=chess&tag=sale&sort=price
 fn list(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
   let lang = language(state, request)
-  let rows = services.database.all("product")
+  let q = server.query_param(request, "q").unwrap_or(String.new())
+  let tag = server.query_param(request, "tag").unwrap_or(String.new())
+  let sort = server.query_param(request, "sort").unwrap_or(String.new())
+  var query = services.database.query("product").select_related("category")
+  var extra = String.new()
+  if !q.is_empty() {
+    query = query.filter("name__icontains", q)
+    extra.push_str("&q={template.quote(q)}")
+  }
+  if !tag.is_empty() {
+    query = query.filter("tags__name", tag)
+    extra.push_str("&tag={template.quote(tag)}")
+  }
+  // only known sort keys reach the query
+  if sort.eq("price") || sort.eq("-price") || sort.eq("name") {
+    query = query.order_by(sort)
+    extra.push_str("&sort={sort}")
+  }
+  let rows = match query.all() {
+    Ok(found) => { move found }
+    Err(_) => { return server.text(500, "the catalogue could not be read") }
+  }
   var pages = (rows.len() + PER_PAGE - 1) / PER_PAGE
   let wanted = paginator.number(server.query_param(request, "page").unwrap_or(String.new()), pages)
   let page = paginator.page(rows, PER_PAGE, wanted)
+  // only the plain listing is cached: search terms would fill the cache
   let key = "list:{lang}:{page.number}"
-  match state.pages.get(key) {
-    Some(body) => { return server.response(200, "text/html; charset=utf-8", body) }
-    None => {}
+  if extra.is_empty() {
+    match state.pages.get(key) {
+      Some(body) => { return server.response(200, "text/html; charset=utf-8", body) }
+      None => {}
+    }
   }
   var items = List<json.Value>.new()
   for i in 0..page.items.len() {
@@ -186,14 +236,75 @@ fn list(state: view Shop, services: view yurt.Services, context: view yurt.Conte
     item.put_int("id", row.id)
     item.put_str("name", row.text("name"))
     item.put_str("price", money(row.int("price")))
+    item.put_str("category", row.text("category__name"))
     items.push(item.value())
   }
   var data = base(state, lang)
   data.put("products", json.Value.Arr(move items))
+  data.put_str("q", q)
+  data.put_str("extra", extra)
   if page.has_previous() { data.put_int("previous", page.number - 1) }
   if page.has_next() { data.put_int("next", page.number + 1) }
   let answer = templates.html(services.templates, "list.html", data.value())
-  if answer.status == 200 { state.pages.set(key, answer.body, 5000) }
+  if answer.status == 200 && extra.is_empty() { state.pages.set(key, answer.body, 5000) }
+  return move answer
+}
+
+// a redirect that leaves a message for the next page
+fn told(services: view yurt.Services, request: view server.Request, target: view String, text: view String) -> server.Response {
+  var answer = yurt.redirect(target)
+  var notes = messages.batch()
+  notes.success(text)
+  let _ = notes.save(services.accounts, request, answer)
+  return move answer
+}
+
+pub struct Contact {}
+
+impl forms.Form for Contact {
+  fn fields(view self) -> List<db.Field> {
+    var out = List<db.Field>.new()
+    out.push(db.email("email"))
+    out.push(db.text("subject").limit(120))
+    out.push(db.long_text("body").limit(2000))
+    return move out
+  }
+
+  fn clean(view self, data: view forms.Bound, errors: mut validation.Errors) {
+    if data.text("body").len() < 10 { validation.add(errors, "body", "say a little more") }
+  }
+}
+
+fn contact(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let form = Contact {}
+  var bound = forms.unbound(form)
+  if request.method.eq("POST") {
+    let sent = match forms.secure(request, services.accounts) {
+      Ok(value) => { move value }
+      Err(answer) => { return move answer }
+    }
+    bound = forms.bind(form, sent.fields)
+    if bound.is_valid() {
+      var payload = json.record()
+      payload.put_str("email", bound.text("email"))
+      payload.put_str("subject", bound.text("subject"))
+      payload.put_str("body", bound.text("body"))
+      let _ = state.jobs.enqueue("contact_mail", payload.to_json())
+      return told(services, request, "/contact/", state.words.text(language(state, request), "sent"))
+    }
+  }
+  var cookies = server.empty(200)
+  let token = match services.accounts.csrf(request, cookies) {
+    Some(value) => { move value }
+    None => { return server.text(503, "too many sessions") }
+  }
+  let lang = language(state, request)
+  var data = base(state, lang)
+  data.put_str("form", forms.render(form, bound, token, "/contact/", state.words.text(lang, "send")))
+  data.put("messages", messages.data(messages.take(services.accounts, request)))
+  var answer = templates.html(services.templates, "contact.html", data.value())
+  if !bound.is_valid() { answer.status = 422 }
+  for i in 0..cookies.headers.len() { server.add_header(answer, cookies.headers.at(i).0, cookies.headers.at(i).1) }
   return move answer
 }
 
@@ -216,7 +327,7 @@ fn product(state: view Shop, services: view yurt.Services, context: view yurt.Co
   return with_token(services, request, "product.html", data)
 }
 
-fn add_to_cart(services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+fn add_to_cart(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
   let username = signed_in(context)
   if username.is_empty() { return yurt.redirect("/accounts/login/") }
   let sent = match forms.secure(request, services.accounts) {
@@ -247,12 +358,12 @@ fn add_to_cart(services: view yurt.Services, context: view yurt.Context, request
   pairs.push((String.from("quantity"), "{held + quantity}"))
   if existing == 0 {
     match services.database.insert("cart_item", pairs) {
-      Ok(_) => { return yurt.redirect("/cart/") }
+      Ok(_) => { return told(services, request, "/cart/", state.words.text(language(state, request), "added")) }
       Err(errors) => { return forms.invalid(errors) }
     }
   }
   match services.database.update("cart_item", existing, pairs) {
-    Ok(_) => { return yurt.redirect("/cart/") }
+    Ok(_) => { return told(services, request, "/cart/", state.words.text(language(state, request), "added")) }
     Err(errors) => { return forms.invalid(errors) }
   }
 }
@@ -278,6 +389,7 @@ fn cart(state: view Shop, services: view yurt.Services, context: view yurt.Conte
   }
   var data = base(state, language(state, request))
   data.put("lines", json.Value.Arr(move lines))
+  data.put("messages", messages.data(messages.take(services.accounts, request)))
   data.put_str("total", money(total))
   return with_token(services, request, "cart.html", data)
 }
@@ -347,7 +459,7 @@ fn checkout(state: view Shop, services: view yurt.Services, context: view yurt.C
     Ok(order) => {
       state.pages.clear()
       let _ = state.jobs.enqueue("order_mail", "{order} {language(state, request)}")
-      return yurt.redirect("/orders/")
+      return told(services, request, "/orders/", state.words.text(language(state, request), "ordered"))
     }
     Err(answer) => { return move answer }
   }
@@ -366,6 +478,7 @@ fn orders(state: view Shop, services: view yurt.Services, context: view yurt.Con
   }
   var data = base(state, language(state, request))
   data.put("orders", json.Value.Arr(move out))
+  data.put("messages", messages.data(messages.take(services.accounts, request)))
   return templates.html(services.templates, "orders.html", data.value())
 }
 
@@ -460,14 +573,14 @@ pub fn application(database: db.Database, session_key: view String, media: view 
   database.on(db.Signal.PreSave, "product", |event| not_negative(event))
   let _ = fs.create_dir_all(media).map_err(|problem| problem.message.clone())?
   var pages = templates.registry()
-  let files = names(["base.html", "list.html", "product.html", "cart.html", "orders.html", "upload.html", "new.html"])
+  let files = names(["base.html", "list.html", "product.html", "cart.html", "orders.html", "upload.html", "new.html", "contact.html"])
   for i in 0..files.len() {
     let _ = templates.load(pages, files.at(i), "templates/{files.at(i)}")?
   }
   var routes = yurt.router<Shop>()
   let _ = routes.on("GET", "/", "list", |state, services, context, request| list(state, services, context, request))?
   let _ = routes.on("GET", "/product/<int:id>/", "product", |state, services, context, request| product(state, services, context, request))?
-  let _ = routes.on("POST", "/cart/add/<int:id>/", "add", |state, services, context, request| add_to_cart(services, context, request))?
+  let _ = routes.on("POST", "/cart/add/<int:id>/", "add", |state, services, context, request| add_to_cart(state, services, context, request))?
   let _ = routes.on("GET", "/cart/", "cart", |state, services, context, request| cart(state, services, context, request))?
   let _ = routes.on("POST", "/checkout/", "checkout", |state, services, context, request| checkout(state, services, context, request))?
   let _ = routes.on("GET", "/orders/", "orders", |state, services, context, request| orders(state, services, context, request))?
@@ -480,6 +593,10 @@ pub fn application(database: db.Database, session_key: view String, media: view 
   image.push(yurt.endpoint<Shop>("POST", |state, services, context, request| upload(state, services, context, request)))
   let _ = routes.route("/staff/product/<int:id>/image/", "image", move image)?
   let _ = routes.on("GET", "/media/<path:name>", "media", |state, services, context, request| media(state, context, request))?
+  var contacts = List<yurt.Endpoint<Shop>>.new()
+  contacts.push(yurt.endpoint<Shop>("GET", |state, services, context, request| contact(state, services, context, request)))
+  contacts.push(yurt.endpoint<Shop>("POST", |state, services, context, request| contact(state, services, context, request)))
+  let _ = routes.route("/contact/", "contact", move contacts)?
   let sessions = auth.configure(session_key, server.session_config())?
   let state = Shop {
     words: words()?,
@@ -491,9 +608,11 @@ pub fn application(database: db.Database, session_key: view String, media: view 
   var app = yurt.app(move state, move sessions, move pages, move routes)
   var admin = autoadmin.site("Shop")
   admin.register("category", names(["name"]))
+  admin.register("tag", names(["name"]))
   admin.register("product", names(["name", "category", "price", "stock"]))
   admin.register("order", names(["username", "email", "total"]))
   admin.register("users", names(["username", "roles"]))
   app.install(move database, roles(), move admin)
+  app.static_files(staticfiles.files("/static/", names(["static"])))
   return Ok(move app)
 }

@@ -2,8 +2,10 @@
 <html lang="{{ lang }}">
 <meta charset="utf-8">
 <title>{{ t.shop }}</title>
-<nav><a href="/">{{ t.shop }}</a> · <a href="/cart/">{{ t.cart }}</a> · <a href="/orders/">{{ t.orders }}</a> · <a href="/accounts/login/">{{ t.sign_in }}</a></nav>
+<link rel="stylesheet" href="/static/shop.css">
+<nav><a href="/">{{ t.shop }}</a> · <a href="/cart/">{{ t.cart }}</a> · <a href="/orders/">{{ t.orders }}</a> · <a href="/contact/">{{ t.contact }}</a> · <a href="/accounts/login/">{{ t.sign_in }}</a></nav>
 <main>
+{% if messages %}<ul class="messages">{% for m in messages %}<li class="{{ m.level }}">{{ m.text }}</li>{% endfor %}</ul>{% endif %}
 {% block content %}{% endblock %}
 </main>
 </html>

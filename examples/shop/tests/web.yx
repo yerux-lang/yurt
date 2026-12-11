@@ -64,7 +64,7 @@ test "a signed-in buyer fills a cart, orders and gets the mail from the queue" {
   assert(send(client, "/product/1/", "/cart/add/1/", "quantity=2").status == 303)
   assert(send(client, "/product/1/", "/cart/add/1/", "quantity=2").status == 409)
   let cart = client.get("/cart/").unwrap()
-  assert(cart.body.contains("2 × Types = 50.10"))
+  assert(cart.body.contains("2 × Types = 50.10") && cart.body.contains("Added to your cart"))
   assert(send(client, "/cart/", "/checkout/", "email=nope").status == 422)
   assert(send(client, "/cart/", "/checkout/", "email=ada%40example.com").status == 303)
   assert(database.get("product", 1).unwrap().int("stock") == 1)
@@ -103,6 +103,39 @@ test "only staff upload images and add products, and hooks guard the values" {
   assert(refused.status == 422 && refused.body.contains("cannot be negative"))
   assert(send(client, "/staff/product/new/", "/staff/product/new/", "name=Good&category=1&price=5&stock=1").status == 303)
   assert(database.count("product") == 5)
+}
+
+test "search, tags and sorting query across relations" {
+  let database = db.test_database()
+  var client = start(database, tasks.queue(1, 0))
+  assert(database.insert("tag", pairs(["name", "sale"])).is_ok())
+  assert(database.link("product", "tags", 1, 1).unwrap())
+  let found = client.get("/?q=typ").unwrap()
+  assert(found.body.contains("Types") && !found.body.contains("Other") && found.body.contains("<small>Books</small>"))
+  let tagged = client.get("/?tag=sale").unwrap()
+  assert(tagged.body.contains("Types") && !tagged.body.contains("Other"))
+  let sorted = client.get("/?sort=price").unwrap()
+  assert(sorted.body.contains("sort=price") && !sorted.body.contains("Types"))
+  assert(client.get("/static/shop.css").unwrap().status == 200)
+}
+
+test "the contact form validates, queues the mail and says so once" {
+  let database = db.test_database()
+  let jobs = tasks.queue(1, 0)
+  var client = start(database, jobs)
+  let short = send(client, "/contact/", "/contact/", "email=a%40b.co&subject=Hi&body=short")
+  assert(short.status == 422 && short.body.contains("say a little more"))
+  let sent = send(client, "/contact/", "/contact/", "email=a%40b.co&subject=Hi&body=a+longer+question")
+  assert(sent.status == 303)
+  let told = client.get("/contact/").unwrap()
+  assert(told.body.contains("Message sent"))
+  let again = client.get("/contact/").unwrap()
+  assert(!again.body.contains("Message sent"))
+  let outbox = mail.mailer(mail.Backend.Memory)
+  let worker = shop.postman(database.handle(), outbox.handle()).unwrap()
+  assert(jobs.run_due(worker) == 1)
+  let kept = outbox.outbox()
+  assert(kept.at(0).contains("To: support@example.com") && kept.at(0).contains("a longer question"))
 }
 
 test "spanish is chosen from Accept-Language" {

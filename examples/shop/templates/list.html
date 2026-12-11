@@ -1,9 +1,10 @@
 {% extends "base.html" %}
 {% block content %}
+<form method="get" action="/"><input name="q" value="{{ q }}"><button>{{ t.search }}</button></form>
 <ul>
 {% for p in products %}
-<li><a href="/product/{{ p.id }}/">{{ p.name }}</a> {{ p.price }}</li>
+<li><a href="/product/{{ p.id }}/">{{ p.name }}</a> {{ p.price }} <small>{{ p.category }}</small></li>
 {% endfor %}
 </ul>
-<p>{% if previous %}<a href="/?page={{ previous }}">{{ t.previous }}</a>{% endif %} {% if next %}<a href="/?page={{ next }}">{{ t.next }}</a>{% endif %}</p>
+<p>{% if previous %}<a href="/?page={{ previous }}{{ extra }}">{{ t.previous }}</a>{% endif %} {% if next %}<a href="/?page={{ next }}{{ extra }}">{{ t.next }}</a>{% endif %}</p>
 {% endblock %}
