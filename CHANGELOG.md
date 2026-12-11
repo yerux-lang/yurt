@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Queries: `database.query(model)` with `filter`, `exclude`, `filter_any`, `order_by`, `limit`, `offset` and
+  `select_related`; lookups follow references, many-to-many relations and reverse references.
+- Many-to-many: `db.Op.CreateRelation`, `database.link`, `unlink` and `related`. Links are removed with either row.
+
 ## 0.3.0
 
 - `yurt.paginator`: pages, indexes and an elided page range.

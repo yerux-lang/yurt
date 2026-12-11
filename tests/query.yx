@@ -1,0 +1,100 @@
+import db
+import std.fs
+
+fn plan() -> List<db.Migration> {
+  var category = List<db.Field>.new()
+  category.push(db.text("name"))
+  var tag = List<db.Field>.new()
+  tag.push(db.text("name"))
+  var product = List<db.Field>.new()
+  product.push(db.text("name"))
+  product.push(db.reference("category", "category"))
+  product.push(db.integer("price"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("category"), move category))
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateModel(String.from("product"), move product))
+  ops.push(db.Op.CreateRelation(String.from("product"), String.from("tags"), String.from("tag")))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("query_0001", move ops))
+  return move out
+}
+
+fn row(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn fill(database: view db.Database) {
+  let _ = database.migrate(plan()).unwrap()
+  for name in ["Books", "Games"] { assert(database.insert("category", row(["name", name])).is_ok()) }
+  for name in ["new", "sale"] { assert(database.insert("tag", row(["name", name])).is_ok()) }
+  assert(database.insert("product", row(["name", "Types", "category", "1", "price", "900"])).is_ok())
+  assert(database.insert("product", row(["name", "Chess", "category", "2", "price", "1500"])).is_ok())
+  assert(database.insert("product", row(["name", "Traits", "category", "1", "price", "10000"])).is_ok())
+  assert(database.link("product", "tags", 1, 1).unwrap())
+  assert(database.link("product", "tags", 1, 2).unwrap())
+  assert(!database.link("product", "tags", 1, 2).unwrap())
+  assert(database.link("product", "tags", 2, 2).unwrap())
+  assert(database.link("product", "tags", 2, 9).is_err())
+}
+
+fn names(query: view db.Query) -> String {
+  return query.values("name").unwrap().join(",")
+}
+
+test "filters, ordering and slicing follow references" {
+  let database = db.test_database()
+  fill(database)
+  let all = database.query("product")
+  assert(names(all.filter("category__name", "Books").order_by("-price")).eq("Traits,Types"))
+  assert(names(all.filter("price__gt", "1000").order_by("name")).eq("Chess,Traits"))
+  assert(names(all.filter("name__icontains", "T").exclude("price__gte", "10000")).eq("Types"))
+  assert(names(all.filter("name__in", "Chess,Types")).eq("Types,Chess"))
+  assert(names(all.order_by("category__name,-price")).eq("Traits,Types,Chess"))
+  assert(names(all.order_by("price").offset(1).limit(1)).eq("Chess"))
+  var either = List<(String, String)>.new()
+  either.push((String.from("price__lt"), String.from("1000")))
+  either.push((String.from("category__name"), String.from("Games")))
+  assert(names(all.filter_any(either).order_by("id")).eq("Types,Chess"))
+  assert(all.filter("category", "1").sum("price").unwrap() == 10900)
+  assert(all.filter("name", "Chess").get().unwrap().int("price") == 1500)
+  assert(all.filter("category", "1").get().is_err())
+  assert(all.filter("nope", "1").all().is_err() && all.order_by("category__nope").all().is_err())
+}
+
+test "to-many relations filter both ways and select_related brings the reference" {
+  let database = db.test_database()
+  fill(database)
+  let all = database.query("product")
+  assert(names(all.filter("tags__name", "sale")).eq("Types,Chess"))
+  assert(names(all.exclude("tags__name", "new")).eq("Chess,Traits"))
+  assert(names(all.filter("tags__isnull", "true")).eq("Traits"))
+  assert(names(database.query("category").filter("product__price__gt", "5000")).eq("Books"))
+  let loaded = all.select_related("category").filter("id", "2").get().unwrap()
+  assert(loaded.text("category__name").eq("Games"))
+  let tags = database.related("product", "tags", 1)
+  assert(tags.len() == 2 && tags.at(1).text("name").eq("sale"))
+}
+
+test "links go away with either end and survive reopening" {
+  let path = "/tmp/yurt_query_test.json"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.log")
+  let database = db.open(path).unwrap()
+  fill(database)
+  assert(database.unlink("product", "tags", 1, 1).unwrap() && !database.unlink("product", "tags", 1, 1).unwrap())
+  assert(database.delete("tag", 2).unwrap())
+  assert(database.count("product_tags") == 0)
+  assert(database.link("product", "tags", 3, 1).unwrap() && database.delete("product", 3).unwrap())
+  let again = db.open(path).unwrap()
+  assert(again.count("product_tags") == 0 && again.count("product") == 2 && again.count("tag") == 1)
+  assert(again.link("product", "tags", 2, 1).unwrap() && again.related("product", "tags", 2).len() == 1)
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.log")
+}

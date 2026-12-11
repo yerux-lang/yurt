@@ -128,7 +128,8 @@ impl Row {
 
 struct Stored { id: Int, values: List<String> }
 
-struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int }
+/// `junction` marks the link table of a many-to-many relation: its rows go with the rows they link.
+struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int, junction: Bool }
 
 struct State { models: List<Model>, applied: List<String>, generation: Int }
 
@@ -168,6 +169,8 @@ pub struct Database { core: Shared<Core> }
 /// One change of the schema or of the data.
 pub enum Op {
   CreateModel(String, List<Field>),
+  /// (owner, name, target): a many-to-many relation, kept in the link model `<owner>_<name>`.
+  CreateRelation(String, String, String),
   DeleteModel(String),
   AddField(String, Field),
   RemoveField(String, String),
@@ -253,9 +256,15 @@ fn field_index(fields: view List<Field>, name: view String) -> Int {
   return -1
 }
 
+// rows are in id order: ids only grow and rows are appended
 fn row_index(model: view Model, id: Int) -> Int {
-  for i in 0..model.rows.len() {
-    if model.rows.at(i).id == id { return i }
+  var low = 0
+  var high = model.rows.len() - 1
+  while low <= high {
+    let middle = low + (high - low) / 2
+    let found = model.rows.at(middle).id
+    if found == id { return middle }
+    if found < id { low = middle + 1 } else { high = middle - 1 }
   }
   return -1
 }
@@ -403,7 +412,7 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
     Op.CreateModel(name, fields) => {
       if !valid_name(name) { return Err("invalid model name '{name}'") }
       if model_index(state, name) >= 0 { return Err("model '{name}' already exists") }
-      state.models.push(Model { name: name.clone(), fields: List<Field>.new(), rows: List<Stored>.new(), next_id: 1 })
+      state.models.push(Model { name: name.clone(), fields: List<Field>.new(), rows: List<Stored>.new(), next_id: 1, junction: false })
       let at = state.models.len() - 1
       for i in 0..fields.len() {
         let spec = fields.at(i).clone()
@@ -411,6 +420,17 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
         if field_index(state.models.at(at).fields, spec.name) >= 0 { return Err("field '{spec.name}' is declared twice") }
         state.models[at].fields.push(move spec)
       }
+    }
+    Op.CreateRelation(owner, name, target) => {
+      if model_index(state, owner) < 0 || model_index(state, target) < 0 { return Err("relation '{name}': unknown model") }
+      let link = "{owner}_{name}"
+      if !valid_name(name) || model_index(state, link) >= 0 || field_index(state.models.at(model_index(state, owner)).fields, name) >= 0 {
+        return Err("relation '{name}' of '{owner}' cannot be created")
+      }
+      var fields = List<Field>.new()
+      fields.push(reference("source", owner))
+      fields.push(reference("target", target))
+      state.models.push(Model { name: link.clone(), fields: move fields, rows: List<Stored>.new(), next_id: 1, junction: true })
     }
     Op.DeleteModel(name) => {
       let at = model_index(state, name)
@@ -533,6 +553,7 @@ fn encode(state: view State) -> String {
     var entry = json.record()
     entry.put_str("name", model.name)
     entry.put_int("next_id", model.next_id)
+    entry.put_bool("junction", model.junction)
     entry.put("fields", json.Value.Arr(move fields))
     entry.put("rows", json.Value.Arr(move rows))
     models.push(entry.value())
@@ -594,7 +615,7 @@ fn decode(source: view String) -> Result<State, String> {
   let models = items(root, "models")?
   for m in 0..models.len() {
     let entry = models.at(m)
-    var model = Model { name: string_of(entry, "name")?, fields: List<Field>.new(), rows: List<Stored>.new(), next_id: int_of(entry, "next_id")? }
+    var model = Model { name: string_of(entry, "name")?, fields: List<Field>.new(), rows: List<Stored>.new(), next_id: int_of(entry, "next_id")?, junction: json.get_bool(entry, "junction").unwrap_or(false) }
     let fields = items(entry, "fields")?
     for f in 0..fields.len() {
       let item = fields.at(f)
@@ -729,17 +750,19 @@ fn replay(state: mut State, line: view String) -> Result<Bool, String> {
   return Ok(true)
 }
 
-fn append(core: view Shared<Core>, line: view String) -> Result<Bool, String> {
+// the records are written with one call
+fn append(core: view Shared<Core>, lines: view List<String>) -> Result<Bool, String> {
   if core.get().path.is_empty() { return Ok(true) }
   if core.get().torn.load() { let _ = rewrite(core)? }
   // the snapshot may have just changed the generation
   let generation = core.get().state.with(|state| state.generation)
-  let record = "{{\"g\":{generation},{line}}}\n"
-  match fs.append("{core.get().path}.log", record) {
+  var records = String.new()
+  for i in 0..lines.len() { records.push_str("{{\"g\":{generation},{lines.at(i)}}}\n") }
+  match fs.append("{core.get().path}.log", records) {
     Ok(_) => {}
     Err(problem) => { core.get().torn.store(true); return Err(problem.message.clone()) }
   }
-  let _ = core.get().logged.add(1)
+  let _ = core.get().logged.add(lines.len())
   return Ok(true)
 }
 
@@ -987,16 +1010,44 @@ fn delete_row(core: view Shared<Core>, event: view Event) -> Result<Bool, String
     Some(problem) => { return Err(move problem) }
     None => {}
   }
-  let line = "\"m\":{quoted(event.model)},\"del\":{event.id}"
-  let _ = append(core, line)?
+  let links = core.get().state.with(|state| links_of(state, event.model, event.id))
+  var lines = List<String>.new()
+  for i in 0..links.len() { lines.push("\"m\":{quoted(links.at(i).0)},\"del\":{links.at(i).1}") }
+  lines.push("\"m\":{quoted(event.model)},\"del\":{event.id}")
+  let _ = append(core, lines)?
   core.get().state.with(|state| {
-    let at = model_index(state, event.model)
-    let slot = row_index(state.models.at(at), event.id)
-    let _ = state.models[at].rows.remove(slot)
+    for i in 0..links.len() { drop_row(state, links.at(i).0, links.at(i).1) }
+    drop_row(state, event.model, event.id)
     return 0
   })
   tidy(core)
   return Ok(true)
+}
+
+fn drop_row(state: mut State, model: view String, id: Int) {
+  let at = model_index(state, model)
+  if at < 0 { return }
+  let slot = row_index(state.models.at(at), id)
+  if slot >= 0 { let _ = state.models[at].rows.remove(slot) }
+}
+
+// the (junction model, row id) pairs that mention the row
+fn links_of(state: view State, model: view String, id: Int) -> List<(String, Int)> {
+  let key = "{id}"
+  var out = List<(String, Int)>.new()
+  for m in 0..state.models.len() {
+    let other = state.models.at(m)
+    if !other.junction { continue }
+    for r in 0..other.rows.len() {
+      for f in 0..other.fields.len() {
+        if other.fields.at(f).target.eq(model) && other.rows.at(r).values.at(f).eq(key) {
+          out.push((other.name.clone(), other.rows.at(r).id))
+          break
+        }
+      }
+    }
+  }
+  return move out
 }
 
 fn deletable(state: view State, model: view String, id: Int) -> Result<Bool, String> {
@@ -1006,6 +1057,7 @@ fn deletable(state: view State, model: view String, id: Int) -> Result<Bool, Str
   let key = "{id}"
   for m in 0..state.models.len() {
     let other = state.models.at(m)
+    if other.junction { continue }
     for f in 0..other.fields.len() {
       let spec = other.fields.at(f)
       match spec.kind {
@@ -1097,7 +1149,9 @@ fn save_row(core: view Shared<Core>, model: view String, id: Int, pairs: view Li
   var encoded = List<json.Value>.new()
   for i in 0..planned.values.len() { encoded.push(json.Value.Str(planned.values.at(i).clone())) }
   let line = "\"m\":{quoted(model)},\"id\":{planned.id},\"v\":{json.to_string(json.Value.Arr(move encoded))}"
-  match append(core, line) {
+  var lines = List<String>.new()
+  lines.push(move line)
+  match append(core, lines) {
     Ok(_) => {}
     Err(problem) => { return Err(single("form", problem)) }
   }
@@ -1117,4 +1171,474 @@ fn write_row(core: view Shared<Core>, model: view String, id: Int, pairs: view L
   let event = save_row(core, model, id, pairs)?
   let _ = notify(core, 1, event)
   return Ok(event.id)
+}
+
+// ---- many-to-many ----
+
+impl Database {
+  /// Link `id` of `owner` with `target` through the relation `name`; true when the link is new.
+  fn link(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, validation.Errors> {
+    let table = "{owner}_{name}"
+    let existing = self.query(table).filter("source", "{id}").filter("target", "{target}")
+    if existing.count() > 0 { return Ok(false) }
+    var pairs = List<(String, String)>.new()
+    pairs.push((String.from("source"), "{id}"))
+    pairs.push((String.from("target"), "{target}"))
+    let _ = self.insert(table, pairs)?
+    return Ok(true)
+  }
+
+  /// False when there was no such link.
+  fn unlink(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String> {
+    let table = "{owner}_{name}"
+    let found = self.query(table).filter("source", "{id}").filter("target", "{target}").all()?
+    for i in 0..found.len() { let _ = self.delete(table, found.at(i).id)? }
+    return Ok(!found.is_empty())
+  }
+
+  /// The rows `id` of `owner` is linked with, in the order they were linked.
+  fn related(view self, owner: view String, name: view String, id: Int) -> List<Row> {
+    let table = "{owner}_{name}"
+    let links = self.filter(table, "source", "{id}")
+    let fields = self.fields(table)
+    var out = List<Row>.new()
+    if fields.len() != 2 { return move out }
+    let target = fields.at(1).target.clone()
+    for i in 0..links.len() {
+      match self.get(target, links.at(i).int("target")) {
+        Some(row) => { out.push(row.clone()) }
+        None => {}
+      }
+    }
+    return move out
+  }
+
+  /// A query on `model`: chain `filter`, `exclude`, `order_by`, `limit`, `offset` and `select_related`, then
+  /// ask for `all`, `first`, `get`, `count`, `values` or `sum`.
+  fn query(view self, model: view String) -> Query {
+    return Query {
+      database: self.handle(), model: model.clone(), clauses: List<Clause>.new(), order: List<String>.new(),
+      related: List<String>.new(), most: -1, skip: 0,
+    }
+  }
+}
+
+// ---- queries ----
+
+struct Clause { path: String, value: String, negated: Bool, group: Int }
+
+derive Clone for Clause
+
+pub struct Query {
+  database: Database,
+  model: String,
+  clauses: List<Clause>,
+  order: List<String>,
+  related: List<String>,
+  most: Int,
+  skip: Int,
+}
+
+fn operator(word: view String) -> Bool {
+  let known = ["exact", "ne", "iexact", "contains", "icontains", "startswith", "endswith", "gt", "gte", "lt", "lte", "in", "isnull"]
+  for i in 0..known.len() {
+    if word.eq(String.from(known[i])) { return true }
+  }
+  return false
+}
+
+impl Query {
+  fn copy(view self) -> Query {
+    return Query {
+      database: self.database.handle(), model: self.model.clone(), clauses: self.clauses.clone(),
+      order: self.order.clone(), related: self.related.clone(), most: self.most, skip: self.skip,
+    }
+  }
+
+  fn clause(view self, path: view String, value: view String, negated: Bool, group: Int) -> Query {
+    var next = self.copy()
+    next.clauses.push(Clause { path: path.clone(), value: value.clone(), negated: negated, group: group })
+    return move next
+  }
+
+  /// Keep the rows matching `field__lookup`; the field may follow relations, as in `category__name__icontains`.
+  /// Lookups: exact (the default), ne, iexact, contains, icontains, startswith, endswith, gt, gte, lt, lte,
+  /// in (values separated by commas) and isnull ("true" or "false"). Through a to-many relation, one related
+  /// row that matches is enough.
+  fn filter(view self, path: view String, value: view String) -> Query { return self.clause(path, value, false, 0) }
+
+  /// Drop the rows that match.
+  fn exclude(view self, path: view String, value: view String) -> Query { return self.clause(path, value, true, 0) }
+
+  /// Keep the rows matching at least one of the (path, value) pairs, as `Q(a) | Q(b)`.
+  fn filter_any(view self, choices: view List<(String, String)>) -> Query {
+    var next = self.copy()
+    var group = 1
+    for i in 0..next.clauses.len() {
+      if next.clauses.at(i).group >= group { group = next.clauses.at(i).group + 1 }
+    }
+    for i in 0..choices.len() {
+      next.clauses.push(Clause { path: choices.at(i).0.clone(), value: choices.at(i).1.clone(), negated: false, group: group })
+    }
+    return move next
+  }
+
+  /// Sort by comma separated fields, `-` for descending; earlier ones weigh more. Ties keep the id order.
+  fn order_by(view self, fields: view String) -> Query {
+    var next = self.copy()
+    let parts = fields.split(",")
+    for i in 0..parts.len() { next.order.push(String.from(parts.at(i).trim())) }
+    return move next
+  }
+
+  fn limit(view self, most: Int) -> Query {
+    var next = self.copy()
+    next.most = most
+    return move next
+  }
+
+  fn offset(view self, skip: Int) -> Query {
+    var next = self.copy()
+    next.skip = skip
+    return move next
+  }
+
+  /// Bring the referenced rows along: their fields appear as `<reference>__<field>` on each row.
+  fn select_related(view self, reference: view String) -> Query {
+    var next = self.copy()
+    next.related.push(reference.clone())
+    return move next
+  }
+
+  fn all(view self) -> Result<List<Row>, String> {
+    return self.database.core.get().state.with(|state| run_query(state, self))
+  }
+
+  fn first(view self) -> Result<Option<Row>, String> {
+    let rows = self.limit(1).all()?
+    if rows.is_empty() { return Ok(None) }
+    return Ok(Some(rows.at(0).clone()))
+  }
+
+  /// The one row of the query; an error when there is none or more than one.
+  fn get(view self) -> Result<Row, String> {
+    let rows = self.limit(2).all()?
+    if rows.is_empty() { return Err("{self.model}: no row matches") }
+    if rows.len() > 1 { return Err("{self.model}: more than one row matches") }
+    return Ok(rows.at(0).clone())
+  }
+
+  /// How many rows `all` would give; 0 for a query that is not valid.
+  fn count(view self) -> Int {
+    match self.all() {
+      Ok(rows) => { return rows.len() }
+      Err(_) => { return 0 }
+    }
+  }
+
+  /// One column of the rows.
+  fn values(view self, field_name: view String) -> Result<List<String>, String> {
+    let rows = self.all()?
+    var out = List<String>.new()
+    for i in 0..rows.len() { out.push(rows.at(i).text(field_name)) }
+    return Ok(move out)
+  }
+
+  fn sum(view self, field_name: view String) -> Result<Int, String> {
+    let rows = self.all()?
+    var total = 0
+    for i in 0..rows.len() { total = total + rows.at(i).int(field_name) }
+    return Ok(total)
+  }
+}
+
+// The values `path` reaches from a row: one for a field or a chain of references, any number through a
+// to-many relation (a many-to-many name, or the name of a model that refers to this one).
+fn reach(state: view State, at: Int, slot: Int, path: view List<String>, step: Int, out: mut List<String>) -> Result<Bool, String> {
+  let model = state.models.at(at)
+  let name = path.at(step).clone()
+  let last = step + 1 == path.len()
+  if name.eq("id") && last {
+    out.push("{model.rows.at(slot).id}")
+    return Ok(true)
+  }
+  let column = field_index(model.fields, name)
+  if column >= 0 {
+    let value = model.rows.at(slot).values.at(column).clone()
+    if last {
+      out.push(move value)
+      return Ok(true)
+    }
+    let spec = model.fields.at(column)
+    match spec.kind {
+      Kind.Reference => {}
+      _ => { return Err("{model.name}.{name} is not a reference") }
+    }
+    let target = model_index(state, spec.target)
+    var id = 0
+    if target < 0 || !value.parse_int(id) { return Ok(true) }
+    let found = row_index(state.models.at(target), id)
+    if found < 0 { return Ok(true) }
+    return reach(state, target, found, path, step + 1, out)
+  }
+  let key = "{model.rows.at(slot).id}"
+  let linked = model_index(state, "{model.name}_{name}")
+  if linked >= 0 && state.models.at(linked).junction {
+    let junction = state.models.at(linked)
+    let target = model_index(state, junction.fields.at(1).target)
+    for r in 0..junction.rows.len() {
+      if !junction.rows.at(r).values.at(0).eq(key) { continue }
+      var id = 0
+      let text = junction.rows.at(r).values.at(1).clone()
+      if !text.parse_int(id) { continue }
+      let found = row_index(state.models.at(target), id)
+      if found < 0 { continue }
+      if last { out.push("{id}") } else { let _ = reach(state, target, found, path, step + 1, out)? }
+    }
+    return Ok(true)
+  }
+  let other = model_index(state, name)
+  if other >= 0 {
+    let back = state.models.at(other)
+    for f in 0..back.fields.len() {
+      let spec = back.fields.at(f)
+      match spec.kind {
+        Kind.Reference => {
+          if !spec.target.eq(model.name) { continue }
+          for r in 0..back.rows.len() {
+            if !back.rows.at(r).values.at(f).eq(key) { continue }
+            if last { out.push("{back.rows.at(r).id}") } else { let _ = reach(state, other, r, path, step + 1, out)? }
+          }
+          return Ok(true)
+        }
+        _ => {}
+      }
+    }
+  }
+  return Err("{model.name} has no field or relation '{name}'")
+}
+
+// whether the path is one the model has, so that a mistake is reported even when there are no rows
+fn check_path(state: view State, at: Int, path: view List<String>, step: Int) -> Result<Bool, String> {
+  let model = state.models.at(at)
+  let name = path.at(step).clone()
+  let last = step + 1 == path.len()
+  if name.eq("id") && last { return Ok(true) }
+  let column = field_index(model.fields, name)
+  if column >= 0 {
+    if last { return Ok(true) }
+    let spec = model.fields.at(column)
+    match spec.kind {
+      Kind.Reference => { return check_path(state, model_index(state, spec.target), path, step + 1) }
+      _ => { return Err("{model.name}.{name} is not a reference") }
+    }
+  }
+  let linked = model_index(state, "{model.name}_{name}")
+  if linked >= 0 && state.models.at(linked).junction {
+    if last { return Ok(true) }
+    return check_path(state, model_index(state, state.models.at(linked).fields.at(1).target), path, step + 1)
+  }
+  let other = model_index(state, name)
+  if other >= 0 {
+    let back = state.models.at(other)
+    for f in 0..back.fields.len() {
+      if back.fields.at(f).target.eq(model.name) {
+        if last { return Ok(true) }
+        return check_path(state, other, path, step + 1)
+      }
+    }
+  }
+  return Err("{model.name} has no field or relation '{name}'")
+}
+
+fn split_path(path: view String) -> List<String> {
+  var out = List<String>.new()
+  let parts = path.split("__")
+  for i in 0..parts.len() { out.push(String.from(parts.at(i))) }
+  return move out
+}
+
+// integers by value, anything else by bytes
+fn compare(a: view String, b: view String) -> Int {
+  var x = 0
+  var y = 0
+  if a.parse_int(x) && b.parse_int(y) {
+    if x < y { return -1 }
+    if x > y { return 1 }
+    return 0
+  }
+  return a.cmp(b)
+}
+
+fn satisfies(found: view String, lookup: view String, wanted: view String) -> Bool {
+  if lookup.eq("exact") { return found.eq(wanted) }
+  if lookup.eq("ne") { return !found.eq(wanted) }
+  if lookup.eq("iexact") { return found.to_lower().eq(wanted.to_lower()) }
+  if lookup.eq("contains") { return found.find(wanted) >= 0 }
+  if lookup.eq("icontains") { return found.to_lower().find(wanted.to_lower()) >= 0 }
+  if lookup.eq("startswith") { return found.starts_with(wanted) }
+  if lookup.eq("endswith") { return found.ends_with(wanted) }
+  if lookup.eq("in") {
+    let parts = wanted.split(",")
+    for i in 0..parts.len() {
+      if found.eq(String.from(parts.at(i))) { return true }
+    }
+    return false
+  }
+  if found.is_empty() { return false }
+  let order = compare(found, wanted)
+  if lookup.eq("gt") { return order > 0 }
+  if lookup.eq("gte") { return order >= 0 }
+  if lookup.eq("lt") { return order < 0 }
+  return order <= 0
+}
+
+struct Test { path: List<String>, lookup: String, value: String, negated: Bool, group: Int }
+
+fn passes(state: view State, at: Int, slot: Int, test: view Test) -> Result<Bool, String> {
+  var found = List<String>.new()
+  let _ = reach(state, at, slot, test.path, 0, found)?
+  var matched = false
+  if test.lookup.eq("isnull") {
+    var empty = true
+    for i in 0..found.len() {
+      if !found.at(i).is_empty() { empty = false }
+    }
+    matched = empty == test.value.eq("true")
+  } else {
+    for i in 0..found.len() {
+      if satisfies(found.at(i), test.lookup, test.value) { matched = true }
+    }
+  }
+  return Ok(matched != test.negated)
+}
+
+struct Sorted { keys: List<String>, row: Row }
+
+fn before(a: view Sorted, b: view Sorted, descending: view List<Bool>) -> Bool {
+  for i in 0..descending.len() {
+    var order = compare(a.keys.at(i), b.keys.at(i))
+    if descending.at(i) { order = -order }
+    if order != 0 { return order < 0 }
+  }
+  return false
+}
+
+fn add_related(state: view State, at: Int, slot: Int, name: view String, row: mut Row) -> Result<Bool, String> {
+  let model = state.models.at(at)
+  let column = field_index(model.fields, name)
+  if column < 0 { return Err("{model.name} has no reference '{name}'") }
+  let spec = model.fields.at(column)
+  let target = model_index(state, spec.target)
+  if target < 0 { return Err("{model.name}.{name} is not a reference") }
+  let other = state.models.at(target)
+  var id = 0
+  var found = -1
+  let value = model.rows.at(slot).values.at(column).clone()
+  if value.parse_int(id) { found = row_index(other, id) }
+  for f in 0..other.fields.len() {
+    row.names.push("{name}__{other.fields.at(f).name}")
+    if found >= 0 { row.values.push(other.rows.at(found).values.at(f).clone()) } else { row.values.push(String.new()) }
+  }
+  return Ok(true)
+}
+
+fn run_query(state: view State, query: view Query) -> Result<List<Row>, String> {
+  let at = model_index(state, query.model)
+  if at < 0 { return Err("unknown model {query.model}") }
+  var tests = List<Test>.new()
+  var groups = 0
+  for i in 0..query.clauses.len() {
+    let clause = query.clauses.at(i)
+    var path = split_path(clause.path)
+    var lookup = String.from("exact")
+    if path.len() > 1 && operator(path.at(path.len() - 1)) { lookup = path.remove(path.len() - 1) }
+    let _ = check_path(state, at, path, 0)?
+    if clause.group > groups { groups = clause.group }
+    tests.push(Test { path: move path, lookup: move lookup, value: clause.value.clone(), negated: clause.negated, group: clause.group })
+  }
+  var orders = List<List<String>>.new()
+  var descending = List<Bool>.new()
+  for i in 0..query.order.len() {
+    var field_path = query.order.at(i).clone()
+    let down = field_path.starts_with("-")
+    if down { field_path = field_path.slice(1, field_path.len()) }
+    let path = split_path(field_path)
+    let _ = check_path(state, at, path, 0)?
+    orders.push(move path)
+    descending.push(down)
+  }
+  var kept = List<Sorted>.new()
+  let model = state.models.at(at)
+  for r in 0..model.rows.len() {
+    var matches = true
+    var any = List<Bool>.new()
+    for g in 0..groups { any.push(false) }
+    for i in 0..tests.len() {
+      let test = tests.at(i)
+      let passed = passes(state, at, r, test)?
+      if test.group == 0 {
+        if !passed { matches = false; break }
+      } else if passed {
+        any[test.group - 1] = true
+      }
+    }
+    for g in 0..groups {
+      if !any.at(g) { matches = false }
+    }
+    if !matches { continue }
+    var keys = List<String>.new()
+    for i in 0..orders.len() {
+      var found = List<String>.new()
+      let _ = reach(state, at, r, orders.at(i), 0, found)?
+      if found.is_empty() { keys.push(String.new()) } else { keys.push(found.at(0).clone()) }
+    }
+    kept.push(Sorted { keys: move keys, row: make_row(model, model.rows.at(r)) })
+  }
+  if !descending.is_empty() { kept = merge_sort(kept, descending) }
+  var out = List<Row>.new()
+  var i = query.skip
+  if i < 0 { i = 0 }
+  while i < kept.len() && (query.most < 0 || out.len() < query.most) {
+    var row = kept.at(i).row.clone()
+    for k in 0..query.related.len() {
+      let _ = add_related(state, at, row_index(model, row.id), query.related.at(k), row)?
+    }
+    out.push(move row)
+    i = i + 1
+  }
+  return Ok(move out)
+}
+
+// stable: equal rows keep their order
+fn merge_sort(items: view List<Sorted>, descending: view List<Bool>) -> List<Sorted> {
+  var from = List<Sorted>.new()
+  for i in 0..items.len() { from.push(Sorted { keys: items.at(i).keys.clone(), row: items.at(i).row.clone() }) }
+  var width = 1
+  while width < from.len() {
+    var into = List<Sorted>.new()
+    var start = 0
+    while start < from.len() {
+      var middle = start + width
+      if middle > from.len() { middle = from.len() }
+      var end = start + width * 2
+      if end > from.len() { end = from.len() }
+      var a = start
+      var b = middle
+      while a < middle || b < end {
+        var take = a
+        if a >= middle || (b < end && before(from.at(b), from.at(a), descending)) {
+          take = b
+          b = b + 1
+        } else {
+          a = a + 1
+        }
+        into.push(Sorted { keys: from.at(take).keys.clone(), row: from.at(take).row.clone() })
+      }
+      start = end
+    }
+    from = move into
+    width = width * 2
+  }
+  return move from
 }

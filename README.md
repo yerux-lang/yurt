@@ -118,6 +118,27 @@ unless the view set that header itself. Change them with `app.secure(policy)`, s
 `YURT_SUPERUSER_PASSWORD`), `dumpdata [FILE]`, `loaddata FILE` and `flush --yes`. A dump includes password
 hashes; load only files you trust, since values are not validated again.
 
+## Queries and relations
+
+```yerux
+let books = database.query("product")
+    .filter("category__name", "Books")
+    .filter("price__lt", "5000")
+    .exclude("tags__name", "sale")
+    .order_by("-price,name")
+    .select_related("category")
+    .limit(10)
+    .all()?
+let _ = books.at(0).text("category__name")
+```
+
+Lookups are `exact`, `ne`, `iexact`, `contains`, `icontains`, `startswith`, `endswith`, `gt`, `gte`, `lt`,
+`lte`, `in` (comma separated) and `isnull`; numbers compare by value. A path follows references, a
+many-to-many relation by its name, and a reference back by the other model's name (`product__price` on
+`category`). `filter_any` is an OR. A query scans the rows in memory: there are no indexes. A many-to-many
+relation is declared with `db.Op.CreateRelation(owner, name, target)` in a migration and used with
+`database.link`, `unlink` and `related`.
+
 ## Services
 
 | Module | What it does |
@@ -139,7 +160,7 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, unique fields, save and delete hooks, append-log storage | relations beyond a foreign key, query expressions, aggregates, transactions, other backends, `makemigrations` |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, sum, unique fields, hooks, append-log storage | one-to-one, cascade options, annotations and grouping, `F` expressions, indexes, transactions, other backends, `makemigrations`, many-to-many in the admin |
 | Forms | field controls, errors, CSRF, forms from models, uploads | form classes with custom widgets and validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, permissions, login and logout | groups, password change and reset, password validators |
