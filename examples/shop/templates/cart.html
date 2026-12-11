@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ t.cart }}</h1>
+{% if lines %}
+<ul>{% for line in lines %}<li>{{ line.quantity }} × {{ line.name }} = {{ line.amount }}</li>{% endfor %}</ul>
+<p>{{ t.total }}: {{ total }}</p>
+<form method="post" action="/checkout/">
+<input type="hidden" name="csrf_token" value="{{ token }}">
+<label>{{ t.email }} <input type="email" name="email" required></label>
+<button>{{ t.checkout }}</button>
+</form>
+{% else %}
+<p>{{ t.empty }}</p>
+{% endif %}
+{% endblock %}

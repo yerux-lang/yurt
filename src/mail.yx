@@ -1,0 +1,160 @@
+// Outgoing mail, as `django.core.mail`: a message and the backend that takes it.
+import std.crypto
+import std.fs
+import std.net
+import std.path
+import std.time
+
+pub struct Message { from: String, to: List<String>, subject: String, text: String, html: String }
+
+pub fn message(from: view String, to: view String, subject: view String, text: view String) -> Message {
+  var recipients = List<String>.new()
+  recipients.push(to.clone())
+  return Message { from: from.clone(), to: move recipients, subject: subject.clone(), text: text.clone(), html: String.new() }
+}
+
+pub enum Backend {
+  /// print to standard output
+  Console,
+  /// one `.eml` file per message in this directory
+  Files(String),
+  /// keep in memory, for tests; read with `outbox`
+  Memory,
+  /// an SMTP relay at an IP address and port, without TLS or authentication: a relay on the same host or a
+  /// private network
+  Smtp(String, Int),
+}
+
+pub struct Mailer { backend: Backend, sent: Shared<Locked<List<String>>> }
+
+pub fn mailer(backend: Backend) -> Mailer {
+  return Mailer { backend: move backend, sent: Shared.new(Locked.new(List<String>.new())) }
+}
+
+fn address(value: view String) -> Bool {
+  if value.find("@") <= 0 || value.len() > 254 { return false }
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if b <= 32 || b == 127 || b == 60 || b == 62 || b == 44 { return false }
+  }
+  return true
+}
+
+fn one_line(value: view String) -> Bool { return !value.contains("\r") && !value.contains("\n") }
+
+fn two(n: Int) -> String {
+  if n < 10 { return "0{n}" }
+  return "{n}"
+}
+
+fn date() -> String {
+  let days: [Text; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+  let months: [Text; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  let seconds = time.unix_secs()
+  let now = time.utc_from_unix(seconds)
+  return "{days.at((seconds / 86400) % 7)}, {two(now.day)} {months.at(now.month - 1)} {now.year} {two(now.hour)}:{two(now.minute)}:{two(now.second)} +0000"
+}
+
+fn crlf(text: view String) -> String {
+  return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+}
+
+/// The message as it goes on the wire. Refuses addresses and subjects that could add headers.
+pub fn render(mail: view Message) -> Result<String, String> {
+  if !address(mail.from) { return Err("invalid sender address") }
+  if mail.to.is_empty() { return Err("the message has no recipient") }
+  for i in 0..mail.to.len() {
+    if !address(mail.to.at(i)) { return Err("invalid recipient address") }
+  }
+  if !one_line(mail.subject) { return Err("the subject has a line break") }
+  var out = "Date: {date()}\r\nFrom: {mail.from}\r\nTo: {mail.to.join(", ")}\r\nSubject: {mail.subject}\r\nMIME-Version: 1.0\r\n"
+  let plain = "Content-Type: text/plain; charset=utf-8\r\n\r\n{crlf(mail.text)}\r\n"
+  if mail.html.is_empty() {
+    out.push_str(plain)
+    return Ok(move out)
+  }
+  let boundary = match crypto.random_hex(16) {
+    Ok(value) => { move value }
+    Err(_) => { return Err("no random bytes for the boundary") }
+  }
+  out.push_str("Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n")
+  out.push_str("--{boundary}\r\n{plain}")
+  out.push_str("--{boundary}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{crlf(mail.html)}\r\n--{boundary}--\r\n")
+  return Ok(move out)
+}
+
+// one reply, possibly of several lines, whose code must start with `wanted`
+fn expect(stream: mut net.TcpStream, wanted: view String) -> Result<Bool, String> {
+  for _ in 0..100 {
+    let line = net.read_until(stream, "\r\n", 4096).map_err(|problem| problem.message.clone())?
+    if line.len() < 4 { return Err("SMTP: short reply") }
+    if line.byte(3) == 45 { continue }
+    if !line.starts_with(wanted) { return Err("SMTP: the server answered {line.trim()}") }
+    return Ok(true)
+  }
+  return Err("SMTP: endless reply")
+}
+
+fn command(stream: mut net.TcpStream, line: view String, wanted: view String) -> Result<Bool, String> {
+  let _ = net.write(stream, "{line}\r\n").map_err(|problem| problem.message.clone())?
+  return expect(stream, wanted)
+}
+
+fn deliver(host: view String, port: Int, mail: view Message, wire: view String) -> Result<Bool, String> {
+  let target = net.SocketAddr { ip: host.clone(), port: port }
+  var stream = net.connect_timeout(target, 5000).map_err(|problem| problem.message.clone())?
+  let _ = net.set_read_timeout(stream, 10000).map_err(|problem| problem.message.clone())?
+  let _ = net.set_write_timeout(stream, 10000).map_err(|problem| problem.message.clone())?
+  let _ = expect(stream, "220")?
+  let _ = command(stream, "EHLO localhost", "250")?
+  let _ = command(stream, "MAIL FROM:<{mail.from}>", "250")?
+  for i in 0..mail.to.len() { let _ = command(stream, "RCPT TO:<{mail.to.at(i)}>", "250")? }
+  let _ = command(stream, "DATA", "354")?
+  // a line that starts with a dot gets another one
+  var data = wire.replace("\r\n.", "\r\n..")
+  data.push_str(".")
+  let _ = command(stream, data, "250")?
+  let _ = command(stream, "QUIT", "221")?
+  return Ok(true)
+}
+
+impl Mailer {
+  /// Another handle to the same backend and outbox.
+  fn handle(view self) -> Mailer {
+    var backend = Backend.Console
+    match self.backend {
+      Backend.Console => {}
+      Backend.Files(directory) => { backend = Backend.Files(directory.clone()) }
+      Backend.Memory => { backend = Backend.Memory }
+      Backend.Smtp(host, port) => { backend = Backend.Smtp(host.clone(), port) }
+    }
+    return Mailer { backend: move backend, sent: self.sent.clone() }
+  }
+
+  fn send(view self, mail: view Message) -> Result<Bool, String> {
+    let wire = render(mail)?
+    match self.backend {
+      Backend.Console => { print(wire) }
+      Backend.Files(directory) => {
+        let name = match crypto.random_hex(8) {
+          Ok(value) => { move value }
+          Err(_) => { return Err("no random bytes for the file name") }
+        }
+        let file = path.join(directory, "{time.unix_millis()}-{name}.eml")
+        let _ = fs.write(file, wire).map_err(|problem| problem.message.clone())?
+      }
+      Backend.Memory => {
+        let kept = wire.clone()
+        self.sent.get().with(|sent| {
+          sent.push(kept.clone())
+          return 0
+        })
+      }
+      Backend.Smtp(host, port) => { let _ = deliver(host, port, mail, wire)? }
+    }
+    return Ok(true)
+  }
+
+  /// What the `Memory` backend has kept.
+  fn outbox(view self) -> List<String> { return self.sent.get().with(|sent| sent.clone()) }
+}

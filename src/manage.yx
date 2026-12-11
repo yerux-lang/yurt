@@ -1,0 +1,68 @@
+// The management commands of `django-admin` for a database and its migration plan.
+import accounts
+import db
+import std.env
+import std.fs
+import std.validation
+
+const USAGE: Text = "commands: migrate | showmigrations | createsuperuser NAME | dumpdata [FILE] | loaddata FILE | flush --yes"
+
+fn migrate(database: view db.Database, plan: view List<db.Migration>) -> Int {
+  match database.migrate(plan) {
+    Ok(count) => { print("applied {count} migrations"); return 0 }
+    Err(problem) => { print(problem); return 1 }
+  }
+}
+
+/// Runs `args` (the command and its arguments) and returns the exit code: 0 done, 1 failed, 2 wrong usage.
+/// `createsuperuser` reads the password from `YURT_SUPERUSER_PASSWORD`.
+pub fn run(database: view db.Database, plan: view List<db.Migration>, args: view List<String>) -> Int {
+  if args.is_empty() { print(USAGE); return 2 }
+  let command = args.at(0).clone()
+  if command.eq("migrate") && args.len() == 1 { return migrate(database, plan) }
+  if command.eq("showmigrations") && args.len() == 1 {
+    let applied = database.applied()
+    for i in 0..plan.len() {
+      var mark = " "
+      if applied.contains(plan.at(i).name) { mark = "X" }
+      print("[{mark}] {plan.at(i).name}")
+    }
+    return 0
+  }
+  if command.eq("createsuperuser") && args.len() == 2 {
+    let password = match env.get("YURT_SUPERUSER_PASSWORD") {
+      Some(value) => { move value }
+      None => { print("set YURT_SUPERUSER_PASSWORD (8 characters or more)"); return 2 }
+    }
+    match accounts.create_user(database, args.at(1), password, "superuser") {
+      Ok(id) => { print("created user {id}"); return 0 }
+      Err(errors) => { print(validation.display(errors)); return 1 }
+    }
+  }
+  if command.eq("dumpdata") && args.len() <= 2 {
+    let dumped = database.dump()
+    if args.len() == 1 { print(dumped); return 0 }
+    match fs.write(args.at(1), dumped) {
+      Ok(_) => { return 0 }
+      Err(problem) => { print(problem.message); return 1 }
+    }
+  }
+  if command.eq("loaddata") && args.len() == 2 {
+    let source = match fs.read_to_string(args.at(1)) {
+      Ok(value) => { move value }
+      Err(problem) => { print(problem.message); return 1 }
+    }
+    match database.load_dump(source) {
+      Ok(count) => { print("loaded {count} rows"); return 0 }
+      Err(problem) => { print(problem); return 1 }
+    }
+  }
+  if command.eq("flush") && args.len() == 2 && args.at(1).eq("--yes") {
+    match database.flush() {
+      Ok(count) => { print("deleted {count} rows"); return 0 }
+      Err(problem) => { print(problem); return 1 }
+    }
+  }
+  print(USAGE)
+  return 2
+}

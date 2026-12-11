@@ -1,0 +1,147 @@
+import cache
+import i18n
+import mail
+import tasks
+import uploads
+import std.http.server
+import std.net
+import std.time
+
+test "the cache expires, evicts and counts" {
+  let store = cache.cache(2)
+  store.set("a", "1", 0)
+  store.set("b", "x", 20)
+  assert(store.get("a").unwrap().eq("1") && !store.add("a", "2", 0))
+  assert(store.incr("a", 4).unwrap() == 5 && store.incr("b", 1).is_none())
+  time.sleep_ms(40)
+  assert(store.get("b").is_none() && store.add("b", "y", 0))
+  store.set("c", "z", 0)
+  assert(store.get("a").is_none() && store.get("c").is_some())
+  assert(store.delete("c") && !store.delete("c"))
+}
+
+test "translation falls back, formats, pluralizes and negotiates" {
+  var words = i18n.catalog("en")
+  words.add("en", "hello", "Hello {{name}}")
+  words.add("en", "item.one", "{{count}} item")
+  words.add("en", "item.other", "{{count}} items")
+  let _ = words.load("es", "{{\"hello\":\"Hola {{name}}\"}}").unwrap()
+  var values = List<(String, String)>.new()
+  values.push((String.from("name"), String.from("Ada")))
+  assert(words.format("es", "hello", values).eq("Hola Ada"))
+  assert(words.plural("es", "item", 2).eq("2 items") && words.plural("en", "item", 1).eq("1 item"))
+  assert(words.text("es", "nope").eq("nope"))
+  assert(words.negotiate("fr, es-CO;q=0.9, en;q=0.4").eq("es"))
+  assert(words.negotiate("de").eq("en"))
+}
+
+struct Flaky { good: String }
+
+impl tasks.Worker for Flaky {
+  fn perform(view self, task: view tasks.Task) -> Result<Bool, String> {
+    if task.payload.eq(self.good) { return Ok(true) }
+    return Err("broken")
+  }
+}
+
+test "tasks run, wait for their time and give up after their attempts" {
+  let queue = tasks.queue(2, 0)
+  let _ = queue.enqueue("send", "ok")
+  let _ = queue.enqueue("send", "bad")
+  let _ = queue.enqueue_in("send", "ok", 60000)
+  let worker = Flaky { good: String.from("ok") }
+  assert(queue.run_due(worker) == 2 && queue.pending() == 2 && queue.failures().is_empty())
+  assert(queue.run_due(worker) == 1 && queue.pending() == 1)
+  let failed = queue.failures()
+  assert(failed.len() == 1 && failed.at(0).problem.eq("broken"))
+}
+
+test "a worker thread drains the queue and stops" {
+  let queue = tasks.queue(1, 0)
+  let _ = queue.enqueue("send", "ok")
+  let background = queue.handle()
+  scope {
+    spawn move {
+      let worker = Flaky { good: String.from("ok") }
+      background.run(worker)
+    }
+    var waited = 0
+    while queue.pending() > 0 && waited < 200 {
+      time.sleep_ms(10)
+      waited = waited + 1
+    }
+    queue.stop()
+  }
+  assert(queue.pending() == 0 && queue.failures().is_empty())
+}
+
+test "mail is kept in memory and cannot grow headers" {
+  let sender = mail.mailer(mail.Backend.Memory)
+  var note = mail.message("shop@example.com", "ada@example.com", "Order", "line\n.dot")
+  note.html = String.from("<p>line</p>")
+  assert(sender.send(note).is_ok())
+  let kept = sender.outbox()
+  assert(kept.len() == 1 && kept.at(0).contains("Subject: Order\r\n") && kept.at(0).contains("multipart/alternative"))
+  assert(sender.send(mail.message("shop@example.com", "ada@example.com", "a\r\nBcc: x@y.z", "")).is_err())
+  assert(sender.send(mail.message("shop@example.com", "a@b.c>\r\nRCPT", "s", "")).is_err())
+}
+
+fn say(stream: mut net.TcpStream, reply: view String) {
+  let _ = net.write(stream, reply)
+}
+
+// a relay that accepts one message and returns what it was told
+fn relay(listener: view net.TcpListener) -> String {
+  var heard = String.new()
+  var stream = match net.accept(listener) {
+    Ok(value) => { move value }
+    Err(_) => { return move heard }
+  }
+  let _ = net.set_read_timeout(stream, 5000)
+  say(stream, "220 test\r\n")
+  var data = false
+  for _ in 0..100 {
+    let line = match net.read_until(stream, "\r\n", 4096) {
+      Ok(value) => { move value }
+      Err(_) => { break }
+    }
+    heard.push_str(line)
+    if data {
+      if line.eq(".\r\n") { data = false; say(stream, "250 queued\r\n") }
+      continue
+    }
+    if line.starts_with("EHLO") { say(stream, "250-test\r\n250 OK\r\n") }
+    else if line.starts_with("DATA") { data = true; say(stream, "354 go\r\n") }
+    else if line.starts_with("QUIT") { say(stream, "221 bye\r\n"); break }
+    else { say(stream, "250 OK\r\n") }
+  }
+  return move heard
+}
+
+test "mail goes to an SMTP relay with dots stuffed" {
+  let listener = net.listen(net.address("127.0.0.1", 0).unwrap()).unwrap()
+  let _ = net.set_accept_timeout(listener, 5000).unwrap()
+  let port = net.listener_local_addr(listener).unwrap().port
+  let sender = mail.mailer(mail.Backend.Smtp(String.from("127.0.0.1"), port))
+  var heard = String.new()
+  scope {
+    let server_side = spawn move { return relay(listener) }
+    assert(sender.send(mail.message("shop@example.com", "ada@example.com", "Hi", "a\n.b")).is_ok())
+    heard = server_side.join().unwrap()
+  }
+  assert(heard.contains("RCPT TO:<ada@example.com>\r\n"))
+  assert(heard.contains("\r\n..b\r\n.\r\n"))
+}
+
+fn part(filename: view String, data: view String) -> server.Part {
+  return server.Part { name: String.from("image"), filename: filename.clone(), content_type: String.new(), data: data.clone() }
+}
+
+test "uploads are checked by size, extension and content" {
+  let rules = uploads.images(64)
+  assert(uploads.check(part("a.GIF", "GIF89a..."), rules).unwrap().eq("gif"))
+  assert(uploads.check(part("a.gif", "<script>"), rules).is_err())
+  assert(uploads.check(part("a.html", "GIF89a"), rules).is_err())
+  assert(uploads.check(part("gif", "GIF89a"), rules).is_err())
+  assert(uploads.check(part("a.gif", ""), rules).is_err())
+}

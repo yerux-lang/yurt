@@ -1,0 +1,110 @@
+// Message catalogues: translation, plurals and the choice of language from `Accept-Language`.
+import std.json
+
+pub struct Catalog { fallback: String, languages: List<String>, messages: Map<String, String> }
+
+pub fn catalog(fallback: view String) -> Catalog {
+  var languages = List<String>.new()
+  languages.push(fallback.clone())
+  return Catalog { fallback: fallback.clone(), languages: move languages, messages: Map<String, String>.new() }
+}
+
+// "q=0.8" in thousandths
+fn weight(parameters: view String) -> Int {
+  let at = parameters.find("q=")
+  if at < 0 { return 1000 }
+  let text = String.from(parameters.slice(at + 2, parameters.len()).trim())
+  if text.starts_with("1") { return 1000 }
+  var total = 0
+  var scale = 100
+  var i = 2
+  while i < text.len() && scale > 0 {
+    let b = text.byte(i)
+    if b < 48 || b > 57 { break }
+    total = total + (b - 48) * scale
+    scale = scale / 10
+    i = i + 1
+  }
+  return total
+}
+
+impl Catalog {
+  fn add(mut self, language: view String, key: view String, text: view String) {
+    if !self.languages.contains(language) { self.languages.push(language.clone()) }
+    self.messages.insert("{language}\n{key}", text.clone())
+  }
+
+  /// A JSON object of key and text.
+  fn load(mut self, language: view String, source: view String) -> Result<Bool, String> {
+    let parsed = match json.parse(source) {
+      Ok(value) => { move value }
+      Err(problem) => { return Err("catalogue {language}: {problem}") }
+    }
+    match parsed {
+      Obj(members) => {
+        for i in 0..members.len() {
+          match json.as_str(members.at(i).value) {
+            Some(text) => { self.add(language, members.at(i).key, text) }
+            None => { return Err("catalogue {language}: '{members.at(i).key}' is not a string") }
+          }
+        }
+        return Ok(true)
+      }
+      _ => { return Err("catalogue {language}: not an object") }
+    }
+  }
+
+  /// The text of `key`, else in the fallback language, else the key itself.
+  fn text(view self, language: view String, key: view String) -> String {
+    var at = self.messages.find("{language}\n{key}")
+    if at < 0 { at = self.messages.find("{self.fallback}\n{key}") }
+    if at < 0 { return key.clone() }
+    return self.messages.vals.at(at).clone()
+  }
+
+  /// `text` with each `{{name}}` replaced by its value. The result is not escaped.
+  fn format(view self, language: view String, key: view String, values: view List<(String, String)>) -> String {
+    var out = self.text(language, key)
+    for i in 0..values.len() { out = out.replace("{{{values.at(i).0}}}", values.at(i).1) }
+    return move out
+  }
+
+  /// `<key>.one` for 1 and `<key>.other` otherwise, with `{{count}}` replaced.
+  fn plural(view self, language: view String, key: view String, count: Int) -> String {
+    var form = "other"
+    if count == 1 { form = "one" }
+    var values = List<(String, String)>.new()
+    values.push((String.from("count"), "{count}"))
+    return self.format(language, "{key}.{form}", values)
+  }
+
+  /// The best catalogue language for an `Accept-Language` value; `es-CO` falls back to `es`.
+  fn negotiate(view self, accept: view String) -> String {
+    var best = self.fallback.clone()
+    var best_weight = 0
+    let wanted = accept.split(",")
+    for i in 0..wanted.len() {
+      let entry = String.from(wanted.at(i).trim())
+      var tag = entry.clone()
+      var parameters = String.new()
+      let semicolon = entry.find(";")
+      if semicolon >= 0 {
+        tag = String.from(entry.slice(0, semicolon).trim())
+        parameters = entry.slice(semicolon + 1, entry.len())
+      }
+      let q = weight(parameters)
+      if q <= best_weight { continue }
+      var primary = tag.clone()
+      let dash = tag.find("-")
+      if dash > 0 { primary = tag.slice(0, dash) }
+      if self.languages.contains(tag) {
+        best = move tag
+        best_weight = q
+      } else if self.languages.contains(primary) {
+        best = move primary
+        best_weight = q
+      }
+    }
+    return move best
+  }
+}

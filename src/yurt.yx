@@ -2,6 +2,7 @@ import accounts
 import auth
 import autoadmin
 import db
+import security
 import templates
 import urls
 import std.http.server
@@ -97,6 +98,8 @@ pub struct App<S> {
   routes: Router<S>,
   roles: accounts.Roles,
   admin: autoadmin.Site,
+  /// the security headers of every answer
+  headers: security.Policy,
   /// whether /accounts/ and /admin/ are served and permissions come from the database
   installed: Bool,
 }
@@ -106,7 +109,8 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
   return App<S> {
     state: move state,
     services: Services { accounts: move sessions, templates: move pages, urls: move names, database: db.memory() },
-    routes: move routes, roles: accounts.roles(), admin: autoadmin.site("Administration"), installed: false,
+    routes: move routes, roles: accounts.roles(), admin: autoadmin.site("Administration"),
+    headers: security.defaults(), installed: false,
   }
 }
 
@@ -178,6 +182,9 @@ fn serve_request<S>(app: view App<S>, req: view server.Request) -> Response {
 }
 
 impl < S > App<S> {
+  /// Change the security headers; `security.defaults()` apply otherwise.
+  fn secure(mut self, policy: security.Policy) { self.headers = move policy }
+
   /// Use `database` (migrate it first), with the login pages under /accounts/ and the admin under /admin/.
   fn install(mut self, database: db.Database, roles: accounts.Roles, admin: autoadmin.Site) {
     self.services.database = move database
@@ -194,6 +201,7 @@ impl < S > server.Handler for App<S> {
       let middleware = self.routes.after.at(self.routes.after.len() - i - 1)
       middleware(self.state, req, answer)
     }
+    security.apply(self.headers, answer)
     return move answer
   }
 }

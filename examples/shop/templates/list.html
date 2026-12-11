@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+<ul>
+{% for p in products %}
+<li><a href="/product/{{ p.id }}/">{{ p.name }}</a> {{ p.price }}</li>
+{% endfor %}
+</ul>
+<p>{% if previous %}<a href="/?page={{ previous }}">{{ t.previous }}</a>{% endif %} {% if next %}<a href="/?page={{ next }}">{{ t.next }}</a>{% endif %}</p>
+{% endblock %}

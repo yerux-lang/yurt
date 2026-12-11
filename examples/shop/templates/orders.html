@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ t.orders }}</h1>
+<ul>{% for order in orders %}<li>#{{ order.id }} · {{ order.total }}</li>{% endfor %}</ul>
+{% endblock %}

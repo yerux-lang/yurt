@@ -1,0 +1,104 @@
+// A per-process cache with expiry, as Django's local-memory backend.
+import std.time
+
+struct Item { value: String, expires_ms: Int }
+
+derive Clone for Item
+
+pub struct Cache { items: Shared<Locked<Map<String, Item>>>, max_entries: Int }
+
+pub fn cache(max_entries: Int) -> Cache {
+  return Cache { items: Shared.new(Locked.new(Map<String, Item>.new())), max_entries: max_entries }
+}
+
+fn now_ms() -> Int { return time.monotonic_ns() / 1000000 }
+
+// the value of a live entry; an expired one is removed
+fn live(items: mut Map<String, Item>, key: view String, now: Int) -> Option<String> {
+  let at = items.find(key)
+  if at < 0 { return None }
+  let item = items.vals.at(at).clone()
+  if item.expires_ms != 0 && item.expires_ms <= now {
+    let _ = items.remove(key)
+    return None
+  }
+  return Some(item.value.clone())
+}
+
+fn put(items: mut Map<String, Item>, key: view String, value: view String, expires: Int, limit: Int, now: Int) {
+  if items.find(key) < 0 && items.len() >= limit {
+    var dead = List<String>.new()
+    for i in 0..items.len() {
+      let end = items.vals.at(i).expires_ms
+      if end != 0 && end <= now { dead.push(items.keys.at(i).clone()) }
+    }
+    for i in 0..dead.len() { let _ = items.remove(dead.at(i)) }
+    // still full: the oldest goes
+    if items.len() >= limit && items.len() > 0 {
+      let first = items.keys.at(0).clone()
+      let _ = items.remove(first)
+    }
+  }
+  items.insert(key.clone(), Item { value: value.clone(), expires_ms: expires })
+}
+
+fn deadline(ttl_ms: Int, now: Int) -> Int {
+  if ttl_ms <= 0 { return 0 }
+  return now + ttl_ms
+}
+
+impl Cache {
+  fn handle(view self) -> Cache { return Cache { items: self.items.clone(), max_entries: self.max_entries } }
+
+  fn get(view self, key: view String) -> Option<String> {
+    let now = now_ms()
+    return self.items.get().with(|items| live(items, key, now))
+  }
+
+  /// Keep `value` for `ttl_ms` milliseconds; 0 keeps it until it is evicted.
+  fn set(view self, key: view String, value: view String, ttl_ms: Int) {
+    let now = now_ms()
+    let limit = self.max_entries
+    self.items.get().with(|items| {
+      put(items, key, value, deadline(ttl_ms, now), limit, now)
+      return 0
+    })
+  }
+
+  /// `set` only if there is no live value; whether it did.
+  fn add(view self, key: view String, value: view String, ttl_ms: Int) -> Bool {
+    let now = now_ms()
+    let limit = self.max_entries
+    return self.items.get().with(|items| {
+      if live(items, key, now).is_some() { return false }
+      put(items, key, value, deadline(ttl_ms, now), limit, now)
+      return true
+    })
+  }
+
+  /// Add `delta` to a live integer value, keeping its expiry.
+  fn incr(view self, key: view String, delta: Int) -> Option<Int> {
+    let now = now_ms()
+    return self.items.get().with(|items| {
+      let value = match live(items, key, now) {
+        Some(found) => { move found }
+        None => { return Option<Int>.None }
+      }
+      var n = 0
+      if !value.parse_int(n) { return Option<Int>.None }
+      let at = items.find(key)
+      let end = items.vals.at(at).expires_ms
+      items.insert(key.clone(), Item { value: "{n + delta}", expires_ms: end })
+      return Some(n + delta)
+    })
+  }
+
+  fn delete(view self, key: view String) -> Bool { return self.items.get().with(|items| items.remove(key)) }
+
+  fn clear(view self) {
+    self.items.get().with(|items| {
+      items.clear()
+      return 0
+    })
+  }
+}

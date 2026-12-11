@@ -1,0 +1,76 @@
+// Uploaded files: size, extension and signature checks, and storage under a name the server chooses.
+import std.crypto
+import std.fs
+import std.http.server
+import std.path
+
+pub struct Rules { max_bytes: Int, extensions: List<String> }
+
+pub fn rules(max_bytes: Int, extensions: List<String>) -> Rules {
+  return Rules { max_bytes: max_bytes, extensions: move extensions }
+}
+
+pub fn images(max_bytes: Int) -> Rules {
+  var allowed = List<String>.new()
+  allowed.push(String.from("png"))
+  allowed.push(String.from("jpg"))
+  allowed.push(String.from("jpeg"))
+  allowed.push(String.from("gif"))
+  allowed.push(String.from("webp"))
+  return rules(max_bytes, move allowed)
+}
+
+fn has_at(data: view String, at: Int, bytes: view [Int]) -> Bool {
+  if data.len() < at + bytes.len() { return false }
+  for i in 0..bytes.len() {
+    if data.byte(at + i) != bytes.at(i) { return false }
+  }
+  return true
+}
+
+// whether the first bytes are those of the type the extension claims; types without a signature pass
+fn genuine(extension: view String, data: view String) -> Bool {
+  if extension.eq("png") { return has_at(data, 0, [137, 80, 78, 71, 13, 10, 26, 10]) }
+  if extension.eq("jpg") || extension.eq("jpeg") { return has_at(data, 0, [255, 216, 255]) }
+  if extension.eq("gif") { return data.starts_with("GIF87a") || data.starts_with("GIF89a") }
+  if extension.eq("webp") { return data.starts_with("RIFF") && has_at(data, 8, [87, 69, 66, 80]) }
+  if extension.eq("pdf") { return data.starts_with("%PDF-") }
+  return true
+}
+
+/// The extension to store `part` under, or why it is refused.
+pub fn check(part: view server.Part, allowed: view Rules) -> Result<String, String> {
+  if part.data.is_empty() { return Err("the file is empty") }
+  if part.data.len() > allowed.max_bytes { return Err("the file is larger than {allowed.max_bytes} bytes") }
+  let pieces = part.filename.split(".")
+  if pieces.len() < 2 { return Err("the file name has no extension") }
+  let extension = String.from(pieces.at(pieces.len() - 1)).to_lower()
+  if !allowed.extensions.contains(extension) { return Err("files of type '{extension}' are not accepted") }
+  if !genuine(extension, part.data) { return Err("the content is not a {extension} file") }
+  return Ok(move extension)
+}
+
+/// Check and write `part` into the existing `directory`; returns the new file's name. The sender's name is
+/// never used.
+pub fn save(part: view server.Part, directory: view String, allowed: view Rules) -> Result<String, String> {
+  let extension = check(part, allowed)?
+  let random = match crypto.random_hex(16) {
+    Ok(value) => { move value }
+    Err(_) => { return Err("no random bytes for the file name") }
+  }
+  let name = "{random}.{extension}"
+  let destination = path.join(directory, name)
+  var options = fs.options()
+  options.read = false
+  options.write = true
+  options.create_new = true
+  options.mode = 420
+  var file = fs.open_with(destination, options).map_err(|problem| problem.message.clone())?
+  let written = file.write_str(part.data)
+  let closed = fs.close(move file)
+  if written.is_err() || closed.is_err() {
+    let _ = fs.remove_file(destination)
+    return Err("could not write the file")
+  }
+  return Ok(move name)
+}

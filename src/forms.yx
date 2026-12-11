@@ -129,3 +129,75 @@ pub fn messages(errors: view validation.Errors, name: view String) -> String {
   if out.is_empty() { return move out }
   return "<ul class=\"errors\">{out}</ul>"
 }
+
+/// The fields and files of a posted `multipart/form-data` form whose CSRF token matched.
+pub struct Upload { fields: List<(String, String)>, files: List<server.Part> }
+
+pub fn secure_upload(raw: view server.Request, accounts: view auth.Auth) -> Result<Upload, server.Response> {
+  let parts = match server.multipart(raw, 32) {
+    Ok(value) => { move value }
+    Err(problem) => { return Err(server.text(400, problem)) }
+  }
+  var result = Upload { fields: List<(String, String)>.new(), files: List<server.Part>.new() }
+  var token = String.new()
+  var tokens = 0
+  for i in 0..parts.len() {
+    let part = parts.at(i)
+    if !part.filename.is_empty() {
+      result.files.push(server.Part { name: part.name.clone(), filename: part.filename.clone(), content_type: part.content_type.clone(), data: part.data.clone() })
+    } else if part.name.eq("csrf_token") {
+      tokens = tokens + 1
+      token = part.data.clone()
+    } else {
+      result.fields.push((part.name.clone(), part.data.clone()))
+    }
+  }
+  if tokens != 1 || !accounts.csrf_valid(raw, token) { return Err(server.text(403, "bad CSRF token")) }
+  return Ok(move result)
+}
+
+// the (id, label) pairs of a reference: the label is the first text field of the target
+fn options_of(database: view db.Database, target: view String) -> List<(String, String)> {
+  let fields = database.fields(target)
+  var label_field = String.new()
+  for i in 0..fields.len() {
+    match fields.at(i).kind {
+      db.Kind.Text => { label_field = fields.at(i).name.clone(); break }
+      _ => {}
+    }
+  }
+  let rows = database.all(target)
+  var out = List<(String, String)>.new()
+  for i in 0..rows.len() {
+    var text = rows.at(i).text(label_field)
+    if text.is_empty() { text = "{target} {rows.at(i).id}" }
+    out.push(("{rows.at(i).id}", move text))
+  }
+  return move out
+}
+
+/// A whole form generated from a model, as `ModelForm`: the fields named in `include` (all when empty), their
+/// current values and errors, and the CSRF token. Pass what comes back to `complete`, then `insert` or `update`.
+pub fn model_form(database: view db.Database, model: view String, include: view List<String>, current: view List<(String, String)>, errors: view validation.Errors, token: view String, action: view String) -> String {
+  var out = "<form method=\"post\" action=\"{template.escape(action)}\">"
+  out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"{template.escape(token)}\">")
+  out.push_str(messages(errors, "form"))
+  let fields = database.fields(model)
+  for i in 0..fields.len() {
+    let spec = fields.at(i)
+    if !include.is_empty() && !include.contains(spec.name) { continue }
+    var options = List<(String, String)>.new()
+    match spec.kind {
+      db.Kind.Reference => { options = options_of(database, spec.target) }
+      _ => {}
+    }
+    var filled = value(current, spec.name)
+    if filled.is_empty() { filled = spec.initial.clone() }
+    out.push_str("<p><label for=\"{template.escape(spec.name)}\">{template.escape(label(spec.name))}</label> ")
+    out.push_str(control(spec, filled, options))
+    out.push_str("</p>")
+    out.push_str(messages(errors, spec.name))
+  }
+  out.push_str("<button>Save</button></form>")
+  return move out
+}

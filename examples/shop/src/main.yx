@@ -1,0 +1,106 @@
+// From this directory:
+//   yerux run src/main.yx -- manage DB migrate | createsuperuser NAME | showmigrations | dumpdata
+//   yerux run src/main.yx -- seed DB
+//   yerux run src/main.yx -- serve DB PORT      (SHOP_SESSION_KEY: 32 bytes or more)
+// With no arguments it renders the empty catalogue.
+import shop
+import yurt
+import yurt.db
+import yurt.mail
+import yurt.manage
+import yurt.tasks
+import yurt.testing
+import std.env
+
+fn open(path: view String) -> Option<db.Database> {
+  match db.open(path) {
+    Ok(database) => { return Some(move database) }
+    Err(problem) => { print(problem); return None }
+  }
+}
+
+fn pair(name: view String, value: view String) -> (String, String) { return (name.clone(), value.clone()) }
+
+fn seed(database: view db.Database) -> Int {
+  match database.migrate(shop.plan()) {
+    Ok(_) => {}
+    Err(problem) => { print(problem); return 1 }
+  }
+  var category = List<(String, String)>.new()
+  category.push(pair("name", "Books"))
+  let books = match database.insert("category", category) {
+    Ok(id) => { id }
+    Err(_) => { print("already seeded"); return 1 }
+  }
+  var product = List<(String, String)>.new()
+  product.push(pair("name", "A book on types"))
+  product.push(pair("category", "{books}"))
+  product.push(pair("price", "2500"))
+  product.push(pair("stock", "10"))
+  if database.insert("product", product).is_err() { return 1 }
+  return 0
+}
+
+fn serve(path: view String, port: Int) -> Int {
+  let database = match open(path) { Some(value) => { move value } None => { return 1 } }
+  let key = match env.get("SHOP_SESSION_KEY") {
+    Some(value) => { move value }
+    None => { print("set SHOP_SESSION_KEY to a secret of at least 32 bytes"); return 2 }
+  }
+  let jobs = tasks.queue(3, 5000)
+  let site = match shop.application(database.handle(), key, "media", jobs.handle()) {
+    Ok(value) => { move value }
+    Err(problem) => { print(problem); return 1 }
+  }
+  let worker = match shop.postman(database.handle(), mail.mailer(mail.Backend.Console)) {
+    Ok(value) => { move value }
+    Err(problem) => { print(problem); return 1 }
+  }
+  let background = jobs.handle()
+  var status = 0
+  scope {
+    spawn move { background.run(worker) }
+    status = yurt.serve(move site, port)
+    jobs.stop()
+  }
+  return status
+}
+
+fn tour() -> Int {
+  let jobs = tasks.queue(1, 0)
+  let site = match shop.application(db.test_database(), "tour only; not a deployed session secret", "/tmp/shop-tour-media", move jobs) {
+    Ok(value) => { move value }
+    Err(problem) => { print(problem); return 1 }
+  }
+  var client = testing.client(move site)
+  match client.get("/") {
+    Ok(page) => { print(page.body); return 0 }
+    Err(problem) => { print(problem); return 1 }
+  }
+}
+
+fn run() -> Int {
+  let args = env.args()
+  var port = 0
+  if args.len() >= 4 && args.at(1).eq("manage") {
+    let database = match open(args.at(2)) { Some(value) => { move value } None => { return 1 } }
+    var rest = List<String>.new()
+    for i in 3..args.len() { rest.push(args.at(i).clone()) }
+    return manage.run(database, shop.plan(), rest)
+  }
+  if args.len() == 3 && args.at(1).eq("seed") {
+    let database = match open(args.at(2)) { Some(value) => { move value } None => { return 1 } }
+    return seed(database)
+  }
+  if args.len() == 4 && args.at(1).eq("serve") && args.at(3).parse_int(port) && port > 0 && port <= 65535 {
+    return serve(args.at(2), port)
+  }
+  if args.len() == 1 { return tour() }
+  print("usage: manage DB COMMAND | seed DB | serve DB PORT")
+  return 2
+}
+
+fn main() {
+  let status = run()
+  if status != 0 { env.exit(status) }
+}

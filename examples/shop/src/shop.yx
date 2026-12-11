@@ -1,0 +1,499 @@
+// An e-commerce site: catalogue with pages and cache, cart, checkout with stock, mail sent by a background
+// task, image uploads, a generated form, model hooks, two languages and the admin.
+import yurt
+import yurt.accounts
+import yurt.auth
+import yurt.autoadmin
+import yurt.cache
+import yurt.db
+import yurt.forms
+import yurt.i18n
+import yurt.mail
+import yurt.paginator
+import yurt.tasks
+import yurt.templates
+import yurt.uploads
+import std.fs
+import std.http.server
+import std.json
+import std.time
+import std.validation
+
+const PER_PAGE: Int = 3
+
+pub struct Shop {
+  words: i18n.Catalog,
+  pages: cache.Cache,
+  jobs: tasks.Queue,
+  /// checkouts take turns, so two cannot sell the same unit
+  selling: Shared<Atomic<Bool>>,
+  media: String,
+}
+
+/// Sends the order confirmations. It runs on its own thread.
+pub struct Postman { database: db.Database, mailer: mail.Mailer, words: i18n.Catalog }
+
+impl tasks.Worker for Postman {
+  fn perform(view self, task: view tasks.Task) -> Result<Bool, String> {
+    let parts = task.payload.split(" ")
+    if parts.len() != 2 { return Err("bad payload") }
+    var id = 0
+    let first = String.from(parts.at(0))
+    if !first.parse_int(id) { return Err("bad order id") }
+    let language = String.from(parts.at(1))
+    let order = match self.database.get("order", id) {
+      Some(found) => { move found }
+      None => { return Err("no such order") }
+    }
+    var values = List<(String, String)>.new()
+    values.push((String.from("id"), "{id}"))
+    values.push((String.from("total"), money(order.int("total"))))
+    let subject = self.words.format(language, "mail_subject", values)
+    let body = self.words.format(language, "mail_body", values)
+    return self.mailer.send(mail.message("shop@example.com", order.text("email"), subject, body))
+  }
+}
+
+pub fn money(cents: Int) -> String {
+  var rest = "{cents % 100}"
+  if cents % 100 < 10 { rest = "0{cents % 100}" }
+  return "{cents / 100}.{rest}"
+}
+
+fn names(items: view [Text]) -> List<String> {
+  var out = List<String>.new()
+  for i in 0..items.len() { out.push(String.from(items.at(i))) }
+  return move out
+}
+
+fn catalogue() -> db.Migration {
+  var category = List<db.Field>.new()
+  category.push(db.text("name").distinct())
+
+  var product = List<db.Field>.new()
+  product.push(db.text("name"))
+  product.push(db.reference("category", "category"))
+  product.push(db.integer("price"))
+  product.push(db.integer("stock").with_default("0"))
+  product.push(db.long_text("description").optional())
+  product.push(db.text("image").optional())
+
+  var cart = List<db.Field>.new()
+  cart.push(db.text("username"))
+  cart.push(db.reference("product", "product"))
+  cart.push(db.integer("quantity"))
+
+  var order = List<db.Field>.new()
+  order.push(db.text("username"))
+  order.push(db.email("email"))
+  order.push(db.integer("total"))
+
+  var line = List<db.Field>.new()
+  line.push(db.reference("order", "order"))
+  line.push(db.reference("product", "product"))
+  line.push(db.integer("quantity"))
+  line.push(db.integer("price"))
+
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("category"), move category))
+  ops.push(db.Op.CreateModel(String.from("product"), move product))
+  ops.push(db.Op.CreateModel(String.from("cart_item"), move cart))
+  ops.push(db.Op.CreateModel(String.from("order"), move order))
+  ops.push(db.Op.CreateModel(String.from("order_item"), move line))
+  return db.migration("shop_0001_catalogue", move ops)
+}
+
+pub fn plan() -> List<db.Migration> {
+  var steps = List<db.Migration>.new()
+  steps.push(accounts.migration())
+  steps.push(catalogue())
+  return move steps
+}
+
+pub fn roles() -> accounts.Roles {
+  var roles = accounts.roles()
+  roles.define("staff", names(["category.view", "category.add", "category.change", "product.view", "product.add", "product.change", "order.view"]))
+  return move roles
+}
+
+// a model hook: no path, admin included, can save a negative price or stock
+fn not_negative(event: view db.Event) -> Option<String> {
+  if event.row.int("price") < 0 || event.row.int("stock") < 0 { return Some(String.from("price and stock cannot be negative")) }
+  return None
+}
+
+fn language(state: view Shop, request: view server.Request) -> String {
+  return state.words.negotiate(server.header(request, "accept-language").unwrap_or(String.new()))
+}
+
+fn base(state: view Shop, lang: view String) -> json.Record {
+  var data = json.record()
+  data.put_str("lang", lang)
+  var texts = List<json.Member>.new()
+  let keys = names(["shop", "cart", "orders", "sign_in", "add", "checkout", "email", "total", "empty", "previous", "next"])
+  for i in 0..keys.len() { texts.push(json.member(keys.at(i), json.Value.Str(state.words.text(lang, keys.at(i))))) }
+  data.put("t", json.object(move texts))
+  return move data
+}
+
+// a page with a form: it needs the CSRF token and perhaps the session cookie that goes with it
+fn with_token(services: view yurt.Services, request: view server.Request, name: view String, data: mut json.Record) -> server.Response {
+  var cookies = server.empty(200)
+  let token = match services.accounts.csrf(request, cookies) {
+    Some(value) => { move value }
+    None => { return server.text(503, "too many sessions") }
+  }
+  data.put_str("token", token)
+  var answer = templates.html(services.templates, name, data.value())
+  for i in 0..cookies.headers.len() { server.add_header(answer, cookies.headers.at(i).0, cookies.headers.at(i).1) }
+  return move answer
+}
+
+fn signed_in(context: view yurt.Context) -> String {
+  match context.user {
+    Some(user) => { return user.name.clone() }
+    None => { return String.new() }
+  }
+}
+
+fn may(context: view yurt.Context, permission: view String) -> Bool {
+  return auth.require(context.user, permission).is_ok()
+}
+
+fn route_id(context: view yurt.Context) -> Int {
+  var id = 0
+  for i in 0..context.route.params.len() {
+    if context.route.params.at(i).0.eq("id") && !context.route.params.at(i).1.parse_int(id) { return 0 }
+  }
+  return id
+}
+
+fn list(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let lang = language(state, request)
+  let rows = services.database.all("product")
+  var pages = (rows.len() + PER_PAGE - 1) / PER_PAGE
+  let wanted = paginator.number(server.query_param(request, "page").unwrap_or(String.new()), pages)
+  let page = paginator.page(rows, PER_PAGE, wanted)
+  let key = "list:{lang}:{page.number}"
+  match state.pages.get(key) {
+    Some(body) => { return server.response(200, "text/html; charset=utf-8", body) }
+    None => {}
+  }
+  var items = List<json.Value>.new()
+  for i in 0..page.items.len() {
+    let row = page.items.at(i)
+    var item = json.record()
+    item.put_int("id", row.id)
+    item.put_str("name", row.text("name"))
+    item.put_str("price", money(row.int("price")))
+    items.push(item.value())
+  }
+  var data = base(state, lang)
+  data.put("products", json.Value.Arr(move items))
+  if page.has_previous() { data.put_int("previous", page.number - 1) }
+  if page.has_next() { data.put_int("next", page.number + 1) }
+  let answer = templates.html(services.templates, "list.html", data.value())
+  if answer.status == 200 { state.pages.set(key, answer.body, 5000) }
+  return move answer
+}
+
+fn product(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let row = match services.database.get("product", route_id(context)) {
+    Some(found) => { move found }
+    None => { return server.text(404, "no such product") }
+  }
+  let lang = language(state, request)
+  var data = base(state, lang)
+  data.put_int("id", row.id)
+  data.put_str("name", row.text("name"))
+  data.put_str("description", row.text("description"))
+  data.put_str("image", row.text("image"))
+  data.put_str("price", money(row.int("price")))
+  var stock = state.words.text(lang, "sold_out")
+  if row.int("stock") > 0 { stock = state.words.plural(lang, "stock", row.int("stock")) }
+  data.put_str("stock", stock)
+  if signed_in(context).is_empty() || row.int("stock") <= 0 { return templates.html(services.templates, "product.html", data.value()) }
+  return with_token(services, request, "product.html", data)
+}
+
+fn add_to_cart(services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let username = signed_in(context)
+  if username.is_empty() { return yurt.redirect("/accounts/login/") }
+  let sent = match forms.secure(request, services.accounts) {
+    Ok(value) => { move value }
+    Err(answer) => { return move answer }
+  }
+  let id = route_id(context)
+  let row = match services.database.get("product", id) {
+    Some(found) => { move found }
+    None => { return server.text(404, "no such product") }
+  }
+  var quantity = 0
+  let typed = forms.value(sent.fields, "quantity")
+  if !typed.parse_int(quantity) || quantity < 1 || quantity > 1000 { return server.text(422, "quantity must be 1 to 1000") }
+  var existing = 0
+  var held = 0
+  let mine = services.database.filter("cart_item", "username", username)
+  for i in 0..mine.len() {
+    if mine.at(i).int("product") == id {
+      existing = mine.at(i).id
+      held = mine.at(i).int("quantity")
+    }
+  }
+  if held + quantity > row.int("stock") { return server.text(409, "not enough stock") }
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("username"), username.clone()))
+  pairs.push((String.from("product"), "{id}"))
+  pairs.push((String.from("quantity"), "{held + quantity}"))
+  if existing == 0 {
+    match services.database.insert("cart_item", pairs) {
+      Ok(_) => { return yurt.redirect("/cart/") }
+      Err(errors) => { return forms.invalid(errors) }
+    }
+  }
+  match services.database.update("cart_item", existing, pairs) {
+    Ok(_) => { return yurt.redirect("/cart/") }
+    Err(errors) => { return forms.invalid(errors) }
+  }
+}
+
+fn cart(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let username = signed_in(context)
+  if username.is_empty() { return yurt.redirect("/accounts/login/?next=%2Fcart%2F") }
+  let mine = services.database.filter("cart_item", "username", username)
+  var lines = List<json.Value>.new()
+  var total = 0
+  for i in 0..mine.len() {
+    let row = match services.database.get("product", mine.at(i).int("product")) {
+      Some(found) => { move found }
+      None => { continue }
+    }
+    let amount = row.int("price") * mine.at(i).int("quantity")
+    total = total + amount
+    var line = json.record()
+    line.put_str("name", row.text("name"))
+    line.put_int("quantity", mine.at(i).int("quantity"))
+    line.put_str("amount", money(amount))
+    lines.push(line.value())
+  }
+  var data = base(state, language(state, request))
+  data.put("lines", json.Value.Arr(move lines))
+  data.put_str("total", money(total))
+  return with_token(services, request, "cart.html", data)
+}
+
+fn one(name: view String, value: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((name.clone(), value.clone()))
+  return move out
+}
+
+// stock is checked for every line before anything is written
+fn place(database: view db.Database, username: view String, email: view String) -> Result<Int, server.Response> {
+  let mine = database.filter("cart_item", "username", username)
+  if mine.is_empty() { return Err(server.text(409, "the cart is empty")) }
+  var total = 0
+  for i in 0..mine.len() {
+    let row = match database.get("product", mine.at(i).int("product")) {
+      Some(found) => { move found }
+      None => { return Err(server.text(409, "a product is gone")) }
+    }
+    if mine.at(i).int("quantity") > row.int("stock") { return Err(server.text(409, "not enough stock of {row.text("name")}")) }
+    total = total + row.int("price") * mine.at(i).int("quantity")
+  }
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("username"), username.clone()))
+  pairs.push((String.from("email"), email.clone()))
+  pairs.push((String.from("total"), "{total}"))
+  let order = match database.insert("order", pairs) {
+    Ok(id) => { id }
+    Err(errors) => { return Err(forms.invalid(errors)) }
+  }
+  for i in 0..mine.len() {
+    let id = mine.at(i).int("product")
+    let quantity = mine.at(i).int("quantity")
+    let row = match database.get("product", id) {
+      Some(found) => { move found }
+      None => { continue }
+    }
+    var line = List<(String, String)>.new()
+    line.push((String.from("order"), "{order}"))
+    line.push((String.from("product"), "{id}"))
+    line.push((String.from("quantity"), "{quantity}"))
+    line.push((String.from("price"), row.text("price")))
+    let stock = one("stock", "{row.int("stock") - quantity}")
+    if database.insert("order_item", line).is_err() || database.update("product", id, stock).is_err() || database.delete("cart_item", mine.at(i).id).is_err() {
+      return Err(server.text(503, "the order could not be completed"))
+    }
+  }
+  return Ok(order)
+}
+
+fn checkout(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let username = signed_in(context)
+  if username.is_empty() { return yurt.redirect("/accounts/login/") }
+  let sent = match forms.secure(request, services.accounts) {
+    Ok(value) => { move value }
+    Err(answer) => { return move answer }
+  }
+  var waited = 0
+  while !state.selling.get().compare_swap(false, true) {
+    if waited >= 5000 { return server.text(503, "the shop is busy") }
+    time.sleep_ms(5)
+    waited = waited + 5
+  }
+  defer state.selling.get().store(false)
+  match place(services.database, username, forms.value(sent.fields, "email")) {
+    Ok(order) => {
+      state.pages.clear()
+      let _ = state.jobs.enqueue("order_mail", "{order} {language(state, request)}")
+      return yurt.redirect("/orders/")
+    }
+    Err(answer) => { return move answer }
+  }
+}
+
+fn orders(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let username = signed_in(context)
+  if username.is_empty() { return yurt.redirect("/accounts/login/?next=%2Forders%2F") }
+  let mine = services.database.filter("order", "username", username)
+  var out = List<json.Value>.new()
+  for i in 0..mine.len() {
+    var item = json.record()
+    item.put_int("id", mine.at(i).id)
+    item.put_str("total", money(mine.at(i).int("total")))
+    out.push(item.value())
+  }
+  var data = base(state, language(state, request))
+  data.put("orders", json.Value.Arr(move out))
+  return templates.html(services.templates, "orders.html", data.value())
+}
+
+fn upload_form(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  if !may(context, "product.change") { return server.text(403, "forbidden") }
+  let row = match services.database.get("product", route_id(context)) {
+    Some(found) => { move found }
+    None => { return server.text(404, "no such product") }
+  }
+  var data = base(state, language(state, request))
+  data.put_int("id", row.id)
+  data.put_str("name", row.text("name"))
+  return with_token(services, request, "upload.html", data)
+}
+
+fn upload(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  if !may(context, "product.change") { return server.text(403, "forbidden") }
+  let sent = match forms.secure_upload(request, services.accounts) {
+    Ok(value) => { move value }
+    Err(answer) => { return move answer }
+  }
+  let id = route_id(context)
+  if services.database.get("product", id).is_none() { return server.text(404, "no such product") }
+  if sent.files.len() != 1 { return server.text(422, "send one image") }
+  let name = match uploads.save(sent.files.at(0), state.media, uploads.images(524288)) {
+    Ok(value) => { move value }
+    Err(problem) => { return server.text(422, problem) }
+  }
+  match services.database.update("product", id, one("image", name)) {
+    Ok(_) => { return yurt.redirect("/product/{id}/") }
+    Err(errors) => { return forms.invalid(errors) }
+  }
+}
+
+fn media(state: view Shop, context: view yurt.Context, request: view server.Request) -> server.Response {
+  var name = String.new()
+  for i in 0..context.route.params.len() {
+    if context.route.params.at(i).0.eq("name") { name = context.route.params.at(i).1.clone() }
+  }
+  return server.static_file(request, state.media, name)
+}
+
+// a form generated from the model: the same declaration validates it
+fn new_product(state: view Shop, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  if !may(context, "product.add") { return server.text(403, "forbidden") }
+  var current = List<(String, String)>.new()
+  var errors = validation.new()
+  if request.method.eq("POST") {
+    let sent = match forms.secure(request, services.accounts) {
+      Ok(value) => { move value }
+      Err(answer) => { return move answer }
+    }
+    current = sent.fields.clone()
+    match services.database.insert("product", current) {
+      Ok(id) => {
+        state.pages.clear()
+        return yurt.redirect("/product/{id}/")
+      }
+      Err(found) => { errors = move found }
+    }
+  }
+  var cookies = server.empty(200)
+  let token = match services.accounts.csrf(request, cookies) {
+    Some(value) => { move value }
+    None => { return server.text(503, "too many sessions") }
+  }
+  let shown = names(["name", "category", "price", "stock", "description"])
+  var data = base(state, language(state, request))
+  data.put_str("form", forms.model_form(services.database, "product", shown, current, errors, token, "/staff/product/new/"))
+  var answer = templates.html(services.templates, "new.html", data.value())
+  if !validation.is_empty(errors) { answer.status = 422 }
+  for i in 0..cookies.headers.len() { server.add_header(answer, cookies.headers.at(i).0, cookies.headers.at(i).1) }
+  return move answer
+}
+
+fn words() -> Result<i18n.Catalog, String> {
+  var out = i18n.catalog("en")
+  let languages = names(["en", "es"])
+  for i in 0..languages.len() {
+    let source = fs.read_to_string("locale/{languages.at(i)}.json").map_err(|problem| problem.message.clone())?
+    let _ = out.load(languages.at(i), source)?
+  }
+  return Ok(move out)
+}
+
+pub fn postman(database: db.Database, mailer: mail.Mailer) -> Result<Postman, String> {
+  return Ok(Postman { database: move database, mailer: move mailer, words: words()? })
+}
+
+pub fn application(database: db.Database, session_key: view String, media: view String, jobs: tasks.Queue) -> Result<yurt.App<Shop>, String> {
+  let _ = database.migrate(plan())?
+  database.on(db.Signal.PreSave, "product", |event| not_negative(event))
+  let _ = fs.create_dir_all(media).map_err(|problem| problem.message.clone())?
+  var pages = templates.registry()
+  let files = names(["base.html", "list.html", "product.html", "cart.html", "orders.html", "upload.html", "new.html"])
+  for i in 0..files.len() {
+    let _ = templates.load(pages, files.at(i), "templates/{files.at(i)}")?
+  }
+  var routes = yurt.router<Shop>()
+  let _ = routes.on("GET", "/", "list", |state, services, context, request| list(state, services, context, request))?
+  let _ = routes.on("GET", "/product/<int:id>/", "product", |state, services, context, request| product(state, services, context, request))?
+  let _ = routes.on("POST", "/cart/add/<int:id>/", "add", |state, services, context, request| add_to_cart(services, context, request))?
+  let _ = routes.on("GET", "/cart/", "cart", |state, services, context, request| cart(state, services, context, request))?
+  let _ = routes.on("POST", "/checkout/", "checkout", |state, services, context, request| checkout(state, services, context, request))?
+  let _ = routes.on("GET", "/orders/", "orders", |state, services, context, request| orders(state, services, context, request))?
+  var staff = List<yurt.Endpoint<Shop>>.new()
+  staff.push(yurt.endpoint<Shop>("GET", |state, services, context, request| new_product(state, services, context, request)))
+  staff.push(yurt.endpoint<Shop>("POST", |state, services, context, request| new_product(state, services, context, request)))
+  let _ = routes.route("/staff/product/new/", "new", move staff)?
+  var image = List<yurt.Endpoint<Shop>>.new()
+  image.push(yurt.endpoint<Shop>("GET", |state, services, context, request| upload_form(state, services, context, request)))
+  image.push(yurt.endpoint<Shop>("POST", |state, services, context, request| upload(state, services, context, request)))
+  let _ = routes.route("/staff/product/<int:id>/image/", "image", move image)?
+  let _ = routes.on("GET", "/media/<path:name>", "media", |state, services, context, request| media(state, context, request))?
+  let sessions = auth.configure(session_key, server.session_config())?
+  let state = Shop {
+    words: words()?,
+    pages: cache.cache(100),
+    jobs: move jobs,
+    selling: Shared.new(Atomic<Bool>.new(false)),
+    media: media.clone(),
+  }
+  var app = yurt.app(move state, move sessions, move pages, move routes)
+  var admin = autoadmin.site("Shop")
+  admin.register("category", names(["name"]))
+  admin.register("product", names(["name", "category", "price", "stock"]))
+  admin.register("order", names(["username", "email", "total"]))
+  admin.register("users", names(["username", "roles"]))
+  app.install(move database, roles(), move admin)
+  return Ok(move app)
+}

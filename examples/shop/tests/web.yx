@@ -1,0 +1,114 @@
+import shop
+import yurt
+import yurt.accounts
+import yurt.db
+import yurt.mail
+import yurt.tasks
+import yurt.testing
+import std.http.server
+
+const MEDIA: Text = "/tmp/shop-test-media"
+
+fn pairs(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn stock(database: view db.Database) {
+  assert(database.insert("category", pairs(["name", "Books"])).is_ok())
+  assert(database.insert("product", pairs(["name", "Types", "category", "1", "price", "2505", "stock", "3"])).is_ok())
+  for _ in 0..3 {
+    assert(database.insert("product", pairs(["name", "Other", "category", "1", "price", "100", "stock", "1"])).is_ok())
+  }
+}
+
+fn start(database: view db.Database, jobs: view tasks.Queue) -> testing.Client<shop.Shop> {
+  let site = shop.application(database.handle(), "test only; not a deployed session secret", String.from(MEDIA), jobs.handle()).unwrap()
+  stock(database)
+  assert(accounts.create_user(database, "ada", "correct horse", "").is_ok())
+  assert(accounts.create_user(database, "sam", "battery staple", "staff").is_ok())
+  return testing.client(move site)
+}
+
+// post a form with the token of a page that has one
+fn send(client: mut testing.Client<shop.Shop>, page: view String, target: view String, fields: view String) -> server.Response {
+  let shown = client.get(page).unwrap()
+  let token = testing.csrf_token(shown).unwrap()
+  return client.post(target, "csrf_token={token}&{fields}").unwrap()
+}
+
+test "the catalogue is paged and the product page speaks the browser's language" {
+  let database = db.test_database()
+  var client = start(database, tasks.queue(1, 0))
+  let first = client.get("/").unwrap()
+  assert(first.body.contains("Types") && first.body.contains("25.05") && first.body.contains("href=\"/?page=2\""))
+  let second = client.get("/?page=2").unwrap()
+  assert(second.body.contains("href=\"/?page=1\"") && !second.body.contains("Types"))
+  let page = client.get("/product/1/").unwrap()
+  assert(page.body.contains("3 left") && !page.body.contains("csrf_token"))
+  assert(client.get("/product/99/").unwrap().status == 404)
+}
+
+test "a signed-in buyer fills a cart, orders and gets the mail from the queue" {
+  let database = db.test_database()
+  let jobs = tasks.queue(1, 0)
+  var client = start(database, jobs)
+  assert(client.get("/cart/").unwrap().status == 303)
+  assert(client.login("ada", "correct horse").unwrap())
+  assert(client.post("/cart/add/1/", "quantity=1").unwrap().status == 403)
+  assert(send(client, "/product/1/", "/cart/add/1/", "quantity=2").status == 303)
+  assert(send(client, "/product/1/", "/cart/add/1/", "quantity=2").status == 409)
+  let cart = client.get("/cart/").unwrap()
+  assert(cart.body.contains("2 × Types = 50.10"))
+  assert(send(client, "/cart/", "/checkout/", "email=nope").status == 422)
+  assert(send(client, "/cart/", "/checkout/", "email=ada%40example.com").status == 303)
+  assert(database.get("product", 1).unwrap().int("stock") == 1)
+  assert(database.count("cart_item") == 0 && database.count("order_item") == 1)
+  let orders = client.get("/orders/").unwrap()
+  assert(orders.body.contains("#1 · 50.10"))
+
+  let outbox = mail.mailer(mail.Backend.Memory)
+  let worker = shop.postman(database.handle(), outbox.handle()).unwrap()
+  assert(jobs.run_due(worker) == 1 && jobs.failures().is_empty())
+  let sent = outbox.outbox()
+  assert(sent.len() == 1 && sent.at(0).contains("To: ada@example.com") && sent.at(0).contains("Order 1 for 50.10"))
+}
+
+test "only staff upload images and add products, and hooks guard the values" {
+  let database = db.test_database()
+  var client = start(database, tasks.queue(1, 0))
+  assert(client.login("ada", "correct horse").unwrap())
+  assert(client.get("/staff/product/1/image/").unwrap().status == 403)
+  assert(client.get("/staff/product/new/").unwrap().status == 403)
+
+  assert(client.login("sam", "battery staple").unwrap())
+  let nothing = List<(String, String)>.new()
+  let fake = client.upload("/staff/product/1/image/", "/staff/product/1/image/", nothing, "image", "x.gif", "<script>").unwrap()
+  assert(fake.status == 422)
+  let sent = client.upload("/staff/product/1/image/", "/staff/product/1/image/", nothing, "image", "x.gif", "GIF89a-pixels").unwrap()
+  assert(sent.status == 303)
+  let name = database.get("product", 1).unwrap().text("image")
+  let served = client.get("/media/{name}").unwrap()
+  assert(served.status == 200 && served.body.eq("GIF89a-pixels"))
+  assert(client.get("/media/..%2Fx").unwrap().status == 404)
+
+  let form = client.get("/staff/product/new/").unwrap()
+  assert(form.body.contains("<select id=\"category\"") && form.body.contains(">Books</option>"))
+  let refused = send(client, "/staff/product/new/", "/staff/product/new/", "name=Bad&category=1&price=-5&stock=1")
+  assert(refused.status == 422 && refused.body.contains("cannot be negative"))
+  assert(send(client, "/staff/product/new/", "/staff/product/new/", "name=Good&category=1&price=5&stock=1").status == 303)
+  assert(database.count("product") == 5)
+}
+
+test "spanish is chosen from Accept-Language" {
+  let database = db.test_database()
+  let site = shop.application(database.handle(), "test only; not a deployed session secret", String.from(MEDIA), tasks.queue(1, 0)).unwrap()
+  var inner = server.test_client(move site)
+  let answer = inner.request("GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Language: es-CO,es;q=0.9\r\n\r\n").unwrap()
+  assert(answer.body.contains("<html lang=\"es\">") && answer.body.contains("Carrito"))
+}

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0
+
+- `yurt.paginator`: pages, indexes and an elided page range.
+- `yurt.security`: `nosniff`, `X-Frame-Options`, `Referrer-Policy` and `Cross-Origin-Opener-Policy` on every
+  answer, with opt-in CSP and HSTS through `app.secure`.
+- `yurt.manage`: `migrate`, `showmigrations`, `createsuperuser`, `dumpdata`, `loaddata` and `flush`.
+- `database.dump`, `load_dump` and `flush`.
+- Storage: row changes append to `<path>.log` and are compacted into the snapshot; a half-written last line is
+  dropped on opening. Writes no longer copy the whole database. Run one process per database file: an older
+  Yurt does not read the log.
+- Model hooks: `database.on(db.Signal.PreSave, model, hook)` and `PostSave`, `PreDelete`, `PostDelete`.
+- `yurt.mail`: console, file, memory and SMTP (no TLS) backends.
+- `yurt.tasks`: a queue with delays and retries, and a worker loop.
+- `yurt.cache`, `yurt.i18n` and `yurt.uploads`.
+- `forms.model_form` and `forms.secure_upload`; the test client has `upload`.
+- Example `shop`.
+
 ## 0.2.0
 
 - `yurt.db`: models declared by versioned, atomic migrations, with validation, references, unique fields and a

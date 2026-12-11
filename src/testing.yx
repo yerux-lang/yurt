@@ -61,6 +61,24 @@ impl < S > Client<S> {
     return self.post(target, body)
   }
 
+  /// Post a multipart form with one file to `target`, with the CSRF token of the page at `form_page`.
+  fn upload(mut self, form_page: view String, target: view String, pairs: view List<(String, String)>, field: view String, filename: view String, data: view String) -> Result<server.Response, String> {
+    let page = self.get(form_page)?
+    let token = match csrf_token(page) {
+      Some(value) => { move value }
+      None => { return Err("no form with a CSRF token at {form_page}") }
+    }
+    let boundary = "yurt-test-boundary"
+    var body = "--{boundary}\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n{token}\r\n"
+    for i in 0..pairs.len() {
+      body.push_str("--{boundary}\r\nContent-Disposition: form-data; name=\"{pairs.at(i).0}\"\r\n\r\n{pairs.at(i).1}\r\n")
+    }
+    body.push_str("--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    body.push_str(data)
+    body.push_str("\r\n--{boundary}--\r\n")
+    return self.send("POST", target, "multipart/form-data; boundary={boundary}", body)
+  }
+
   /// Sign in through the login page. False when the credentials are refused.
   fn login(mut self, username: view String, password: view String) -> Result<Bool, String> {
     var pairs = List<(String, String)>.new()

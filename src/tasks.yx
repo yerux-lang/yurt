@@ -1,0 +1,101 @@
+// Background tasks, as `django.tasks`: queue now, run on a worker thread. The queue lives in memory.
+import std.time
+
+pub struct Task { id: Int, name: String, payload: String, run_at_ms: Int, attempts: Int }
+
+derive Clone for Task
+
+pub struct Failure { task: Task, problem: String }
+
+derive Clone for Failure
+
+struct State { waiting: List<Task>, failed: List<Failure>, next_id: Int }
+
+pub struct Queue { state: Shared<Locked<State>>, attempts: Int, retry_ms: Int, stopped: Shared<Atomic<Bool>> }
+
+/// What runs the tasks. It is a value with its own data (a database handle, a mailer).
+pub trait Worker {
+  fn perform(view self, task: view Task) -> Result<Bool, String>
+}
+
+/// A task that fails runs again after `retry_ms`, `attempts` times in all, and is then kept in `failures`.
+pub fn queue(attempts: Int, retry_ms: Int) -> Queue {
+  return Queue {
+    state: Shared.new(Locked.new(State { waiting: List<Task>.new(), failed: List<Failure>.new(), next_id: 1 })),
+    attempts: attempts,
+    retry_ms: retry_ms,
+    stopped: Shared.new(Atomic<Bool>.new(false)),
+  }
+}
+
+fn now_ms() -> Int { return time.monotonic_ns() / 1000000 }
+
+impl Queue {
+  fn handle(view self) -> Queue {
+    return Queue { state: self.state.clone(), attempts: self.attempts, retry_ms: self.retry_ms, stopped: self.stopped.clone() }
+  }
+
+  fn enqueue(view self, name: view String, payload: view String) -> Int { return self.enqueue_in(name, payload, 0) }
+
+  /// Run no sooner than `delay_ms` from now.
+  fn enqueue_in(view self, name: view String, payload: view String, delay_ms: Int) -> Int {
+    let at = now_ms() + delay_ms
+    let wanted = name.clone()
+    let data = payload.clone()
+    return self.state.get().with(|state| {
+      let id = state.next_id
+      state.next_id = id + 1
+      state.waiting.push(Task { id: id, name: wanted.clone(), payload: data.clone(), run_at_ms: at, attempts: 0 })
+      return id
+    })
+  }
+
+  fn pending(view self) -> Int { return self.state.get().with(|state| state.waiting.len()) }
+
+  fn failures(view self) -> List<Failure> { return self.state.get().with(|state| state.failed.clone()) }
+
+  /// Ends `run`, after the task in progress.
+  fn stop(view self) { self.stopped.get().store(true) }
+
+  // every task that is due now, taken off the queue
+  fn take_due(view self) -> List<Task> {
+    let now = now_ms()
+    return self.state.get().with(|state| {
+      var due = List<Task>.new()
+      var i = 0
+      while i < state.waiting.len() {
+        if state.waiting.at(i).run_at_ms <= now { due.push(state.waiting.remove(i)) } else { i = i + 1 }
+      }
+      return move due
+    })
+  }
+
+  /// Run every task that is due, once each, and return how many ran. It can be called from several threads.
+  fn run_due<W: Worker>(view self, worker: view W) -> Int {
+    var due = self.take_due()
+    let ran = due.len()
+    while !due.is_empty() {
+      var task = due.remove(0)
+      match worker.perform(task) {
+        Ok(_) => {}
+        Err(problem) => {
+          task.attempts = task.attempts + 1
+          let again = task.attempts < self.attempts
+          task.run_at_ms = now_ms() + self.retry_ms
+          self.state.get().with(|state| {
+            if again { state.waiting.push(task.clone()) } else { state.failed.push(Failure { task: task.clone(), problem: problem.clone() }) }
+            return 0
+          })
+        }
+      }
+    }
+    return ran
+  }
+
+  /// The worker loop: sleeps while there is nothing due, until `stop`. Start it with `spawn` in a `scope`.
+  fn run<W: Worker>(view self, worker: view W) {
+    while !self.stopped.get().load() {
+      if self.run_due(worker) == 0 { time.sleep_ms(50) }
+    }
+  }
+}

@@ -62,8 +62,10 @@ app.install(database.handle(), accounts.roles(), admin)
 - **Rows**: `insert`, `update` (only the given fields), `delete` (refused while referenced), `get`, `all`,
   `filter`, `first`, `count`. Read values with `row.text`, `row.int` and `row.flag`; `row.pairs()` feeds
   `derive FromForm`. Errors are `std.validation` errors, one per field.
-- **Storage** is one JSON file replaced atomically on each write (or memory). Every write copies and rewrites the
-  whole database and reads copy rows, so it suits small sites: thousands of rows, one server process.
+- **Storage** is a JSON snapshot plus an append log (or memory). A row change appends one line; the log is
+  folded into the snapshot when it has 1000 lines and no fewer than the rows (`compact_after`, `compact`).
+  Reads copy rows and everything is held in memory, there are no transactions and no `fsync`: it suits small
+  sites in one server process.
 - **Accounts** (`yurt.accounts`): PBKDF2 password hashes, `create_user`, `/accounts/login/` and
   `/accounts/logout/`, and roles (`roles.define("editor", permissions)`). The role `superuser` has every
   permission. Permissions are read from the database on every request.
@@ -102,3 +104,51 @@ The [optional SQLite entry point](examples/polls/README.md#sqlite-on-linux) stor
 using Linux system SQLite through the C backend. The library itself uses only the standard library.
 Relationships, multi-table transactions and a persistent account database are outside the example.
 Run `bash check.sh` to test the library and all examples, including SQLite.
+
+## Pages, security headers and commands
+
+`yurt.paginator.page(rows, per_page, number)` gives one page with `has_next`, `has_previous`, `start_index`,
+`end_index` and `elided_range`; `paginator.number(value, pages)` reads a `?page=` value.
+
+Every answer carries `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy` and `Cross-Origin-Opener-Policy`
+unless the view set that header itself. Change them with `app.secure(policy)`, starting from
+`security.defaults()`; CSP and HSTS are off by default.
+
+`yurt.manage.run(database, plan, args)` runs `migrate`, `showmigrations`, `createsuperuser NAME` (password in
+`YURT_SUPERUSER_PASSWORD`), `dumpdata [FILE]`, `loaddata FILE` and `flush --yes`. A dump includes password
+hashes; load only files you trust, since values are not validated again.
+
+## Services
+
+| Module | What it does |
+|---|---|
+| `yurt.mail` | `mailer(Backend.Console / Files(dir) / Memory / Smtp(ip, port)).send(message(from, to, subject, text))`. SMTP has no TLS or authentication: use a relay on the same host or a private network. |
+| `yurt.tasks` | `queue(attempts, retry_ms)`, `enqueue`, `enqueue_in`; implement `tasks.Worker` and call `run_due`, or `run` on a thread inside `scope`. The queue is lost on restart. |
+| `yurt.cache` | `cache(max_entries)` with `get`, `set(key, value, ttl_ms)`, `add`, `incr`, `delete`, `clear`. |
+| `yurt.i18n` | `catalog(fallback)`, `load(lang, json)`, `text`, `format`, `plural`, `negotiate(accept_language)`. |
+| `yurt.uploads` | `save(part, directory, rules)` checks size, extension and the file signature and picks the name. |
+| `yurt.forms` | `model_form(database, model, include, current, errors, token, action)` and `secure_upload`. |
+| `database.on` | Hooks around saves and deletes. A pre hook returns `Some(reason)` to refuse and must not write; hooks capture nothing and reach the data through `event.database`. |
+
+The server in Yerux 2.0.0 uses CPU while idle (Yerux friction 402). Run test servers under `timeout`.
+
+The [shop](examples/shop/README.md) example uses all of these.
+
+## Coverage against Django
+
+| Area | Covered | Pending |
+|---|---|---|
+| URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
+| Models | migrations, validation, references, unique fields, save and delete hooks, append-log storage | relations beyond a foreign key, query expressions, aggregates, transactions, other backends, `makemigrations` |
+| Forms | field controls, errors, CSRF, forms from models, uploads | form classes with custom widgets and validators, formsets, file model fields |
+| Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
+| Auth | users, roles, permissions, login and logout | groups, password change and reset, password validators |
+| Admin | list, search, sort, pages, add, change, delete | filters, bulk actions, inlines, history |
+| Commands | migrate, showmigrations, createsuperuser, dumpdata, loaddata, flush | startproject, startapp, shell, runserver, test, check, custom commands |
+| Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |
+| Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |
+| Tasks | in-memory queue, delays, retries | persistent queue, results, scheduling |
+| Cache | local memory with TTL | file, database and remote backends, per-view caching |
+| i18n | catalogues, plurals, negotiation | message extraction, template tags, localised formats, time zones |
+| Other contrib | pagination, media served by a view | messages, static files, sitemaps, syndication, humanize, logging |
+| Docs | this README, example READMEs | tutorial, how-to and reference guides |

@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ name }}</h1>
+{% if image %}<img src="/media/{{ image }}" alt="{{ name }}">{% endif %}
+<p>{{ description }}</p>
+<p>{{ price }} · {{ stock }}</p>
+{% if token %}
+<form method="post" action="/cart/add/{{ id }}/">
+<input type="hidden" name="csrf_token" value="{{ token }}">
+<input type="number" name="quantity" value="1" min="1">
+<button>{{ t.add }}</button>
+</form>
+{% endif %}
+{% endblock %}

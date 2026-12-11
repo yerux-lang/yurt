@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ name }}</h1>
+<form method="post" enctype="multipart/form-data" action="/staff/product/{{ id }}/image/">
+<input type="hidden" name="csrf_token" value="{{ token }}">
+<input type="file" name="image" accept="image/*" required>
+<button>Upload</button>
+</form>
+{% endblock %}

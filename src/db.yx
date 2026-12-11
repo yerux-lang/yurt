@@ -130,7 +130,20 @@ struct Stored { id: Int, values: List<String> }
 
 struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int }
 
-struct State { models: List<Model>, applied: List<String> }
+struct State { models: List<Model>, applied: List<String>, generation: Int }
+
+/// When a hook runs. `PreSave` and `PreDelete` can refuse the change.
+pub enum Signal { PreSave, PostSave, PreDelete, PostDelete }
+
+/// What a hook sees: the row as it is going to be saved (`id` 0 for a new one), or as it was before deletion.
+/// Hooks are `shared fn`, which carry no captures: `database` is how they reach the data.
+pub struct Event { model: String, id: Int, created: Bool, row: Row, database: Database }
+
+struct Callback { run: shared fn(view Event) -> Option<String> }
+
+struct Hook { signal: Int, model: String, run: Shared<Callback> }
+
+struct Planned { values: List<String>, names: List<String>, id: Int, next_id: Int }
 
 derive Clone for Stored
 derive Clone for Model
@@ -141,6 +154,12 @@ struct Core {
   writing: Atomic<Bool>,
   path: String,
   rounds: Int,
+  hooks: Locked<List<Hook>>,
+  /// records in `<path>.log` that the snapshot does not have yet
+  logged: Atomic<Int>,
+  compact_after: Atomic<Int>,
+  /// an append failed and may have left half a line: write a snapshot before appending again
+  torn: Atomic<Bool>,
 }
 
 /// A handle to the database; `handle()` gives another one to the same data.
@@ -174,11 +193,15 @@ fn core(state: State, path: view String, rounds: Int) -> Database {
       writing: Atomic<Bool>.new(false),
       path: path.clone(),
       rounds: rounds,
+      hooks: Locked.new(List<Hook>.new()),
+      logged: Atomic<Int>.new(0),
+      compact_after: Atomic<Int>.new(1000),
+      torn: Atomic<Bool>.new(false),
     })
   }
 }
 
-fn empty_state() -> State { return State { models: List<Model>.new(), applied: List<String>.new() } }
+fn empty_state() -> State { return State { models: List<Model>.new(), applied: List<String>.new(), generation: 0 } }
 
 /// A database that lives as long as the process.
 pub fn memory() -> Database { return core(empty_state(), "", 600000) }
@@ -186,13 +209,32 @@ pub fn memory() -> Database { return core(empty_state(), "", 600000) }
 /// A database for tests: passwords are hashed with few rounds.
 pub fn test_database() -> Database { return core(empty_state(), "", 1000) }
 
-/// A database kept in one JSON file, rewritten atomically by every change. A missing file is empty.
+/// A database kept in a JSON snapshot and, beside it, `<path>.log`: a row change appends one line, and the log
+/// is folded into the snapshot when it has more lines than the compaction limit and than the database has rows.
+/// A half-written last line, from a crash, is dropped. One process at a time may use the files.
 pub fn open(path: view String) -> Result<Database, String> {
   if path.is_empty() { return Err("the database needs a path") }
   if !fs.exists(path) { return Ok(core(empty_state(), path, 600000)) }
   let source = fs.read_to_string(path).map_err(|problem| problem.message.clone())?
-  let state = decode(source)?
-  return Ok(core(move state, path, 600000))
+  var state = decode(source)?
+  let journal = "{path}.log"
+  var replayed = 0
+  var damaged = false
+  if fs.exists(journal) {
+    let text = fs.read_to_string(journal).map_err(|problem| problem.message.clone())?
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+      let line = String.from(lines.at(i))
+      if line.is_empty() { continue }
+      // only the text after the last newline can be half written
+      if i + 1 == lines.len() { damaged = true; break }
+      if replay(state, line)? { replayed = replayed + 1 } else { damaged = true }
+    }
+  }
+  let database = core(move state, path, 600000)
+  database.core.get().logged.store(replayed)
+  if damaged { let _ = database.compact()? }
+  return Ok(move database)
 }
 
 // ---- schema helpers ----
@@ -253,7 +295,7 @@ fn looks_like_email(value: view String) -> Bool {
 }
 
 /// Check one input against its field; returns the value to store. `current` is the stored value on update.
-fn clean(state: view State, model: view Model, spec: view Field, input: view String, id: Int, current: view String, rounds: Int, errors: mut validation.Errors) -> String {
+fn clean(state: view State, model: view Model, spec: view Field, input: view String, id: Int, current: view String, hashed: view List<(String, String)>, rounds: Int, errors: mut validation.Errors) -> String {
   var value = input.clone()
   match spec.kind {
     Kind.LongText => {}
@@ -299,9 +341,9 @@ fn clean(state: view State, model: view Model, spec: view Field, input: view Str
     }
     Kind.Password => {
       if value.len() < 8 { validation.add(errors, spec.name, "at least 8 characters") } else {
-        match crypto.hash_password_with(value, rounds) {
-          Ok(hashed) => { return hashed.clone() }
-          Err(_) => { validation.add(errors, spec.name, "could not hash the password") }
+        match input_for(hashed, spec.name) {
+          Some(derived) => { return derived.clone() }
+          None => { validation.add(errors, spec.name, "could not hash the password") }
         }
       }
     }
@@ -496,6 +538,7 @@ fn encode(state: view State) -> String {
     models.push(entry.value())
   }
   var root = json.record()
+  root.put_int("generation", state.generation)
   root.put("applied", strings(state.applied))
   root.put("models", json.Value.Arr(move models))
   return json.to_string(root.value())
@@ -547,6 +590,7 @@ fn decode(source: view String) -> Result<State, String> {
   }
   var state = empty_state()
   state.applied = string_items(root, "applied")?
+  state.generation = json.get_int(root, "generation").unwrap_or(0)
   let models = items(root, "models")?
   for m in 0..models.len() {
     let entry = models.at(m)
@@ -586,6 +630,29 @@ fn store(path: view String, state: view State) -> Result<Bool, String> {
   return Ok(true)
 }
 
+fn row_total(state: view State) -> Int {
+  var total = 0
+  for m in 0..state.models.len() { total = total + state.models.at(m).rows.len() }
+  return total
+}
+
+fn same_schema(a: view State, b: view State) -> Bool {
+  if a.applied.len() != b.applied.len() || a.models.len() != b.models.len() { return false }
+  for i in 0..a.applied.len() {
+    if !a.applied.at(i).eq(b.applied.at(i)) { return false }
+  }
+  for m in 0..a.models.len() {
+    let left = a.models.at(m)
+    let right = b.models.at(m)
+    if !left.name.eq(right.name) || left.fields.len() != right.fields.len() { return false }
+    for f in 0..left.fields.len() {
+      let kind = String.from(kind_name(left.fields.at(f).kind))
+      if !left.fields.at(f).name.eq(right.fields.at(f).name) || !kind.eq(String.from(kind_name(right.fields.at(f).kind))) { return false }
+    }
+  }
+  return true
+}
+
 // ---- the writer gate ----
 
 // Writers are serialized by a flag: they change a private copy, save it and only then publish it, so
@@ -605,14 +672,125 @@ fn snapshot(core: view Shared<Core>) -> State {
   return core.get().state.with(|state| state.clone())
 }
 
-fn publish(core: view Shared<Core>, next: view State) -> Result<Bool, String> {
+// Replace the whole database: a new snapshot, then drop the log. The generation makes a log left behind by a
+// crash between the two be ignored.
+fn publish(core: view Shared<Core>, next: mut State) -> Result<Bool, String> {
+  next.generation = core.get().state.with(|state| state.generation) + 1
   let _ = store(core.get().path, next)?
+  if !core.get().path.is_empty() {
+    let _ = fs.remove_file("{core.get().path}.log")
+  }
+  core.get().logged.store(0)
+  core.get().torn.store(false)
   core.get().state.with(|state| {
     state.models = next.models.clone()
     state.applied = next.applied.clone()
+    state.generation = next.generation
     return 0
   })
   return Ok(true)
+}
+
+fn rewrite(core: view Shared<Core>) -> Result<Bool, String> {
+  var next = snapshot(core)
+  return publish(core, next)
+}
+
+// ---- the append log ----
+
+fn put_row(state: mut State, at: Int, id: Int, values: view List<String>) {
+  let slot = row_index(state.models.at(at), id)
+  if slot >= 0 { state.models[at].rows[slot].values = values.clone() } else {
+    state.models[at].rows.push(Stored { id: id, values: values.clone() })
+    if state.models.at(at).next_id <= id { state.models[at].next_id = id + 1 }
+  }
+}
+
+// One line of the log. False for a line to ignore: not JSON, or written before the last snapshot.
+fn replay(state: mut State, line: view String) -> Result<Bool, String> {
+  let entry = match json.parse(line) {
+    Ok(value) => { move value }
+    Err(_) => { return Err("damaged log: a line is not JSON") }
+  }
+  if int_of(entry, "g")? != state.generation { return Ok(false) }
+  let at = model_index(state, string_of(entry, "m")?)
+  if at < 0 { return Err("damaged log: unknown model") }
+  match json.get_int(entry, "del") {
+    Some(id) => {
+      let slot = row_index(state.models.at(at), id)
+      if slot >= 0 { let _ = state.models[at].rows.remove(slot) }
+    }
+    None => {
+      let values = string_items(entry, "v")?
+      if values.len() != state.models.at(at).fields.len() { return Err("damaged log: row of the wrong size") }
+      put_row(state, at, int_of(entry, "id")?, values)
+    }
+  }
+  return Ok(true)
+}
+
+fn append(core: view Shared<Core>, line: view String) -> Result<Bool, String> {
+  if core.get().path.is_empty() { return Ok(true) }
+  if core.get().torn.load() { let _ = rewrite(core)? }
+  // the snapshot may have just changed the generation
+  let generation = core.get().state.with(|state| state.generation)
+  let record = "{{\"g\":{generation},{line}}}\n"
+  match fs.append("{core.get().path}.log", record) {
+    Ok(_) => {}
+    Err(problem) => { core.get().torn.store(true); return Err(problem.message.clone()) }
+  }
+  let _ = core.get().logged.add(1)
+  return Ok(true)
+}
+
+// Fold the log into the snapshot when it has grown enough. A failure is not the caller's: the change is already
+// in the log, and the next write tries again.
+fn tidy(core: view Shared<Core>) {
+  let logged = core.get().logged.load()
+  if logged < core.get().compact_after.load() { return }
+  let rows = core.get().state.with(|state| row_total(state))
+  if logged < rows { return }
+  let _ = rewrite(core)
+}
+
+fn quoted(text: view String) -> String { return json.to_string(json.Value.Str(text.clone())) }
+
+fn hooks_for(core: view Shared<Core>, signal: Int, model: view String) -> List<Shared<Callback>> {
+  return core.get().hooks.with(|hooks| {
+    var out = List<Shared<Callback>>.new()
+    for i in 0..hooks.len() {
+      let hook = hooks.at(i)
+      if hook.signal == signal && (hook.model.is_empty() || hook.model.eq(model)) { out.push(hook.run.clone()) }
+    }
+    return move out
+  })
+}
+
+fn signal_number(signal: view Signal) -> Int {
+  match signal {
+    Signal.PreSave => { return 0 }
+    Signal.PostSave => { return 1 }
+    Signal.PreDelete => { return 2 }
+    Signal.PostDelete => { return 3 }
+  }
+}
+
+fn call_hook(hook: view Callback, event: view Event) -> Option<String> {
+  return hook.run(event)
+}
+
+// the first refusal of the hooks
+fn notify(core: view Shared<Core>, signal: Int, event: view Event) -> Option<String> {
+  let hooks = hooks_for(core, signal, event.model)
+  var refused: Option<String> = None
+  for i in 0..hooks.len() {
+    let hook = hooks.at(i)
+    match call_hook(hook.get(), event) {
+      Some(problem) => { if refused.is_none() { refused = Some(problem.clone()) } }
+      None => {}
+    }
+  }
+  return move refused
 }
 
 fn single(field_name: view String, message: view String) -> validation.Errors {
@@ -650,6 +828,39 @@ impl Database {
     }
     let _ = publish(self.core, next)?
     return Ok(plan.len() - done)
+  }
+
+  /// The whole database as JSON, password hashes included.
+  fn dump(view self) -> String {
+    let state = snapshot(self.core)
+    return encode(state)
+  }
+
+  /// Replace the rows with those of a `dump` taken with the same migrations and fields; all or none. Returns
+  /// the number of rows. Values are not validated again, so load only files you trust.
+  fn load_dump(view self, source: view String) -> Result<Int, String> {
+    var loaded = decode(source)?
+    if !enter(self.core) { return Err("the database is busy") }
+    defer leave(self.core)
+    let current = snapshot(self.core)
+    if !same_schema(current, loaded) { return Err("the dump does not have the migrations and fields of this database") }
+    let total = row_total(loaded)
+    let _ = publish(self.core, loaded)?
+    return Ok(total)
+  }
+
+  /// Delete every row and keep the models. Returns how many rows there were.
+  fn flush(view self) -> Result<Int, String> {
+    if !enter(self.core) { return Err("the database is busy") }
+    defer leave(self.core)
+    var next = snapshot(self.core)
+    let total = row_total(next)
+    for m in 0..next.models.len() {
+      next.models[m].rows.clear()
+      next.models[m].next_id = 1
+    }
+    let _ = publish(self.core, next)?
+    return Ok(total)
   }
 
   /// Names of the applied migrations, oldest first.
@@ -731,74 +942,179 @@ impl Database {
     return write_row(self.core, model, id, pairs)
   }
 
-  /// False when there is no such row; an error when another model refers to it.
-  fn delete(view self, model: view String, id: Int) -> Result<Bool, String> {
+  /// Call `run` at `signal` for `model` ("" for every model). A `Some(reason)` from `PreSave` or `PreDelete`
+  /// refuses the change. Pre hooks run while the write is pending, so they must not write to the database;
+  /// post hooks run after it and may.
+  fn on(view self, signal: Signal, model: view String, run: shared fn(view Event) -> Option<String>) {
+    let number = signal_number(signal)
+    let name = model.clone()
+    let kept = Shared.new(Callback { run: move run })
+    self.core.get().hooks.with(|hooks| {
+      hooks.push(Hook { signal: number, model: name.clone(), run: kept.clone() })
+      return 0
+    })
+  }
+
+  /// Fold the log into the snapshot now.
+  fn compact(view self) -> Result<Bool, String> {
     if !enter(self.core) { return Err("the database is busy") }
     defer leave(self.core)
-    var next = snapshot(self.core)
-    let at = model_index(next, model)
-    if at < 0 { return Ok(false) }
-    let slot = row_index(next.models.at(at), id)
-    if slot < 0 { return Ok(false) }
-    let key = "{id}"
-    for m in 0..next.models.len() {
-      let other = next.models.at(m)
-      for f in 0..other.fields.len() {
-        let spec = other.fields.at(f)
-        match spec.kind {
-          Kind.Reference => {
-            if !spec.target.eq(model) { continue }
-            for r in 0..other.rows.len() {
-              if other.rows.at(r).values.at(f).eq(key) { return Err("it is referenced by {other.name} {other.rows.at(r).id}") }
-            }
+    return rewrite(self.core)
+  }
+
+  /// Compact once the log has this many lines (1000 unless changed) and no fewer than the database has rows.
+  fn compact_after(view self, lines: Int) { self.core.get().compact_after.store(lines) }
+
+  /// False when there is no such row; an error when another model refers to it or a hook refuses.
+  fn delete(view self, model: view String, id: Int) -> Result<Bool, String> {
+    let row = match self.get(model, id) {
+      Some(found) => { move found }
+      None => { return Ok(false) }
+    }
+    let event = Event { model: model.clone(), id: id, created: false, row: move row, database: self.handle() }
+    let removed = delete_row(self.core, event)?
+    if removed { let _ = notify(self.core, 3, event) }
+    return Ok(removed)
+  }
+}
+
+fn delete_row(core: view Shared<Core>, event: view Event) -> Result<Bool, String> {
+  if !enter(core) { return Err("the database is busy") }
+  defer leave(core)
+  let found = core.get().state.with(|state| deletable(state, event.model, event.id))?
+  if !found { return Ok(false) }
+  match notify(core, 2, event) {
+    Some(problem) => { return Err(move problem) }
+    None => {}
+  }
+  let line = "\"m\":{quoted(event.model)},\"del\":{event.id}"
+  let _ = append(core, line)?
+  core.get().state.with(|state| {
+    let at = model_index(state, event.model)
+    let slot = row_index(state.models.at(at), event.id)
+    let _ = state.models[at].rows.remove(slot)
+    return 0
+  })
+  tidy(core)
+  return Ok(true)
+}
+
+fn deletable(state: view State, model: view String, id: Int) -> Result<Bool, String> {
+  let at = model_index(state, model)
+  if at < 0 { return Ok(false) }
+  if row_index(state.models.at(at), id) < 0 { return Ok(false) }
+  let key = "{id}"
+  for m in 0..state.models.len() {
+    let other = state.models.at(m)
+    for f in 0..other.fields.len() {
+      let spec = other.fields.at(f)
+      match spec.kind {
+        Kind.Reference => {
+          if !spec.target.eq(model) { continue }
+          for r in 0..other.rows.len() {
+            if other.rows.at(r).values.at(f).eq(key) { return Err("it is referenced by {other.name} {other.rows.at(r).id}") }
           }
-          _ => {}
         }
+        _ => {}
       }
     }
-    let _ = next.models[at].rows.remove(slot)
-    let _ = publish(self.core, next)?
-    return Ok(true)
   }
+  return Ok(true)
+}
+
+// the new values of a row, checked; `hashed` holds the passwords already derived
+fn plan_write(state: view State, model: view String, id: Int, pairs: view List<(String, String)>, hashed: view List<(String, String)>, rounds: Int) -> Result<Planned, validation.Errors> {
+  let at = model_index(state, model)
+  if at < 0 { return Err(single("form", "unknown model {model}")) }
+  var slot = -1
+  if id != 0 {
+    slot = row_index(state.models.at(at), id)
+    if slot < 0 { return Err(single("form", "no such {model}")) }
+  }
+  var errors = validation.new()
+  var values = List<String>.new()
+  var names = List<String>.new()
+  for f in 0..state.models.at(at).fields.len() {
+    let spec = state.models.at(at).fields.at(f)
+    names.push(spec.name.clone())
+    var current = String.new()
+    if slot >= 0 { current = state.models.at(at).rows.at(slot).values.at(f).clone() }
+    match input_for(pairs, spec.name) {
+      Some(input) => {
+        values.push(clean(state, state.models.at(at), spec, input, id, current, hashed, rounds, errors))
+      }
+      None => {
+        if slot >= 0 { values.push(move current) } else { values.push(clean(state, state.models.at(at), spec, spec.initial, id, current, hashed, rounds, errors)) }
+      }
+    }
+  }
+  if !validation.is_empty(errors) { return Err(move errors) }
+  var chosen = id
+  if slot < 0 { chosen = state.models.at(at).next_id }
+  return Ok(Planned { values: move values, names: move names, id: chosen, next_id: state.models.at(at).next_id })
+}
+
+// Passwords are derived before the data is locked: it takes long on purpose.
+fn derive_passwords(fields: view List<Field>, pairs: view List<(String, String)>, rounds: Int) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  for f in 0..fields.len() {
+    let spec = fields.at(f)
+    match spec.kind {
+      Kind.Password => {
+        let input = match input_for(pairs, spec.name) {
+          Some(value) => { move value }
+          None => { spec.initial.clone() }
+        }
+        if input.len() < 8 || input.len() > spec.max_length { continue }
+        match crypto.hash_password_with(input, rounds) {
+          Ok(value) => { out.push((spec.name.clone(), value.clone())) }
+          Err(_) => {}
+        }
+      }
+      _ => {}
+    }
+  }
+  return move out
+}
+
+fn save_row(core: view Shared<Core>, model: view String, id: Int, pairs: view List<(String, String)>) -> Result<Event, validation.Errors> {
+  if !enter(core) { return Err(single("form", "the database is busy")) }
+  defer leave(core)
+  let fields = core.get().state.with(|state| {
+    let at = model_index(state, model)
+    if at < 0 { return List<Field>.new() }
+    return state.models.at(at).fields.clone()
+  })
+  let hashed = derive_passwords(fields, pairs, core.get().rounds)
+  let rounds = core.get().rounds
+  let planned = core.get().state.with(|state| plan_write(state, model, id, pairs, hashed, rounds))?
+  let row = Row { id: planned.id, names: planned.names.clone(), values: planned.values.clone() }
+  var event = Event { model: model.clone(), id: id, created: id == 0, row: move row, database: Database { core: core.clone() } }
+  match notify(core, 0, event) {
+    Some(problem) => { return Err(single("form", problem)) }
+    None => {}
+  }
+  var encoded = List<json.Value>.new()
+  for i in 0..planned.values.len() { encoded.push(json.Value.Str(planned.values.at(i).clone())) }
+  let line = "\"m\":{quoted(model)},\"id\":{planned.id},\"v\":{json.to_string(json.Value.Arr(move encoded))}"
+  match append(core, line) {
+    Ok(_) => {}
+    Err(problem) => { return Err(single("form", problem)) }
+  }
+  core.get().state.with(|state| {
+    let at = model_index(state, model)
+    put_row(state, at, planned.id, planned.values)
+    return 0
+  })
+  tidy(core)
+  event.id = planned.id
+  return Ok(move event)
 }
 
 // `id` 0 inserts.
 fn write_row(core: view Shared<Core>, model: view String, id: Int, pairs: view List < (String, String) >)
 -> Result<Int, validation.Errors> {
-  if !enter(core) { return Err(single("form", "the database is busy")) }
-  defer leave(core)
-  var next = snapshot(core)
-  let at = model_index(next, model)
-  if at < 0 { return Err(single("form", "unknown model {model}")) }
-  var slot = -1
-  if id != 0 {
-    slot = row_index(next.models.at(at), id)
-    if slot < 0 { return Err(single("form", "no such {model}")) }
-  }
-  var errors = validation.new()
-  var values = List<String>.new()
-  for f in 0..next.models.at(at).fields.len() {
-    let spec = next.models.at(at).fields.at(f)
-    var current = String.new()
-    if slot >= 0 { current = next.models.at(at).rows.at(slot).values.at(f).clone() }
-    match input_for(pairs, spec.name) {
-      Some(input) => {
-        values.push(clean(next, next.models.at(at), spec, input, id, current, core.get().rounds, errors))
-      }
-      None => {
-        if slot >= 0 { values.push(move current) } else { values.push(clean(next, next.models.at(at), spec, spec.initial, id, current, core.get().rounds, errors)) }
-      }
-    }
-  }
-  if !validation.is_empty(errors) { return Err(move errors) }
-  var result = id
-  if slot >= 0 { next.models[at].rows[slot].values = move values } else {
-    result = next.models.at(at).next_id
-    next.models[at].next_id = result + 1
-    next.models[at].rows.push(Stored { id: result, values: move values })
-  }
-  match publish(core, next) {
-    Ok(_) => { return Ok(result) }
-    Err(problem) => { return Err(single("form", problem)) }
-  }
+  let event = save_row(core, model, id, pairs)?
+  let _ = notify(core, 1, event)
+  return Ok(event.id)
 }

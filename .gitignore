@@ -1,2 +1,4 @@
 .yerux/
 target/
+*.json.log
+examples/shop/media/

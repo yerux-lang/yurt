@@ -1,0 +1,60 @@
+// Pages of a list, as `django.core.paginator`.
+pub struct Page<T> { items: List<T>, number: Int, pages: Int, total: Int, per_page: Int }
+
+/// Page `number` of `items`, `per_page` at a time. A number out of range gives the nearest page; an empty list
+/// has one empty page.
+pub fn page<T: Clone>(items: view List<T>, per_page: Int, number: Int) -> Page<T> {
+  var size = per_page
+  if size < 1 { size = 1 }
+  var pages = items.len() / size
+  if items.len() % size != 0 { pages = pages + 1 }
+  if pages < 1 { pages = 1 }
+  var at = number
+  if at < 1 { at = 1 }
+  if at > pages { at = pages }
+  var shown = List<T>.new()
+  var i = (at - 1) * size
+  while i < items.len() && shown.len() < size {
+    shown.push(items.at(i).clone())
+    i = i + 1
+  }
+  return Page<T> { items: move shown, number: at, pages: pages, total: items.len(), per_page: size }
+}
+
+/// The page number of a `?page=` value: 1 when it is missing or not a number, the last for "last".
+pub fn number(value: view String, pages: Int) -> Int {
+  if value.eq("last") { return pages }
+  var n = 0
+  if !value.parse_int(n) { return 1 }
+  return n
+}
+
+impl<T> Page<T> {
+  fn has_previous(view self) -> Bool { return self.number > 1 }
+
+  fn has_next(view self) -> Bool { return self.number < self.pages }
+
+  /// The 1-based position of the first row shown, 0 when the page is empty.
+  fn start_index(view self) -> Int {
+    if self.total == 0 { return 0 }
+    return (self.number - 1) * self.per_page + 1
+  }
+
+  fn end_index(view self) -> Int {
+    if self.total == 0 { return 0 }
+    return self.start_index() + self.items.len() - 1
+  }
+
+  /// The page numbers to link: `around` on each side of the current one, plus the first and the last. 0 marks a gap.
+  fn elided_range(view self, around: Int) -> List<Int> {
+    var out = List<Int>.new()
+    var previous = 0
+    for n in 1..self.pages + 1 {
+      if n != 1 && n != self.pages && (n < self.number - around || n > self.number + around) { continue }
+      if n > previous + 1 { out.push(0) }
+      out.push(n)
+      previous = n
+    }
+    return move out
+  }
+}

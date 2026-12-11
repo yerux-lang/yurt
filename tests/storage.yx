@@ -1,0 +1,77 @@
+import db
+import std.fs
+
+fn plan() -> List<db.Migration> {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("title").distinct())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("note"), move fields))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("notes_0001", move ops))
+  return move out
+}
+
+fn title(value: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from("title"), value.clone()))
+  return move out
+}
+
+fn clear(path: view String) {
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.log")
+}
+
+test "writes go to the log, survive reopening and are compacted" {
+  let path = "/tmp/yurt_storage_test.json"
+  clear(path)
+  let first = db.open(path).unwrap()
+  let _ = first.migrate(plan()).unwrap()
+  assert(first.insert("note", title("one")).unwrap() == 1)
+  assert(first.insert("note", title("two \"quoted\"\nline")).unwrap() == 2)
+  assert(first.update("note", 1, title("uno")).is_ok())
+  assert(first.delete("note", 2).unwrap())
+  assert(fs.exists("{path}.log"))
+  // a crash in the middle of an append
+  let _ = fs.append("{path}.log", "{{\"g\":1,\"m\":\"no").unwrap()
+  let again = db.open(path).unwrap()
+  assert(again.count("note") == 1 && again.get("note", 1).unwrap().text("title").eq("uno"))
+  assert(!fs.exists("{path}.log"))
+  assert(again.insert("note", title("three")).unwrap() == 3)
+  again.compact_after(2)
+  assert(again.update("note", 3, title("tres")).is_ok())
+  assert(!fs.exists("{path}.log"))
+  assert(db.open(path).unwrap().count("note") == 2)
+  clear(path)
+}
+
+fn refuse(event: view db.Event) -> Option<String> {
+  if event.row.text("title").eq("forbidden") { return Some(String.from("not that one")) }
+  return None
+}
+
+fn count_new(event: view db.Event) -> Option<String> {
+  if event.created && event.model.eq("note") {
+    let _ = event.database.insert("audit", title("saved {event.id}"))
+  }
+  return None
+}
+
+test "hooks refuse changes and hear of the ones that happen" {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("title"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("audit"), move fields))
+  var steps = plan()
+  steps.push(db.migration("notes_0002_audit", move ops))
+  let database = db.test_database()
+  let _ = database.migrate(steps).unwrap()
+  database.on(db.Signal.PreSave, "note", |event| refuse(event))
+  database.on(db.Signal.PostSave, "", |event| count_new(event))
+  database.on(db.Signal.PreDelete, "note", |event| refuse(event))
+  assert(database.insert("note", title("forbidden")).is_err() && database.count("note") == 0)
+  assert(database.insert("note", title("fine")).unwrap() == 1)
+  assert(database.update("note", 1, title("still fine")).is_ok())
+  assert(database.count("audit") == 1)
+  assert(database.delete("note", 1).unwrap())
+}

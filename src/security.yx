@@ -1,0 +1,54 @@
+// The response headers of Django's SecurityMiddleware, XFrameOptionsMiddleware and CSP settings.
+import std.http.server
+
+pub struct Policy {
+  /// `X-Content-Type-Options: nosniff`
+  nosniff: Bool,
+  /// `X-Frame-Options`, "" to leave it out
+  frame_options: String,
+  /// `Referrer-Policy`, "" to leave it out
+  referrer_policy: String,
+  /// `Cross-Origin-Opener-Policy`, "" to leave it out
+  opener_policy: String,
+  /// `Content-Security-Policy`, "" to leave it out
+  content_security_policy: String,
+  /// `Strict-Transport-Security` max-age, 0 to leave it out. Set it only for a site served over HTTPS.
+  hsts_seconds: Int,
+  hsts_subdomains: Bool,
+}
+
+/// Django's defaults; no CSP and no HSTS.
+pub fn defaults() -> Policy {
+  return Policy {
+    nosniff: true,
+    frame_options: String.from("DENY"),
+    referrer_policy: String.from("same-origin"),
+    opener_policy: String.from("same-origin"),
+    content_security_policy: String.new(),
+    hsts_seconds: 0,
+    hsts_subdomains: false,
+  }
+}
+
+// a header the view already set stays as it is
+fn set(answer: mut server.Response, name: view String, value: view String) {
+  if value.is_empty() { return }
+  let wanted = name.to_lower()
+  for i in 0..answer.headers.len() {
+    if answer.headers.at(i).0.to_lower().eq(wanted) { return }
+  }
+  server.add_header(answer, name, value)
+}
+
+pub fn apply(policy: view Policy, answer: mut server.Response) {
+  if policy.nosniff { set(answer, "X-Content-Type-Options", "nosniff") }
+  set(answer, "X-Frame-Options", policy.frame_options)
+  set(answer, "Referrer-Policy", policy.referrer_policy)
+  set(answer, "Cross-Origin-Opener-Policy", policy.opener_policy)
+  set(answer, "Content-Security-Policy", policy.content_security_policy)
+  if policy.hsts_seconds > 0 {
+    var value = "max-age={policy.hsts_seconds}"
+    if policy.hsts_subdomains { value.push_str("; includeSubDomains") }
+    set(answer, "Strict-Transport-Security", value)
+  }
+}

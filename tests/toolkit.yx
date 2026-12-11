@@ -1,0 +1,56 @@
+import accounts
+import db
+import manage
+import paginator
+import security
+import std.http.server
+
+test "pages clamp their number and elide the middle" {
+  var items = List<Int>.new()
+  for i in 0..95 { items.push(i) }
+  let page = paginator.page(items, 10, 99)
+  assert(page.number == 10 && page.pages == 10 && page.items.len() == 5)
+  assert(page.start_index() == 91 && page.end_index() == 95 && !page.has_next() && page.has_previous())
+  let middle = paginator.page(items, 10, 5)
+  let range = middle.elided_range(1)
+  assert(range.len() == 7 && range.at(1) == 0 && range.at(2) == 4 && range.at(5) == 0)
+  let none = List<Int>.new()
+  let empty = paginator.page(none, 10, paginator.number("x", 1))
+  assert(empty.pages == 1 && empty.start_index() == 0)
+}
+
+test "security headers keep what the view set" {
+  var answer = server.empty(200)
+  server.add_header(answer, "x-frame-options", "SAMEORIGIN")
+  var policy = security.defaults()
+  policy.hsts_seconds = 60
+  security.apply(policy, answer)
+  assert(answer.headers.len() == 5)
+}
+
+fn plan() -> List<db.Migration> {
+  var out = List<db.Migration>.new()
+  out.push(accounts.migration())
+  return move out
+}
+
+fn args(items: view [Text]) -> List<String> {
+  var out = List<String>.new()
+  for i in 0..items.len() { out.push(String.from(items.at(i))) }
+  return move out
+}
+
+test "management commands migrate, dump, flush and load" {
+  let database = db.test_database()
+  let steps = plan()
+  assert(manage.run(database, steps, args(["migrate"])) == 0)
+  assert(manage.run(database, steps, args(["showmigrations"])) == 0)
+  assert(accounts.create_user(database, "ada", "correct horse", "superuser").is_ok())
+  let saved = database.dump()
+  assert(manage.run(database, steps, args(["flush", "--yes"])) == 0 && database.count("users") == 0)
+  assert(database.load_dump(saved).unwrap() == 1 && database.count("users") == 1)
+  let other = db.test_database()
+  assert(other.load_dump(saved).is_err())
+  assert(manage.run(database, steps, args(["flush"])) == 2)
+  assert(manage.run(database, steps, args(["nope"])) == 2)
+}
