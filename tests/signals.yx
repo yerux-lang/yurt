@@ -1,0 +1,91 @@
+// The account pages tell their receivers, and the admin's front page draws its charts.
+import accounts
+import auth
+import autoadmin
+import db
+import std.http.server
+import templates
+import testing
+import yurt
+
+struct Nothing { name: String }
+
+fn two(first: Text, a: view String, second: Text, b: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from(first), a.clone()))
+  out.push((String.from(second), b.clone()))
+  return move out
+}
+
+fn plan() -> List<db.Migration> {
+  var log = List<db.Field>.new()
+  log.push(db.text("line"))
+  var states = List<String>.new()
+  states.push(String.from("draft"))
+  states.push(String.from("live"))
+  var post = List<db.Field>.new()
+  post.push(db.text("title"))
+  post.push(db.choice("status", move states))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("audit"), move log))
+  ops.push(db.Op.CreateModel(String.from("post"), move post))
+  var out = List<db.Migration>.new()
+  out.push(accounts.migration())
+  out.push(db.migration("0002", move ops))
+  return move out
+}
+
+fn record(event: view accounts.AuthEvent) {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("line"), "{event.signal} {event.username}"))
+  let _ = event.database.insert("audit", pairs)
+}
+
+fn client(database: view db.Database) -> testing.Client<Nothing> {
+  let _ = database.migrate(plan()).unwrap()
+  assert(accounts.create_user(database, "root", "correct horse battery", "superuser").is_ok())
+  var admin = autoadmin.site("Test")
+  admin.register("post", List<String>.new())
+  admin.chart("post", "status", "Posts by <status>")
+  var app = yurt.app(Nothing { name: String.new() }, auth.configure("test only; not a deployed session secret", server.session_config()).unwrap(), templates.registry(), yurt.router<Nothing>())
+  app.install(database.handle(), accounts.roles(), move admin)
+  app.limit_logins(2, 60000)
+  app.on_auth(record)
+  return testing.client(move app)
+}
+
+fn lines(database: view db.Database) -> String {
+  var out = String.new()
+  let rows = database.all("audit")
+  for i in 0..rows.len() { out.push_str("{rows.at(i).text("line")};") }
+  return move out
+}
+
+test "logins, refusals, changes and logouts are heard" {
+  let database = db.test_database()
+  var browser = client(database)
+  assert(!browser.login("root", "wrong password").unwrap())
+  assert(browser.login("root", "correct horse battery").unwrap())
+  var change = two("current", "correct horse battery", "password", "another good one")
+  change.push((String.from("again"), String.from("another good one")))
+  assert(browser.submit("/accounts/password/", change).unwrap().status == 200)
+  assert(browser.submit("/accounts/logout/", List<(String, String)>.new()).unwrap().status != 500)
+  for i in 0..3 { assert(!browser.login("eve", "guess number {i}").unwrap()) }
+  let heard = lines(database)
+  assert(heard.starts_with("login_failed root;logged_in root;password_changed root;"))
+  assert(heard.ends_with("login_failed eve;login_failed eve;locked_out eve;"))
+}
+
+test "the front page of the admin draws the counts" {
+  let database = db.test_database()
+  var browser = client(database)
+  assert(database.insert("post", two("title", "a", "status", "live")).is_ok())
+  assert(database.insert("post", two("title", "b", "status", "live")).is_ok())
+  assert(database.insert("post", two("title", "c", "status", "draft")).is_ok())
+  assert(browser.login("root", "correct horse battery").unwrap())
+  let page = browser.get("/admin/").unwrap()
+  assert(page.status == 200)
+  assert(page.body.contains("Posts by &lt;status&gt;"))
+  assert(page.body.contains(">live</text><rect x=\"140\" y=\"3\" width=\"220\""))
+  assert(page.body.contains(">draft</text><rect x=\"140\" y=\"25\" width=\"110\""))
+}

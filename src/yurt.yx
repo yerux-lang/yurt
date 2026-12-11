@@ -113,6 +113,12 @@ pub struct App<S> {
   installed: Bool,
 }
 
+fn first_options() -> accounts.Options {
+  var options = accounts.options()
+  options.limits = Some(ratelimit.limiter(10, 900000))
+  return move options
+}
+
 pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes: Router<S>) -> App<S> {
   let names = routes.paths.clone()
   return App<S> {
@@ -121,7 +127,7 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
     routes: move routes, roles: accounts.roles(), admin: autoadmin.site("Administration"),
     headers: security.defaults(), installed: false, assets: staticfiles.disabled(), rules: List<(String, String)>.new(),
     // ten wrong passwords for a name lock it for the rest of a quarter of an hour
-    account_options: accounts.Options { limits: Some(ratelimit.limiter(10, 900000)), reset: None },
+    account_options: first_options(),
   }
 }
 
@@ -257,6 +263,10 @@ impl < S > App<S> {
   fn password_reset(mut self, mailer: mail.Mailer, from: view String, base: view String, minutes: Int) {
     self.account_options.reset = Some(accounts.reset(move mailer, from, base, minutes))
   }
+
+  /// Hear of logins, failed logins, logouts and password changes and resets made on the account pages:
+  /// `event.signal` is `accounts.LOGGED_IN` and so on.
+  fn on_auth(mut self, receiver: shared fn(view accounts.AuthEvent)) { self.account_options.listen(move receiver) }
 
   /// Use `database` (migrate it first), with the login pages under /accounts/ and the admin under /admin/.
   fn install(mut self, database: db.Database, roles: accounts.Roles, admin: autoadmin.Site) {

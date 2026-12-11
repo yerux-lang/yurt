@@ -2,6 +2,10 @@
 
 ## 0.7.0
 
+- `app.on_auth`: signals of the account pages.
+- Admin: bar charts on the front page; `site.chart(model, field, title)`.
+- Changed: a database whose `.wal` is there without its snapshot is refused. To start over, delete both files.
+
 - New storage: a write-ahead log (`<path>.wal`) of checksummed records, one per commit and flushed to the
   device; sealed snapshots; recovery after a crash; `database.sync_commits`. A transaction now writes only its
   changes. Files of 0.6 are converted on open.

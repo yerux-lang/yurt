@@ -70,7 +70,7 @@ test "a failed transaction leaves nothing behind" {
 test "a committed transaction is whole and survives reopening" {
   let path = "transactions-test.json"
   let _ = fs.remove_file(path)
-  let _ = fs.remove_file("{path}.log")
+  let _ = fs.remove_file("{path}.wal")
   let database = bank(path)
   let moved = database.atomic(|tx| {
     let _ = add(tx, 1, -30)?
@@ -81,7 +81,7 @@ test "a committed transaction is whole and survives reopening" {
   assert_eq(balance(again, 1), 70)
   assert_eq(balance(again, 2), 80)
   let _ = fs.remove_file(path)
-  let _ = fs.remove_file("{path}.log")
+  let _ = fs.remove_file("{path}.wal")
 }
 
 test "aggregates over a query" {

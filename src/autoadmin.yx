@@ -15,16 +15,23 @@ struct Run { call: shared fn(view db.Database, Int) -> Result<Bool, String> }
 
 struct Action { model: String, name: String, label: String, run: Shared<Run> }
 
-pub struct Site { title: String, models: List<ModelAdmin>, actions: List<Action>, page_size: Int }
+struct Chart { model: String, field: String, title: String }
+
+pub struct Site { title: String, models: List<ModelAdmin>, actions: List<Action>, charts: List<Chart>, page_size: Int }
 
 pub fn site(title: view String) -> Site {
-  return Site { title: title.clone(), models: List<ModelAdmin>.new(), actions: List<Action>.new(), page_size: 50 }
+  return Site { title: title.clone(), models: List<ModelAdmin>.new(), actions: List<Action>.new(), charts: List<Chart>.new(), page_size: 50 }
 }
 
 impl Site {
   /// Show `model` in the admin. `columns` are the list's columns; empty shows every field.
   fn register(mut self, model: view String, columns: List<String>) {
     self.models.push(ModelAdmin { model: model.clone(), columns: move columns, filters: List<String>.new() })
+  }
+
+  /// A bar chart on the front page: how many rows of `model` have each value of `field`.
+  fn chart(mut self, model: view String, field: view String, title: view String) {
+    self.charts.push(Chart { model: model.clone(), field: field.clone(), title: title.clone() })
   }
 
   /// Offer to narrow the list of a registered model by the values of these fields or many-to-many relations.
@@ -116,17 +123,81 @@ fn see_other(location: view String) -> server.Response {
   return move answer
 }
 
-fn index_page(site: view Site, user: view auth.User, token: view String) -> server.Response {
+// horizontal bars as SVG, sized with attributes only so that a strict content policy allows them
+fn bars(title: view String, data: view List<(String, Int)>) -> String {
+  var most = 1
+  for i in 0..data.len() {
+    if data.at(i).1 > most { most = data.at(i).1 }
+  }
+  let height = data.len() * 22
+  var out = String.from("<figure><figcaption>{template.escape(title)}</figcaption>")
+  out.push_str("<svg role=\"img\" aria-label=\"{template.escape(title)}\" width=\"420\" height=\"{height}\" viewBox=\"0 0 420 {height}\">")
+  for i in 0..data.len() {
+    let y = i * 22
+    let width = data.at(i).1 * 220 / most
+    out.push_str("<text x=\"132\" y=\"{y + 15}\" text-anchor=\"end\">{template.escape(data.at(i).0)}</text>")
+    out.push_str("<rect x=\"140\" y=\"{y + 3}\" width=\"{width}\" height=\"16\" fill=\"#4a76c9\"></rect>")
+    out.push_str("<text x=\"{146 + width}\" y=\"{y + 15}\">{data.at(i).1}</text>")
+  }
+  out.push_str("</svg></figure>")
+  return move out
+}
+
+// the counts of a chart, the largest first, the values past the tenth added up
+fn chart_data(database: view db.Database, chart: view Chart) -> List<(String, Int)> {
+  var out = List<(String, Int)>.new()
+  let counted = match database.query(chart.model).group_count(chart.field) {
+    Ok(found) => { found.clone() }
+    Err(_) => { return move out }
+  }
+  var labels = List<(String, String)>.new()
+  let fields = database.fields(chart.model)
+  let at = find_field(fields, chart.field)
+  if at >= 0 {
+    match fields.at(at).kind {
+      db.Kind.Reference => { labels = options(database, fields.at(at).target) }
+      _ => {}
+    }
+  }
+  var taken = List<Bool>.new()
+  for i in 0..counted.len() { taken.push(false) }
+  var others = 0
+  for round in 0..counted.len() {
+    var best = -1
+    for i in 0..counted.len() {
+      if !taken.at(i) && (best < 0 || counted.at(i).1 > counted.at(best).1) { best = i }
+    }
+    taken.set(best, true)
+    if round >= 10 {
+      others = others + counted.at(best).1
+      continue
+    }
+    var name = lookup(labels, counted.at(best).0)
+    if name.is_empty() { name = String.from("(none)") }
+    out.push((move name, counted.at(best).1))
+  }
+  if others > 0 { out.push((String.from("others"), others)) }
+  return move out
+}
+
+fn index_page(site: view Site, database: view db.Database, user: view auth.User, token: view String) -> server.Response {
   var body = String.from("<ul>")
-  var shown = 0
+  var totals = List<(String, Int)>.new()
   for i in 0..site.models.len() {
     let name = site.models.at(i).model.clone()
     if !may(user, "{name}.view") { continue }
-    shown = shown + 1
+    totals.push((forms.label(name), database.count(name)))
     body.push_str("<li><a href=\"/admin/{name}/\">{template.escape(forms.label(name))}</a></li>")
   }
   body.push_str("</ul>")
-  if shown == 0 { return server.text(403, "you may not view any model") }
+  if totals.is_empty() { return server.text(403, "you may not view any model") }
+  body.push_str(bars("Rows", totals))
+  for i in 0..site.charts.len() {
+    let chart = site.charts.at(i)
+    if !may(user, "{chart.model}.view") { continue }
+    let data = chart_data(database, chart)
+    if !data.is_empty() { body.push_str(bars(chart.title, data)) }
+  }
   return layout(site, 200, "Administration", user, token, body)
 }
 
@@ -580,7 +651,7 @@ pub fn handle(site: view Site, database: view db.Database, sessions: view auth.A
     None => { return server.text(503, "too many sessions") }
   }
   let path = request.raw_path.slice(7, request.raw_path.len())
-  if path.is_empty() { return index_page(site, user, token) }
+  if path.is_empty() { return index_page(site, database, user, token) }
   if !path.ends_with("/") { return server.text(404, "no such page") }
   let parts = path.slice(0, path.len() - 1).split("/")
   var found = -1

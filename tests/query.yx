@@ -85,7 +85,7 @@ test "to-many relations filter both ways and select_related brings the reference
 test "links go away with either end and survive reopening" {
   let path = "/tmp/yurt_query_test.json"
   let _ = fs.remove_file(path)
-  let _ = fs.remove_file("{path}.log")
+  let _ = fs.remove_file("{path}.wal")
   let database = db.open(path).unwrap()
   fill(database)
   assert(database.unlink("product", "tags", 1, 1).unwrap() && !database.unlink("product", "tags", 1, 1).unwrap())
@@ -96,5 +96,5 @@ test "links go away with either end and survive reopening" {
   assert(again.count("product_tags") == 0 && again.count("product") == 2 && again.count("tag") == 1)
   assert(again.link("product", "tags", 2, 1).unwrap() && again.related("product", "tags", 2).len() == 1)
   let _ = fs.remove_file(path)
-  let _ = fs.remove_file("{path}.log")
+  let _ = fs.remove_file("{path}.wal")
 }

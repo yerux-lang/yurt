@@ -117,6 +117,9 @@ can run its actions (offered to users with `post.change`) or delete them (`post.
 confirmation). An action is a function `(database, id) -> Result<Bool, String>` and the whole selection runs
 in one transaction: one `Err` and nothing changes.
 
+The front page draws the number of rows of each model, and `admin.chart("post", "status", "Posts by status")`
+adds the count per value of a field. The charts are inline SVG with no script or inline style.
+
 ## Toolkit
 
 Add a path dependency named `yurt` pointing at this directory. Use the modules below directly.
@@ -258,6 +261,14 @@ address: it is never taken from the request.
 After ten wrong passwords for a user name (change it with `limit_logins`) the name is refused with 429 for a
 while, even with the right one. The count is per name, not per address, and lives in one process.
 
+## Auth signals
+
+`app.on_auth(record)` calls `record(event)` after each login, failed login, lock-out, logout, password change,
+reset message and reset made on the account pages. `event.signal` is one of `accounts.LOGGED_IN`,
+`LOGIN_FAILED`, `LOCKED_OUT`, `LOGGED_OUT`, `PASSWORD_CHANGED`, `RESET_SENT`, `PASSWORD_RESET`;
+`event.username` is the name (for a failure, what was typed) and `event.database` the data. Login views of
+your own do not send them.
+
 ## Form classes and messages
 
 A type implementing `forms.Form` declares `fields` (the same `db` fields as models) and `clean` for rules that
@@ -301,7 +312,7 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, path rules | password validators, per-object permissions, remember me, other user models |
-| Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions | inlines, history, date hierarchy |
+| Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts | inlines, history, date hierarchy |
 | Commands | migrate, makemigrations, showmigrations, createsuperuser, dumpdata, loaddata, flush, collectstatic | startproject, startapp, shell, runserver, test, check, custom commands |
 | Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |
 | Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |

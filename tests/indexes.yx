@@ -101,7 +101,7 @@ test "a rolled back transaction leaves the index as it was" {
 test "the index is rebuilt when the files are read again" {
   let path = "/tmp/yurt-index-test.json"
   let _ = fs.remove_file(path)
-  let _ = fs.remove_file("{path}.log")
+  let _ = fs.remove_file("{path}.wal")
   let first = db.open(path).unwrap()
   seed(first)
   assert(first.compact().is_ok())
@@ -112,7 +112,7 @@ test "the index is rebuilt when the files are read again" {
   assert(again.flush().is_ok())
   assert(again.filter("book", "author", "1").is_empty())
   let _ = fs.remove_file(path)
-  let _ = fs.remove_file("{path}.log")
+  let _ = fs.remove_file("{path}.wal")
 }
 
 test "groups count, add and average" {
