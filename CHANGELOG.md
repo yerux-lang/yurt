@@ -1,18 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 - Example `blog`: posts, tags and moderated comments.
-
 - `accounts.groups_migration`: groups, per-user permissions and an e-mail address; `model.*` permissions;
   `accounts.grants`, `join_group` and `model_permissions`.
 - Password reset by e-mail (`app.password_reset`).
 - Failed logins are limited per user name: ten in fifteen minutes unless `app.limit_logins` says otherwise.
   New module `yurt.ratelimit`.
-
 - Admin: many-to-many relations in the forms, `list_filter` sidebars and bulk actions (`action`, and deleting
   the selection); `database.set_related`.
-
 - `Field.indexed()`: in-memory indexes for exact lookups and relations; unique fields and relation tables have
   one already.
 - `query.group_by(field)`: the rows of each value, with `count`, `sum` and `average`.
