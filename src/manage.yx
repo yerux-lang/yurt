@@ -1,11 +1,12 @@
 // The management commands of `django-admin` for a database and its migration plan.
 import accounts
 import db
+import staticfiles
 import std.env
 import std.fs
 import std.validation
 
-const USAGE: Text = "commands: migrate | showmigrations | createsuperuser NAME | dumpdata [FILE] | loaddata FILE | flush --yes"
+const USAGE: Text = "commands: migrate | showmigrations | createsuperuser NAME | dumpdata [FILE] | loaddata FILE | flush --yes | collectstatic TARGET SOURCE..."
 
 fn migrate(database: view db.Database, plan: view List<db.Migration>) -> Int {
   match database.migrate(plan) {
@@ -19,6 +20,14 @@ fn migrate(database: view db.Database, plan: view List<db.Migration>) -> Int {
 pub fn run(database: view db.Database, plan: view List<db.Migration>, args: view List<String>) -> Int {
   if args.is_empty() { print(USAGE); return 2 }
   let command = args.at(0).clone()
+  if command.eq("collectstatic") && args.len() >= 3 {
+    var sources = List<String>.new()
+    for i in 2..args.len() { sources.push(args.at(i).clone()) }
+    match staticfiles.collect(sources, args.at(1)) {
+      Ok(count) => { print("collected {count} files"); return 0 }
+      Err(problem) => { print(problem); return 1 }
+    }
+  }
   if command.eq("migrate") && args.len() == 1 { return migrate(database, plan) }
   if command.eq("showmigrations") && args.len() == 1 {
     let applied = database.applied()

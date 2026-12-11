@@ -3,6 +3,7 @@ import auth
 import autoadmin
 import db
 import security
+import staticfiles
 import templates
 import urls
 import std.http.server
@@ -98,6 +99,7 @@ pub struct App<S> {
   routes: Router<S>,
   roles: accounts.Roles,
   admin: autoadmin.Site,
+  assets: staticfiles.Static,
   /// the security headers of every answer
   headers: security.Policy,
   /// whether /accounts/ and /admin/ are served and permissions come from the database
@@ -110,7 +112,7 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
     state: move state,
     services: Services { accounts: move sessions, templates: move pages, urls: move names, database: db.memory() },
     routes: move routes, roles: accounts.roles(), admin: autoadmin.site("Administration"),
-    headers: security.defaults(), installed: false,
+    headers: security.defaults(), installed: false, assets: staticfiles.disabled(),
   }
 }
 
@@ -166,6 +168,10 @@ fn builtin<S>(app: view App<S>, req: view server.Request, user: view Option<auth
 }
 
 fn serve_request<S>(app: view App<S>, req: view server.Request) -> Response {
+  match app.assets.serve(req) {
+    Some(answer) => { return move answer }
+    None => {}
+  }
   let user = current_user(app, req)
   for i in 0..app.routes.before.len() {
     let middleware = app.routes.before.at(i)
@@ -182,6 +188,9 @@ fn serve_request<S>(app: view App<S>, req: view server.Request) -> Response {
 }
 
 impl < S > App<S> {
+  /// Serve static files, before the routes and the request hooks.
+  fn static_files(mut self, assets: staticfiles.Static) { self.assets = move assets }
+
   /// Change the security headers; `security.defaults()` apply otherwise.
   fn secure(mut self, policy: security.Policy) { self.headers = move policy }
 

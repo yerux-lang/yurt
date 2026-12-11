@@ -1,0 +1,53 @@
+import staticfiles
+import std.fs
+import std.http.server
+
+const ROOT: Text = "/tmp/yurt-static-test"
+
+fn request(target: view String) -> server.Request {
+  let step = server.parse("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n", 0, server.config())
+  match move step {
+    Done(parsed, _) => { return move parsed }
+    _ => { panic("bad request") }
+  }
+}
+
+fn sources() -> List<String> {
+  var out = List<String>.new()
+  out.push("{ROOT}/app")
+  out.push("{ROOT}/vendor")
+  return move out
+}
+
+fn status(assets: view staticfiles.Static, target: view String) -> Int {
+  match assets.serve(request(target)) {
+    Some(answer) => { return answer.status }
+    None => { return 0 }
+  }
+}
+
+test "files are served in order of directory and collected under hashed names" {
+  let _ = fs.remove_dir_all(String.from(ROOT))
+  assert(fs.create_dir_all("{ROOT}/app/css").is_ok() && fs.create_dir_all("{ROOT}/vendor/css").is_ok())
+  assert(fs.write("{ROOT}/app/css/site.css", "a").is_ok() && fs.write("{ROOT}/vendor/css/site.css", "b").is_ok())
+  assert(fs.write("{ROOT}/vendor/lib.js", "x").is_ok() && fs.write("{ROOT}/app/.env", "secret").is_ok())
+
+  let live = staticfiles.files("/static", sources())
+  assert(status(live, "/static/css/site.css") == 200 && status(live, "/static/lib.js") == 200)
+  assert(status(live, "/static/.env") == 404 && status(live, "/static/..%2Fx") == 404 && status(live, "/other") == 0)
+  assert(live.url("lib.js").eq("/static/lib.js"))
+
+  assert(staticfiles.collect(sources(), "{ROOT}/out").unwrap() == 2)
+  assert(fs.read_to_string("{ROOT}/out/css/site.css").unwrap().eq("a"))
+  assert(!fs.exists("{ROOT}/out/.env"))
+  let built = staticfiles.collected("/static/", "{ROOT}/out").unwrap()
+  let url = built.url("css/site.css")
+  assert(url.starts_with("/static/css/site.") && url.ends_with(".css") && url.len() == 29)
+  let answer = built.serve(request(url)).unwrap()
+  var cached = false
+  for i in 0..answer.headers.len() {
+    if answer.headers.at(i).0.eq("Cache-Control") && answer.headers.at(i).1.contains("immutable") { cached = true }
+  }
+  assert(answer.status == 200 && answer.body.eq("a") && cached)
+  let _ = fs.remove_dir_all(String.from(ROOT))
+}

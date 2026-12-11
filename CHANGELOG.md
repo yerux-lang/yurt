@@ -7,6 +7,8 @@
 - Many-to-many: `db.Op.CreateRelation`, `database.link`, `unlink` and `related`. Links are removed with either row.
 - Form classes: `forms.Form` with `fields` and `clean`, `forms.bind`, `unbound` and `render`; `db.check_value`.
 - `yurt.messages`: one-time messages kept in the session; `accounts.put`, `peek` and `take`.
+- `yurt.staticfiles`: serve directories under a prefix, `collectstatic` with hashed names and a manifest, and
+  `app.static_files`.
 
 ## 0.3.0
 

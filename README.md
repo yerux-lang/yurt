@@ -149,6 +149,13 @@ the CSRF token, and `forms.unbound` is the empty form.
 leaves them for the next page, and `messages.take` returns them once. Save one batch per answer. Signing in or
 out starts a new session, which drops messages not yet shown.
 
+## Static files
+
+`app.static_files(staticfiles.files("/static/", directories))` serves them from the sources while developing.
+For deployment run the `collectstatic TARGET SOURCE...` command and use `staticfiles.collected("/static/",
+target)`: `url("css/site.css")` then gives the hashed name, served with a year of caching. Hidden files and
+links are never served or collected.
+
 ## Services
 
 | Module | What it does |
@@ -175,11 +182,11 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, permissions, login and logout | groups, password change and reset, password validators |
 | Admin | list, search, sort, pages, add, change, delete | filters, bulk actions, inlines, history |
-| Commands | migrate, showmigrations, createsuperuser, dumpdata, loaddata, flush | startproject, startapp, shell, runserver, test, check, custom commands |
+| Commands | migrate, showmigrations, createsuperuser, dumpdata, loaddata, flush, collectstatic | startproject, startapp, shell, runserver, test, check, custom commands |
 | Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |
 | Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |
 | Tasks | in-memory queue, delays, retries | persistent queue, results, scheduling |
 | Cache | local memory with TTL | file, database and remote backends, per-view caching |
 | i18n | catalogues, plurals, negotiation | message extraction, template tags, localised formats, time zones |
-| Other contrib | pagination, messages, media served by a view | static files, sitemaps, syndication, humanize, logging |
+| Other contrib | pagination, messages, static files with hashed names, media served by a view | sitemaps, syndication, humanize, logging |
 | Docs | this README, example READMEs | tutorial, how-to and reference guides |
