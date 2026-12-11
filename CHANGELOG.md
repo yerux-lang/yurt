@@ -2,7 +2,7 @@
 
 ## 0.8.0
 
-Needs Yerux 2.1.0 or newer (WebSocket, servers that sleep while idle).
+Needs Yerux 2.1.2 or newer (WebSocket; 2.1.0 and 2.1.1 have HTTP server bugs).
 
 - `rest`: a REST API over the models. Viewsets with serializers (read-only, write-only and nested fields),
   permissions, row ownership, filters, search, ordering, page and cursor pagination, throttling, extra actions,

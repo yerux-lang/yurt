@@ -4,7 +4,7 @@ A small Django-style web toolkit over `std.http.server`: models with versioned m
 
 ## Install and take the tour
 
-Install Yerux 2.1.0 or newer. Add the package as a path dependency:
+Install Yerux 2.1.2 or newer. Add the package as a path dependency:
 
 ```toml
 [dependencies]
