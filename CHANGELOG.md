@@ -4,6 +4,8 @@
 
 - `yurt.migrations` and `makemigrations`: compare the declared models with the plan and write the missing
   migration. `manage.run_with_models` adds the command.
+- `app.require_login` and `app.require_permission` guard path prefixes.
+- `/accounts/password/`; a changed password ends the other sessions (`accounts.sign_in`, `accounts.current`).
 - `database.atomic`: transactions that publish every change at once or none.
 - Queries: `min`, `max`, `average`, `group_count` and `group_sum`; `sum` now refuses a column that is not there
   or not numeric.

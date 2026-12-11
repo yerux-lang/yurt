@@ -5,6 +5,7 @@ import db
 import security
 import staticfiles
 import templates
+import template_engine as template
 import urls
 import std.http.server
 import std.net
@@ -102,6 +103,8 @@ pub struct App<S> {
   assets: staticfiles.Static,
   /// the security headers of every answer
   headers: security.Policy,
+  /// (path prefix, permission or "" for any signed-in user)
+  rules: List<(String, String)>,
   /// whether /accounts/ and /admin/ are served and permissions come from the database
   installed: Bool,
 }
@@ -112,7 +115,7 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
     state: move state,
     services: Services { accounts: move sessions, templates: move pages, urls: move names, database: db.memory() },
     routes: move routes, roles: accounts.roles(), admin: autoadmin.site("Administration"),
-    headers: security.defaults(), installed: false, assets: staticfiles.disabled(),
+    headers: security.defaults(), installed: false, assets: staticfiles.disabled(), rules: List<(String, String)>.new(),
   }
 }
 
@@ -150,9 +153,40 @@ fn dispatch<S>(app: view App<S>, req: view server.Request, user: Option<auth.Use
 }
 
 fn current_user<S>(app: view App<S>, req: view server.Request) -> Option<auth.User> {
-  let signed = app.services.accounts.user(req)
-  if !app.installed { return move signed }
-  return accounts.refresh(app.services.database, app.roles, signed)
+  if !app.installed { return app.services.accounts.user(req) }
+  return accounts.current(app.services.database, app.roles, app.services.accounts, req)
+}
+
+// The path as the router reads it, so an escaped letter does not slip past a rule; "%2F" counts as a slash here.
+fn covered(prefix: view String, raw_path: view String) -> Bool {
+  let path = server.url_decode(raw_path, false).unwrap_or(raw_path.clone())
+  var base = prefix.clone()
+  if base.ends_with("/") { base = base.slice(0, base.len() - 1) }
+  if path.eq(base) { return true }
+  base.push_str("/")
+  return path.starts_with(base)
+}
+
+// the answer for a visitor whom a rule keeps out
+fn refused<S>(app: view App<S>, req: view server.Request, user: view Option<auth.User>) -> Option<Response> {
+  for i in 0..app.rules.len() {
+    if !covered(app.rules.at(i).0, req.raw_path) { continue }
+    match user {
+      Some(_) => {
+        let permission = app.rules.at(i).1.clone()
+        if !permission.is_empty() && auth.require(user, permission).is_err() {
+          return Some(server.text(403, "permission {permission} required"))
+        }
+      }
+      None => {
+        if app.installed && (req.method.eq("GET") || req.method.eq("HEAD")) {
+          return Some(redirect("/accounts/login/?next={template.quote(req.raw_path)}"))
+        }
+        return Some(server.text(401, "sign in required"))
+      }
+    }
+  }
+  return None
 }
 
 fn builtin<S>(app: view App<S>, req: view server.Request, user: view Option<auth.User>) -> Option<Response> {
@@ -180,6 +214,10 @@ fn serve_request<S>(app: view App<S>, req: view server.Request) -> Response {
       None => {}
     }
   }
+  match refused(app, req, user) {
+    Some(answer) => { return move answer }
+    None => {}
+  }
   match builtin(app, req, user) {
     Some(answer) => { return move answer }
     None => {}
@@ -188,6 +226,14 @@ fn serve_request<S>(app: view App<S>, req: view server.Request) -> Response {
 }
 
 impl < S > App<S> {
+  /// Only signed-in users reach `prefix` and what is under it; others are sent to the login page.
+  fn require_login(mut self, prefix: view String) { self.rules.push((prefix.clone(), String.new())) }
+
+  /// Like `require_login`, and the user needs `permission`.
+  fn require_permission(mut self, prefix: view String, permission: view String) {
+    self.rules.push((prefix.clone(), permission.clone()))
+  }
+
   /// Serve static files, before the routes and the request hooks.
   fn static_files(mut self, assets: staticfiles.Static) { self.assets = move assets }
 

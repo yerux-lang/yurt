@@ -1,0 +1,86 @@
+import accounts
+import auth
+import autoadmin
+import db
+import templates
+import testing
+import yurt
+import std.http.server
+
+struct Site {}
+
+fn page(_state: view Site, _services: view yurt.Services, context: view yurt.Context, _request: view server.Request) -> server.Response {
+  var name = String.from("anonymous")
+  match context.user {
+    Some(user) => { name = user.name.clone() }
+    None => {}
+  }
+  return server.text(200, name)
+}
+
+fn pairs(items: view [Text]) -> List < (String, String) > {
+  var out = List < (String, String) >.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn site(database: view db.Database) -> yurt.App<Site> {
+  var plan = List<db.Migration>.new()
+  plan.push(accounts.migration())
+  assert(database.migrate(plan).is_ok())
+  var roles = accounts.roles()
+  var rights = List<String>.new()
+  rights.push(String.from("reports.view"))
+  roles.define("analyst", move rights)
+  assert(accounts.create_user(database, "ann", "first password", "analyst").is_ok())
+  assert(accounts.create_user(database, "bob", "second password", "").is_ok())
+  var routes = yurt.router < Site > ()
+  assert(routes.on("GET", "/", "home", |state, services, context, request| page(state, services, context, request)).is_ok())
+  assert(routes.on("GET", "/private/", "private", |state, services, context, request| page(state, services, context, request)).is_ok())
+  assert(routes.on("GET", "/reports/", "reports", |state, services, context, request| page(state, services, context, request)).is_ok())
+  let sessions = auth.configure("test only; not a deployed session secret", server.session_config()).unwrap()
+  var app = yurt.app(Site {}, move sessions, templates.registry(), move routes)
+  app.install(database.handle(), move roles, autoadmin.site("Test"))
+  app.require_login("/private/")
+  app.require_permission("/reports", "reports.view")
+  return move app
+}
+
+test "rules keep visitors out of a prefix, however it is written" {
+  let database = db.test_database()
+  var client = testing.client(site(database))
+  assert_eq(client.get("/").unwrap().status, 200)
+  let away = client.get("/private/").unwrap()
+  assert_eq(away.status, 303)
+  assert(testing.header(away, "Location").unwrap().eq("/accounts/login/?next=%2Fprivate%2F"))
+  assert_eq(client.get("/%70rivate/").unwrap().status, 303)
+  assert_eq(client.post("/private/", "").unwrap().status, 401)
+  assert(client.login("bob", "second password").unwrap())
+  assert_eq(client.get("/private/").unwrap().status, 200)
+  assert_eq(client.get("/reports/").unwrap().status, 403)
+  assert(client.login("ann", "first password").unwrap())
+  assert_eq(client.get("/reports/").unwrap().status, 200)
+}
+
+test "changing the password ends the other sessions" {
+  let database = db.test_database()
+  var laptop = testing.client(site(database))
+  assert(laptop.login("ann", "first password").unwrap())
+  let wrong = laptop.submit("/accounts/password/", pairs(["current", "nope", "password", "third password", "again", "third password"])).unwrap()
+  assert_eq(wrong.status, 422)
+  let apart = laptop.submit("/accounts/password/", pairs(["current", "first password", "password", "third password", "again", "other password"])).unwrap()
+  assert_eq(apart.status, 422)
+  let changed = laptop.submit("/accounts/password/", pairs(["current", "first password", "password", "third password", "again", "third password"])).unwrap()
+  assert_eq(changed.status, 200)
+  assert_eq(laptop.get("/private/").unwrap().status, 200)
+  assert(!laptop.login("ann", "first password").unwrap())
+
+  // a password changed elsewhere (the admin, a command) ends this session too
+  let row = database.first("users", "username", "ann").unwrap()
+  assert(database.update("users", row.id, pairs(["password", "fourth password"])).is_ok())
+  assert_eq(laptop.get("/private/").unwrap().status, 303)
+}
