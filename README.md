@@ -156,6 +156,22 @@ let moved = database.atomic(|tx| {
 discards them. Other writers wait meanwhile, so write only through `tx`. A commit rewrites the whole
 snapshot.
 
+## makemigrations
+
+Say how the models should look today and get the migration that takes the plan there.
+
+```yerux
+var all = migrations.models()
+all.model("author", author_fields)
+all.model("book", book_fields)
+all.relation("book", "tags", "tag")
+```
+
+Pass it to `manage.run_with_models(database, plan, all, args)`: `makemigrations LABEL [FILE]` prints or writes
+the Yerux source of the new migration, to review and add to the plan, and `makemigrations --check` exits 1
+when something is missing (use it in CI, or assert in a test that `migrations.make` returns `None`). Renames
+are seen as a removal plus an addition, and data transforms are yours to write.
+
 ## Form classes and messages
 
 A type implementing `forms.Form` declares `fields` (the same `db` fields as models) and `clean` for rules that
@@ -194,12 +210,12 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, unique fields, hooks, transactions, append-log storage | one-to-one, cascade options, annotations, `F` expressions, indexes, savepoints, other backends, `makemigrations`, many-to-many in the admin |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, unique fields, hooks, transactions, append-log storage | one-to-one, cascade options, annotations, `F` expressions, indexes, savepoints, other backends, rename detection, many-to-many in the admin |
 | Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, permissions, login and logout | groups, password change and reset, password validators |
 | Admin | list, search, sort, pages, add, change, delete | filters, bulk actions, inlines, history |
-| Commands | migrate, showmigrations, createsuperuser, dumpdata, loaddata, flush, collectstatic | startproject, startapp, shell, runserver, test, check, custom commands |
+| Commands | migrate, makemigrations, showmigrations, createsuperuser, dumpdata, loaddata, flush, collectstatic | startproject, startapp, shell, runserver, test, check, custom commands |
 | Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |
 | Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |
 | Tasks | in-memory queue, delays, retries | persistent queue, results, scheduling |

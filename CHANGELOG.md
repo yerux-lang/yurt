@@ -2,6 +2,8 @@
 
 ## 0.5.0
 
+- `yurt.migrations` and `makemigrations`: compare the declared models with the plan and write the missing
+  migration. `manage.run_with_models` adds the command.
 - `database.atomic`: transactions that publish every change at once or none.
 - Queries: `min`, `max`, `average`, `group_count` and `group_sum`; `sum` now refuses a column that is not there
   or not numeric.

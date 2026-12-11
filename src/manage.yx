@@ -1,6 +1,7 @@
 // The management commands of `django-admin` for a database and its migration plan.
 import accounts
 import db
+import migrations
 import staticfiles
 import std.env
 import std.fs
@@ -12,6 +13,33 @@ fn migrate(database: view db.Database, plan: view List<db.Migration>) -> Int {
   match database.migrate(plan) {
     Ok(count) => { print("applied {count} migrations"); return 0 }
     Err(problem) => { print(problem); return 1 }
+  }
+}
+
+/// `run` plus `makemigrations LABEL [FILE]` (writes the new migration, or prints it) and
+/// `makemigrations --check` (exit code 1 when the declared models have changes with no migration).
+pub fn run_with_models(database: view db.Database, plan: view List<db.Migration>, models: view migrations.Models, args: view List<String>) -> Int {
+  if args.is_empty() || !args.at(0).eq("makemigrations") { return run(database, plan, args) }
+  if args.len() != 2 && args.len() != 3 { print("usage: makemigrations LABEL [FILE] | makemigrations --check"); return 2 }
+  let checking = args.at(1).eq("--check")
+  var label = args.at(1).clone()
+  if checking { label = String.from("check") }
+  let found = match migrations.make(plan, models, label) {
+    Ok(value) => { move value }
+    Err(problem) => { print(problem); return 1 }
+  }
+  match found {
+    None => { print("no changes detected"); return 0 }
+    Some(draft) => {
+      for i in 0..draft.changes.len() { print("- {draft.changes.at(i)}") }
+      if checking { return 1 }
+      if args.len() == 2 { print(draft.source); return 0 }
+      if fs.exists(args.at(2)) { print("{args.at(2)} already exists"); return 1 }
+      match fs.write(args.at(2), draft.source) {
+        Ok(_) => { print("wrote {args.at(2)}"); return 0 }
+        Err(problem) => { print(problem.message); return 1 }
+      }
+    }
   }
 }
 

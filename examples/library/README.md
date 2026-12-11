@@ -17,4 +17,6 @@ Open <http://localhost:8000/admin/>. The server binds to loopback and the sessio
 - [src/library.yx](src/library.yx): three migrations (accounts, the first models, a later column with a default),
   the roles `librarian` and `reader`, and `admin.register` for each model.
 - [tests/web.yx](tests/web.yx): sign in, add, edit, search, delete, permissions and CSRF with `yurt.testing`.
+- `yerux run src/main.yx -- manage makemigrations LABEL` writes the migration for a change in `library.models()`;
+  [tests/migrations.yx](tests/migrations.yx) checks that models and migrations agree.
 - [tests/models.yx](tests/models.yx): persistence, atomic migrations and validation.

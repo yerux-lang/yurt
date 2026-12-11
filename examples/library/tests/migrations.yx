@@ -1,0 +1,45 @@
+import library
+import yurt.db
+import yurt.migrations
+
+fn words(items: view [Text]) -> List<String> {
+  var out = List<String>.new()
+  for i in 0..items.len() { out.push(String.from(items.at(i))) }
+  return move out
+}
+
+test "the declared models and the migrations agree" {
+  assert(migrations.make(library.plan(), library.models(), "check").unwrap().is_none())
+}
+
+test "makemigrations writes what changed" {
+  var wanted = library.models()
+  var loan = List<db.Field>.new()
+  loan.push(db.reference("book", "book"))
+  loan.push(db.text("borrower").limit(80))
+  loan.push(db.choice("state", words(["open", "returned"])).with_default("open"))
+  wanted.model("loan", move loan)
+  wanted.relation("book", "related", "book")
+
+  let draft = migrations.make(library.plan(), wanted, "loans").unwrap().unwrap()
+  assert(draft.name.eq("0004_loans"))
+  assert_eq(draft.changes.len(), 2)
+  assert(draft.changes.at(0).eq("create model loan"))
+  assert(draft.changes.at(1).eq("add relation book.related"))
+  assert(draft.source.contains("db.text(\"borrower\").limit(80)"))
+  assert(draft.source.contains("db.choice(\"state\", move choices_1_2).with_default(\"open\")"))
+  assert(draft.source.contains("db.Op.CreateRelation(String.from(\"book\"), String.from(\"related\"), String.from(\"book\"))"))
+}
+
+test "removed, added and altered fields and deleted models are found" {
+  var wanted = migrations.models()
+  var author = List<db.Field>.new()
+  author.push(db.text("name"))
+  author.push(db.text("country").optional())
+  wanted.model("author", move author)
+
+  let draft = migrations.make(library.plan(), wanted, "trim").unwrap().unwrap()
+  let all = draft.changes.join("; ")
+  assert(all.eq("alter field author.name; add field author.country; remove field author.email; delete model book"))
+  assert(draft.source.contains("RenameField"))
+}

@@ -4,6 +4,7 @@ import yurt.accounts
 import yurt.auth
 import yurt.autoadmin
 import yurt.db
+import yurt.migrations
 import yurt.templates
 import std.http.server
 import std.json
@@ -45,6 +46,23 @@ pub fn plan() -> List<db.Migration> {
   steps.push(initial())
   steps.push(availability())
   return move steps
+}
+
+/// How the models look today. `makemigrations` compares this with the plan.
+pub fn models() -> migrations.Models {
+  var all = migrations.models()
+  var author = List<db.Field>.new()
+  author.push(db.text("name").distinct())
+  author.push(db.email("email").optional())
+  all.model("author", move author)
+
+  var book = List<db.Field>.new()
+  book.push(db.text("title"))
+  book.push(db.reference("author", "author"))
+  book.push(db.choice("shelf", names(["fiction", "science"])))
+  book.push(db.boolean("available").with_default("true"))
+  all.model("book", move book)
+  return move all
 }
 
 pub fn roles() -> accounts.Roles {

@@ -3,6 +3,7 @@ import library
 import yurt
 import yurt.accounts
 import yurt.db
+import yurt.manage
 import yurt.testing
 import std.crypto
 import std.env
@@ -63,8 +64,14 @@ fn run() -> Int {
   if args.len() == 4 && args.at(1).eq("serve") && args.at(3).parse_int(port) && port > 0 && port <= 65535 {
     return serve(args.at(2), port)
   }
+  if args.len() >= 3 && args.at(1).eq("manage") {
+    let database = db.memory()
+    var rest = List<String>.new()
+    for i in 2..args.len() { rest.push(args.at(i).clone()) }
+    return manage.run_with_models(database, library.plan(), library.models(), rest)
+  }
   if args.len() == 1 { return tour() }
-  print("usage: yerux run src/main.yx -- createsuperuser DB NAME | serve DB PORT")
+  print("usage: yerux run src/main.yx -- createsuperuser DB NAME | serve DB PORT | manage makemigrations LABEL")
   return 2
 }
 

@@ -1,0 +1,268 @@
+// makemigrations: declare how the models should look, and get the migration that takes the plan there.
+import db
+
+struct Declared { name: String, fields: List<db.Field> }
+
+derive Clone for Declared
+
+pub struct Models { items: List<Declared>, relations: List < (String, String, String) > }
+
+/// Declare every model of the application here. "users" may be left to `accounts.migration()`.
+pub fn models() -> Models {
+  return Models { items: List<Declared>.new(), relations: List < (String, String, String) >.new() }
+}
+
+impl Models {
+  fn model(mut self, name: view String, fields: List<db.Field>) {
+    self.items.push(Declared { name: name.clone(), fields: move fields })
+  }
+
+  /// A many-to-many relation, as `db.Op.CreateRelation(owner, name, target)`.
+  fn relation(mut self, owner: view String, name: view String, target: view String) {
+    self.relations.push((owner.clone(), name.clone(), target.clone()))
+  }
+}
+
+/// What a new migration would do, and the Yerux source of it.
+pub struct Draft { name: String, changes: List<String>, source: String }
+
+fn quoted(text: view String) -> String {
+  var out = String.from("\"")
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b == 34 || b == 92 { out.push_byte(92); out.push_byte(b) } else if b == 10 { out.push_str("\\n") } else if b == 123 { out.push_str("{{{{") } else if b == 125 { out.push_str("}}}}") } else { out.push_byte(b) }
+  }
+  out.push_byte(34)
+  return move out
+}
+
+fn owned(text: view String) -> String { return "String.from({quoted(text)})" }
+
+fn kind_word(kind: view db.Kind) -> Text {
+  match kind {
+    db.Kind.Text => { return "text" }
+    db.Kind.LongText => { return "long_text" }
+    db.Kind.Integer => { return "integer" }
+    db.Kind.Boolean => { return "boolean" }
+    db.Kind.Email => { return "email" }
+    db.Kind.Choice => { return "choice" }
+    db.Kind.Reference => { return "reference" }
+    db.Kind.Password => { return "password" }
+  }
+}
+
+// the field as its constructor makes it, to write only what differs
+fn plain(spec: view db.Field) -> db.Field {
+  match spec.kind {
+    db.Kind.Text => { return db.text(spec.name) }
+    db.Kind.LongText => { return db.long_text(spec.name) }
+    db.Kind.Integer => { return db.integer(spec.name) }
+    db.Kind.Boolean => { return db.boolean(spec.name) }
+    db.Kind.Email => { return db.email(spec.name) }
+    db.Kind.Choice => { return db.choice(spec.name, spec.choices.clone()) }
+    db.Kind.Reference => { return db.reference(spec.name, spec.target) }
+    db.Kind.Password => { return db.password(spec.name) }
+  }
+}
+
+// `list` is the name of a variable already holding the choices
+fn field_source(spec: view db.Field, list: view String) -> String {
+  let word = String.from(kind_word(spec.kind))
+  var arguments = quoted(spec.name)
+  match spec.kind {
+    db.Kind.Choice => { arguments.push_str(", move {list}") }
+    db.Kind.Reference => { arguments.push_str(", {quoted(spec.target)}") }
+    _ => {}
+  }
+  var out = "db.{word}({arguments})"
+  let base = plain(spec)
+  if !spec.required && base.required { out.push_str(".optional()") }
+  if spec.unique { out.push_str(".distinct()") }
+  if spec.max_length != base.max_length { out.push_str(".limit({spec.max_length})") }
+  if !spec.initial.eq(base.initial) { out.push_str(".with_default({quoted(spec.initial)})") }
+  return move out
+}
+
+fn declare_choices(source: mut String, spec: view db.Field, list: view String) {
+  match spec.kind {
+    db.Kind.Choice => {
+      source.push_str("  var {list} = List<String>.new()\n")
+      for i in 0..spec.choices.len() { source.push_str("  {list}.push({owned(spec.choices.at(i))})\n") }
+    }
+    _ => {}
+  }
+}
+
+fn same_field(a: view db.Field, b: view db.Field) -> Bool {
+  if !String.from(kind_word(a.kind)).eq(String.from(kind_word(b.kind))) { return false }
+  if a.required != b.required || a.unique != b.unique || a.max_length != b.max_length { return false }
+  if !a.target.eq(b.target) || !a.initial.eq(b.initial) || a.choices.len() != b.choices.len() { return false }
+  for i in 0..a.choices.len() {
+    if !a.choices.at(i).eq(b.choices.at(i)) { return false }
+  }
+  return true
+}
+
+fn position(fields: view List<db.Field>, name: view String) -> Int {
+  for i in 0..fields.len() {
+    if fields.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+fn declared(wanted: view Models, name: view String) -> Int {
+  for i in 0..wanted.items.len() {
+    if wanted.items.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+fn related(list: view List < (String, String, String) >, owner: view String, name: view String, target: view String) -> Bool {
+  for i in 0..list.len() {
+    if list.at(i).0.eq(owner) && list.at(i).1.eq(name) && list.at(i).2.eq(target) { return true }
+  }
+  return false
+}
+
+// new models, referenced ones first
+fn creation_order(wanted: view Models, existing: view List<String>) -> Result<List<Int>, String> {
+  var order = List<Int>.new()
+  var done = existing.clone()
+  var left = List<Int>.new()
+  for i in 0..wanted.items.len() {
+    if !existing.contains(wanted.items.at(i).name) { left.push(i) }
+  }
+  while !left.is_empty() {
+    var progressed = false
+    var still = List<Int>.new()
+    for k in 0..left.len() {
+      let item = wanted.items.at(left.at(k))
+      var ready = true
+      for f in 0..item.fields.len() {
+        let spec = item.fields.at(f)
+        match spec.kind {
+          db.Kind.Reference => { if !spec.target.eq(item.name) && !done.contains(spec.target) { ready = false } }
+          _ => {}
+        }
+      }
+      if ready {
+        order.push(left.at(k))
+        done.push(item.name.clone())
+        progressed = true
+      } else { still.push(left.at(k)) }
+    }
+    if !progressed { return Err("the new models refer to each other or to a model that is not declared") }
+    left = move still
+  }
+  return Ok(move order)
+}
+
+/// Compare the declared models with what `plan` builds. None when there is nothing to migrate.
+/// `label` ends the migration's name, as in `0003_label`. A renamed field or model looks like one removed and
+/// one added: edit the draft to use `RenameField` and keep the data.
+pub fn make(plan: view List<db.Migration>, wanted: view Models, label: view String) -> Result<Option<Draft>, String> {
+  if label.is_empty() { return Err("a migration needs a label") }
+  for i in 0..label.len() {
+    let b = label.byte(i)
+    if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { return Err("a label has lower case letters, digits and _") }
+  }
+  let built = db.memory()
+  let _ = built.migrate(plan)?
+  let relations = built.relations()
+  var existing = built.models()
+  var links = List<String>.new()
+  for i in 0..relations.len() { links.push("{relations.at(i).0}_{relations.at(i).1}") }
+
+  var changes = List<String>.new()
+  var body = String.new()
+  var counter = 0
+
+  // relations that go away, before the models they join
+  for i in 0..relations.len() {
+    let old = relations.at(i)
+    if related(wanted.relations, old.0, old.1, old.2) { continue }
+    changes.push("remove relation {old.0}.{old.1}")
+    body.push_str("  ops.push(db.Op.DeleteModel({owned(links.at(i))}))\n")
+  }
+
+  let order = creation_order(wanted, existing)?
+  for k in 0..order.len() {
+    let item = wanted.items.at(order.at(k))
+    counter = counter + 1
+    changes.push("create model {item.name}")
+    let fields = "fields_{counter}"
+    body.push_str("  var {fields} = List<db.Field>.new()\n")
+    for f in 0..item.fields.len() {
+      let spec = item.fields.at(f)
+      let list = "choices_{counter}_{f}"
+      declare_choices(body, spec, list)
+      body.push_str("  {fields}.push({field_source(spec, list)})\n")
+    }
+    body.push_str("  ops.push(db.Op.CreateModel({owned(item.name)}, move {fields}))\n")
+  }
+
+  for i in 0..wanted.items.len() {
+    let item = wanted.items.at(i)
+    if !existing.contains(item.name) { continue }
+    let current = built.fields(item.name)
+    var added = false
+    var removed = false
+    for f in 0..item.fields.len() {
+      let spec = item.fields.at(f)
+      let at = position(current, spec.name)
+      if at >= 0 && same_field(current.at(at), spec) { continue }
+      counter = counter + 1
+      let list = "choices_{counter}"
+      declare_choices(body, spec, list)
+      if at < 0 {
+        added = true
+        changes.push("add field {item.name}.{spec.name}")
+        if spec.required && spec.initial.is_empty() {
+          body.push_str("  // fails if {item.name} has rows: give the field a default or make it optional\n")
+        }
+        body.push_str("  ops.push(db.Op.AddField({owned(item.name)}, {field_source(spec, list)}))\n")
+      } else {
+        changes.push("alter field {item.name}.{spec.name}")
+        body.push_str("  // existing values are not checked again\n")
+        body.push_str("  ops.push(db.Op.AlterField({owned(item.name)}, {field_source(spec, list)}))\n")
+      }
+    }
+    for f in 0..current.len() {
+      let name = current.at(f).name.clone()
+      if position(item.fields, name) >= 0 { continue }
+      removed = true
+      changes.push("remove field {item.name}.{name}")
+      body.push_str("  ops.push(db.Op.RemoveField({owned(item.name)}, {owned(name)}))\n")
+    }
+    if added && removed {
+      body.push_str("  // if a field of {item.name} was renamed, use db.Op.RenameField to keep its values\n")
+    }
+  }
+
+  for i in 0..wanted.relations.len() {
+    let fresh = wanted.relations.at(i)
+    if related(relations, fresh.0, fresh.1, fresh.2) { continue }
+    changes.push("add relation {fresh.0}.{fresh.1}")
+    body.push_str("  ops.push(db.Op.CreateRelation({owned(fresh.0)}, {owned(fresh.1)}, {owned(fresh.2)}))\n")
+  }
+
+  // models no longer declared, in reverse order of creation so referrers go first
+  var i = existing.len() - 1
+  while i >= 0 {
+    let name = existing.at(i).clone()
+    i = i - 1
+    if links.contains(name) || declared(wanted, name) >= 0 || name.eq("users") { continue }
+    changes.push("delete model {name}")
+    body.push_str("  ops.push(db.Op.DeleteModel({owned(name)}))\n")
+  }
+
+  if changes.is_empty() { return Ok(None) }
+  var number = "{plan.len() + 1}"
+  while number.len() < 4 { number = "0{number}" }
+  let name = "{number}_{label}"
+  var source = String.from("// Written by makemigrations: review it, then add `m_{name}()` at the end of the plan.\n")
+  source.push_str("import yurt.db\n\npub fn m_{name}() -> db.Migration {{\n  var ops = List<db.Op>.new()\n")
+  source.push_str(body)
+  source.push_str("  return db.migration({quoted(name)}, move ops)\n}}\n")
+  return Ok(Some(Draft { name: move name, changes: move changes, source: move source }))
+}
