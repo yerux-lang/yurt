@@ -5,6 +5,9 @@ import std.fs
 import std.json
 import std.time
 import std.validation
+import std.base64
+import std.sort
+import wal
 
 pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password }
 
@@ -21,6 +24,8 @@ pub struct Field {
   target: String,
   initial: String,
   index: Bool,
+  /// the index also keeps the values in order
+  ordered: Bool,
 }
 
 derive Clone for Field
@@ -36,6 +41,7 @@ fn field(name: view String, kind: Kind, limit: Int) -> Field {
     target: String.new(),
     initial: String.new(),
     index: false,
+    ordered: false,
   }
 }
 
@@ -134,6 +140,15 @@ impl Field {
     return move result
   }
 
+  /// `indexed`, keeping the values in order too: `order_by` on this field and the lookups gt, gte, lt and lte
+  /// then read only what they return.
+  fn ordered_index(view self) -> Field {
+    var result = self.clone()
+    result.index = true
+    result.ordered = true
+    return move result
+  }
+
   /// The value of new forms, and of existing rows when the field is added by a migration.
   fn with_default(view self, value: view String) -> Field {
     var result = self.clone()
@@ -178,8 +193,13 @@ struct Stored { id: Int, values: List<String> }
 /// `junction` marks the link table of a many-to-many relation: its rows go with the rows they link.
 struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int, junction: Bool, indexes: List<Index> }
 
-/// The ids, in order, of the rows holding each value of one column.
-struct Index { column: Int, ids: Map<String, List<Int>> }
+/// The ids, in order, of the rows holding each value of one column; for an ordered index, also the rows sorted
+/// by value and then id.
+struct Index { column: Int, ids: Map<String, List<Int>>, ordered: Bool, sorted: List<Entry> }
+
+struct Entry { value: String, id: Int }
+
+derive Clone for Entry
 
 struct State { models: List<Model>, applied: List<String>, generation: Int }
 
@@ -207,11 +227,16 @@ struct Core {
   path: String,
   rounds: Int,
   hooks: Locked<List<Hook>>,
-  /// records in `<path>.log` that the snapshot does not have yet
+  /// changes in `<path>.wal` that the snapshot does not have yet
   logged: Atomic<Int>,
   compact_after: Atomic<Int>,
-  /// an append failed and may have left half a line: write a snapshot before appending again
+  /// an append failed and may have left half a record: write a snapshot before appending again
   torn: Atomic<Bool>,
+  /// every commit is flushed to the device before it is acknowledged
+  durable: Atomic<Bool>,
+  /// the private copy of a transaction: changes are kept in `journal` for its commit
+  recording: Bool,
+  journal: Locked<List<String>>,
 }
 
 /// A handle to the database; `handle()` gives another one to the same data.
@@ -251,6 +276,28 @@ fn core(state: State, path: view String, rounds: Int) -> Database {
       logged: Atomic<Int>.new(0),
       compact_after: Atomic<Int>.new(1000),
       torn: Atomic<Bool>.new(false),
+      durable: Atomic<Bool>.new(true),
+      recording: false,
+      journal: Locked.new(List<String>.new()),
+    })
+  }
+}
+
+// the copy a transaction works on
+fn draft_of(state: State, rounds: Int) -> Database {
+  return Database {
+    core: Shared.new(Core {
+      state: Locked.new(move state),
+      writing: Atomic<Bool>.new(false),
+      path: String.new(),
+      rounds: rounds,
+      hooks: Locked.new(List<Hook>.new()),
+      logged: Atomic<Int>.new(0),
+      compact_after: Atomic<Int>.new(1000),
+      torn: Atomic<Bool>.new(false),
+      durable: Atomic<Bool>.new(false),
+      recording: true,
+      journal: Locked.new(List<String>.new()),
     })
   }
 }
@@ -263,32 +310,67 @@ pub fn memory() -> Database { return core(empty_state(), "", 600000) }
 /// A database for tests: passwords are hashed with few rounds.
 pub fn test_database() -> Database { return core(empty_state(), "", 1000) }
 
-/// A database kept in a JSON snapshot and, beside it, `<path>.log`: a row change appends one line, and the log
-/// is folded into the snapshot when it has more lines than the compaction limit and than the database has rows.
-/// A half-written last line, from a crash, is dropped. One process at a time may use the files.
+/// A database kept on disk: a snapshot at `path` and a write-ahead log at `<path>.wal`. Each change, or each
+/// transaction, is one checksummed record, flushed to the device before the call returns, so a crash or a power
+/// cut leaves the database with every acknowledged commit and no half of one. The log is folded into a new
+/// snapshot when it has more changes than the compaction limit and than the database has rows. Files written by
+/// Yurt 0.6 (`<path>.log`) are read and converted. One process at a time may use the files.
 pub fn open(path: view String) -> Result<Database, String> {
   if path.is_empty() { return Err("the database needs a path") }
-  if !fs.exists(path) { return Ok(core(empty_state(), path, 600000)) }
-  let source = fs.read_to_string(path).map_err(|problem| problem.message.clone())?
-  var state = decode(source)?
-  let journal = "{path}.log"
-  var replayed = 0
-  var damaged = false
-  if fs.exists(journal) {
-    let text = fs.read_to_string(journal).map_err(|problem| problem.message.clone())?
+  let journal = "{path}.wal"
+  let legacy = "{path}.log"
+  // a snapshot that was being written when the program stopped
+  let _ = fs.remove_file("{path}.tmp")
+  if !fs.exists(path) {
+    if fs.exists(journal) && fs.file_size(journal).unwrap_or(0) > 0 { return Err("{journal} has changes but {path} is missing") }
+    return Ok(core(empty_state(), path, 600000))
+  }
+  let content = wal.unseal(wal.read(path)?)?
+  var state = decode(content)?
+  var old_format = false
+  if fs.exists(legacy) {
+    old_format = true
+    let text = wal.read(legacy)?
     let lines = text.split("\n")
     for i in 0..lines.len() {
       let line = String.from(lines.at(i))
-      if line.is_empty() { continue }
       // only the text after the last newline can be half written
-      if i + 1 == lines.len() { damaged = true; break }
-      if replay(state, line)? { replayed = replayed + 1 } else { damaged = true }
+      if line.is_empty() || i + 1 == lines.len() { continue }
+      let _ = replay(state, line)?
     }
+  }
+  var replayed = 0
+  var stale = false
+  if fs.exists(journal) {
+    let found = wal.scan(wal.read(journal)?)?
+    for i in 0..found.records.len() {
+      let record = found.records.at(i)
+      // left by a crash between writing a snapshot and removing the log it replaced
+      if record.generation < state.generation { stale = true; continue }
+      if record.generation > state.generation { return Err("{journal} is newer than {path}: the snapshot is not the one it follows") }
+      replayed = replayed + replay_record(state, record.payload)?
+    }
+    if found.torn { let _ = wal.truncate(journal, found.good)? }
   }
   let database = core(move state, path, 600000)
   database.core.get().logged.store(replayed)
-  if damaged { let _ = database.compact()? }
+  if old_format || stale { let _ = database.compact()? }
   return Ok(move database)
+}
+
+// the changes of one commit, a JSON list; how many there were
+fn replay_record(state: mut State, payload: view String) -> Result<Int, String> {
+  let parsed = match json.parse(payload) {
+    Ok(value) => { move value }
+    Err(_) => { return Err("damaged log: a record is not JSON") }
+  }
+  match parsed {
+    Arr(entries) => {
+      for i in 0..entries.len() { apply_change(state, entries.at(i))? }
+      return Ok(entries.len())
+    }
+    _ => { return Err("damaged log: a record is not a list") }
+  }
 }
 
 // ---- schema helpers ----
@@ -329,8 +411,36 @@ fn index_of(model: view Model, column: Int) -> Int {
   return -1
 }
 
-// ids mostly grow, so the place is almost always the end
+// where (value, id) is, or would go
+fn place_of(sorted: view List<Entry>, value: view String, id: Int) -> Int {
+  var low = 0
+  var high = sorted.len()
+  while low < high {
+    let middle = low + (high - low) / 2
+    var order = compare(sorted.at(middle).value, value)
+    if order == 0 {
+      if sorted.at(middle).id < id { order = -1 } else if sorted.at(middle).id > id { order = 1 }
+    }
+    if order < 0 { low = middle + 1 } else { high = middle }
+  }
+  return low
+}
+
 fn index_add(index: mut Index, value: view String, id: Int) {
+  if index.ordered { index.sorted.insert(place_of(index.sorted, value, id), Entry { value: value.clone(), id: id }) }
+  hash_add(index, value, id)
+}
+
+fn index_remove(index: mut Index, value: view String, id: Int) {
+  if index.ordered {
+    var at = place_of(index.sorted, value, id)
+    if at < index.sorted.len() && index.sorted.at(at).id == id { let _ = index.sorted.remove(at) }
+  }
+  hash_remove(index, value, id)
+}
+
+// ids mostly grow, so the place is almost always the end
+fn hash_add(index: mut Index, value: view String, id: Int) {
   let at = index.ids.find(value)
   if at < 0 {
     var ids = List<Int>.new()
@@ -345,7 +455,7 @@ fn index_add(index: mut Index, value: view String, id: Int) {
   index.ids.vals.set(at, move ids)
 }
 
-fn index_remove(index: mut Index, value: view String, id: Int) {
+fn hash_remove(index: mut Index, value: view String, id: Int) {
   let at = index.ids.find(value)
   if at < 0 { return }
   var ids = index.ids.vals.at(at).clone()
@@ -365,11 +475,14 @@ fn reindex(state: mut State) {
     for f in 0..state.models.at(m).fields.len() {
       let spec = state.models.at(m).fields.at(f)
       if !spec.unique && !spec.index && !state.models.at(m).junction { continue }
-      var index = Index { column: f, ids: Map<String, List<Int>>.new() }
+      var index = Index { column: f, ids: Map<String, List<Int>>.new(), ordered: spec.ordered, sorted: List<Entry>.new() }
       for r in 0..state.models.at(m).rows.len() {
         let value = state.models.at(m).rows.at(r).values.at(f).clone()
-        index_add(index, value, state.models.at(m).rows.at(r).id)
+        let id = state.models.at(m).rows.at(r).id
+        hash_add(index, value, id)
+        if spec.ordered { index.sorted.push(Entry { value: move value, id: id }) }
       }
+      if spec.ordered { sort.stable_by(index.sorted, compare_entries) }
       indexes.push(move index)
     }
     state.models[m].indexes = move indexes
@@ -664,6 +777,7 @@ fn encode(state: view State) -> String {
       item.put_str("target", spec.target)
       item.put_str("default", spec.initial)
       item.put_bool("index", spec.index)
+      item.put_bool("ordered", spec.ordered)
       fields.push(item.value())
     }
     var rows = List<json.Value>.new()
@@ -754,6 +868,7 @@ fn decode(source: view String) -> Result<State, String> {
       spec.target = string_of(item, "target")?
       spec.initial = string_of(item, "default")?
       spec.index = json.get_bool(item, "index").unwrap_or(false)
+      spec.ordered = json.get_bool(item, "ordered").unwrap_or(false)
       model.fields.push(move spec)
     }
     let rows = items(entry, "rows")?
@@ -771,20 +886,7 @@ fn decode(source: view String) -> Result<State, String> {
 // the snapshot is on disk before it replaces the old one, and only its owner may read it (it holds hashes)
 fn store(path: view String, state: view State) -> Result<Bool, String> {
   if path.is_empty() { return Ok(true) }
-  let temp = "{path}.tmp"
-  var options = fs.options()
-  options.read = false
-  options.write = true
-  options.create = true
-  options.truncate = true
-  options.mode = 384
-  var file = fs.open_with(temp, options).map_err(|problem| problem.message.clone())?
-  let record = encode(state)
-  let _ = file.write_str(record).map_err(|problem| problem.message.clone())?
-  let _ = file.sync().map_err(|problem| problem.message.clone())?
-  let _ = fs.close(move file).map_err(|problem| problem.message.clone())?
-  let _ = fs.rename(temp, path).map_err(|problem| problem.message.clone())?
-  return Ok(true)
+  return wal.replace(path, wal.seal(encode(state)))
 }
 
 fn row_total(state: view State) -> Int {
@@ -835,6 +937,8 @@ fn publish(core: view Shared<Core>, next: mut State) -> Result<Bool, String> {
   next.generation = core.get().state.with(|state| state.generation) + 1
   let _ = store(core.get().path, next)?
   if !core.get().path.is_empty() {
+    // if a crash keeps them, their generation says they are old
+    let _ = fs.remove_file("{core.get().path}.wal")
     let _ = fs.remove_file("{core.get().path}.log")
   }
   core.get().logged.store(0)
@@ -882,13 +986,8 @@ fn put_row(state: mut State, at: Int, id: Int, values: view List<String>) {
   }
 }
 
-// One line of the log. False for a line to ignore: not JSON, or written before the last snapshot.
-fn replay(state: mut State, line: view String) -> Result<Bool, String> {
-  let entry = match json.parse(line) {
-    Ok(value) => { move value }
-    Err(_) => { return Err("damaged log: a line is not JSON") }
-  }
-  if int_of(entry, "g")? != state.generation { return Ok(false) }
+// one change of a log: a row written or deleted
+fn apply_change(state: mut State, entry: view json.Value) -> Result<Bool, String> {
   let at = model_index(state, string_of(entry, "m")?)
   if at < 0 { return Err("damaged log: unknown model") }
   match json.get_int(entry, "del") {
@@ -902,17 +1001,38 @@ fn replay(state: mut State, line: view String) -> Result<Bool, String> {
   return Ok(true)
 }
 
-// the records are written with one call
+// One line of a 0.6 log. False for a line written before the last snapshot.
+fn replay(state: mut State, line: view String) -> Result<Bool, String> {
+  let entry = match json.parse(line) {
+    Ok(value) => { move value }
+    Err(_) => { return Err("damaged log: a line is not JSON") }
+  }
+  if int_of(entry, "g")? != state.generation { return Ok(false) }
+  return apply_change(state, entry)
+}
+
+// one commit: every change goes in one record
 fn append(core: view Shared<Core>, lines: view List<String>) -> Result<Bool, String> {
+  if core.get().recording {
+    core.get().journal.with(|journal| {
+      for i in 0..lines.len() { journal.push(lines.at(i).clone()) }
+      return 0
+    })
+    return Ok(true)
+  }
   if core.get().path.is_empty() { return Ok(true) }
   if core.get().torn.load() { let _ = rewrite(core)? }
   // the snapshot may have just changed the generation
   let generation = core.get().state.with(|state| state.generation)
-  var records = String.new()
-  for i in 0..lines.len() { records.push_str("{{\"g\":{generation},{lines.at(i)}}}\n") }
-  match fs.append("{core.get().path}.log", records) {
+  var payload = String.from("[")
+  for i in 0..lines.len() {
+    if i > 0 { payload.push_str(",") }
+    payload.push_str("{{{lines.at(i)}}}")
+  }
+  payload.push_str("]")
+  match wal.append("{core.get().path}.wal", wal.frame(generation, payload), core.get().durable.load()) {
     Ok(_) => {}
-    Err(problem) => { core.get().torn.store(true); return Err(problem.message.clone()) }
+    Err(problem) => { core.get().torn.store(true); return Err(problem.clone()) }
   }
   let _ = core.get().logged.add(lines.len())
   return Ok(true)
@@ -1039,15 +1159,20 @@ impl Database {
     return Ok(total)
   }
 
+  /// Whether each commit waits until the device has it (the default). Without that, a power cut may lose the
+  /// latest commits, though never half of one.
+  fn sync_commits(view self, on: Bool) { self.core.get().durable.store(on) }
+
   /// A transaction. `work` reads and writes through the handle it is given, a private copy of the database:
-  /// `Ok` publishes every change at once, with one synced snapshot, and `Err` throws all of them away. Other
+  /// `Ok` publishes every change at once, as one record of the log, and `Err` throws all of them away. Other
   /// writers wait (and give up as busy after 5 seconds) and readers keep seeing the old data meanwhile, so
   /// `work` must not write through the outer handle. Hooks run inside it, even if it is then rolled back.
   fn atomic(view self, work: view fn(view Database) -> Result<Bool, String>) -> Result<Bool, String> {
     if !enter(self.core) { return Err("the database is busy") }
     defer leave(self.core)
     let before = snapshot(self.core)
-    let draft = core(move before, "", self.core.get().rounds)
+    let generation = before.generation
+    let draft = draft_of(move before, self.core.get().rounds)
     let hooks = self.core.get().hooks.with(|all| {
       var copies = List<Hook>.new()
       for i in 0..all.len() {
@@ -1063,7 +1188,18 @@ impl Database {
     })
     let _ = work(draft)?
     var next = snapshot(draft.core)
-    return publish(self.core, next)
+    // a migration, a flush or a load inside the transaction changes more than rows: write a snapshot
+    if next.generation != generation { return publish(self.core, next) }
+    let changes = draft.core.get().journal.with(|journal| journal.clone())
+    if changes.is_empty() { return Ok(true) }
+    let _ = append(self.core, changes)?
+    next.generation = generation
+    self.core.get().state.with(|state| {
+      state.models = next.models.clone()
+      return 0
+    })
+    tidy(self.core)
+    return Ok(true)
   }
 
   /// The many-to-many relations, as (owner, name, target).
@@ -1451,7 +1587,7 @@ impl Database {
   fn query(view self, model: view String) -> Query {
     return Query {
       database: self.handle(), model: model.clone(), clauses: List<Clause>.new(), order: List<String>.new(),
-      related: List<String>.new(), most: -1, skip: 0,
+      related: List<String>.new(), most: -1, skip: 0, from: String.new(),
     }
   }
 }
@@ -1470,7 +1606,12 @@ pub struct Query {
   related: List<String>,
   most: Int,
   skip: Int,
+  /// where `page_after` resumes
+  from: String,
 }
+
+/// One page of a query and the cursor of the next one, "" on the last page.
+pub struct CursorPage { rows: List<Row>, next: String }
 
 fn operator(word: view String) -> Bool {
   let known = ["exact", "ne", "iexact", "contains", "icontains", "startswith", "endswith", "gt", "gte", "lt", "lte", "in", "isnull"]
@@ -1484,7 +1625,7 @@ impl Query {
   fn copy(view self) -> Query {
     return Query {
       database: self.database.handle(), model: self.model.clone(), clauses: self.clauses.clone(),
-      order: self.order.clone(), related: self.related.clone(), most: self.most, skip: self.skip,
+      order: self.order.clone(), related: self.related.clone(), most: self.most, skip: self.skip, from: self.from.clone(),
     }
   }
 
@@ -1544,7 +1685,34 @@ impl Query {
   }
 
   fn all(view self) -> Result<List<Row>, String> {
-    return self.database.core.get().state.with(|state| run_query(state, self))
+    let found = self.database.core.get().state.with(|state| run_query(state, self))?
+    var rows = List<Row>.new()
+    for i in 0..found.len() { rows.push(found.at(i).row.clone()) }
+    return Ok(move rows)
+  }
+
+  /// Cursor pagination: up to `size` rows after the position `cursor` names ("" for the first page), in the
+  /// order of the query. Unlike `offset`, rows added or removed before the cursor do not repeat or skip rows,
+  /// and a deep page costs no more than the first when the order is an ordered index. `limit` and `offset` are
+  /// ignored. The cursor holds the sort values of the last row, readable by whoever holds it.
+  fn page_after(view self, cursor: view String, size: Int) -> Result<CursorPage, String> {
+    if size <= 0 { return Err("a page needs at least one row") }
+    var next = self.copy()
+    next.from = cursor.clone()
+    next.most = size + 1
+    next.skip = 0
+    let database = next.database.handle()
+    let found = database.core.get().state.with(|state| run_query(state, next))?
+    var page = CursorPage { rows: List<Row>.new(), next: String.new() }
+    for i in 0..found.len() {
+      if i == size {
+        let last = found.at(i - 1)
+        page.next = encode_cursor(self.order, last.keys, last.row.id)
+        break
+      }
+      page.rows.push(found.at(i).row.clone())
+    }
+    return Ok(move page)
   }
 
   fn first(view self) -> Result<Option<Row>, String> {
@@ -1839,17 +2007,25 @@ fn split_path(path: view String) -> List<String> {
   return move out
 }
 
-// integers by value, anything else by bytes
+// empty values, then whole numbers by value, then everything else by bytes
 fn compare(a: view String, b: view String) -> Int {
   var x = 0
   var y = 0
-  if a.parse_int(x) && b.parse_int(y) {
+  let first = !a.is_empty() && a.parse_int(x)
+  let second = !b.is_empty() && b.parse_int(y)
+  if first && second {
     if x < y { return -1 }
     if x > y { return 1 }
     return 0
   }
+  if a.is_empty() || b.is_empty() { return a.cmp(b) }
+  if first { return -1 }
+  if second { return 1 }
   return a.cmp(b)
 }
+
+// rows are added in id order and the sort is stable
+fn compare_entries(a: view Entry, b: view Entry) -> Int { return compare(a.value, b.value) }
 
 fn satisfies(found: view String, lookup: view String, wanted: view String) -> Bool {
   if lookup.eq("exact") { return found.eq(wanted) }
@@ -1924,7 +2100,164 @@ fn add_related(state: view State, at: Int, slot: Int, name: view String, row: mu
   return Ok(true)
 }
 
-fn run_query(state: view State, query: view Query) -> Result<List<Row>, String> {
+struct Position { keys: List<String>, id: Int }
+
+fn encode_cursor(order: view List<String>, keys: view List<String>, id: Int) -> String {
+  var data = json.record()
+  data.put("o", strings(order))
+  data.put("k", strings(keys))
+  data.put_int("i", id)
+  let plain = base64.encode(json.to_string(data.value()))
+  var out = String.new()
+  for i in 0..plain.len() {
+    let b = plain.byte(i)
+    if b == 43 { out.push_byte(45) } else if b == 47 { out.push_byte(95) } else if b != 61 { out.push_byte(b) }
+  }
+  return move out
+}
+
+fn decode_cursor(cursor: view String, order: view List<String>) -> Option<Position> {
+  var plain = String.new()
+  for i in 0..cursor.len() {
+    let b = cursor.byte(i)
+    if b == 45 { plain.push_byte(43) } else if b == 95 { plain.push_byte(47) } else { plain.push_byte(b) }
+  }
+  while plain.len() % 4 != 0 { plain.push_byte(61) }
+  let text = match base64.decode(plain) {
+    Ok(value) => { move value }
+    Err(_) => { return None }
+  }
+  let data = match json.parse(text) {
+    Ok(value) => { move value }
+    Err(_) => { return None }
+  }
+  let made = match string_items(data, "o") {
+    Ok(value) => { move value }
+    Err(_) => { return None }
+  }
+  let keys = match string_items(data, "k") {
+    Ok(value) => { move value }
+    Err(_) => { return None }
+  }
+  // a cursor belongs to one order
+  if made.len() != order.len() || keys.len() != order.len() { return None }
+  for i in 0..order.len() {
+    if !made.at(i).eq(order.at(i)) { return None }
+  }
+  let id = json.get_int(data, "i")?
+  return Some(Position { keys: keys.clone(), id: id })
+}
+
+fn is_after(keys: view List<String>, id: Int, position: view Position, descending: view List<Bool>) -> Bool {
+  for i in 0..descending.len() {
+    var order = compare(keys.at(i), position.keys.at(i))
+    if descending.at(i) { order = -order }
+    if order != 0 { return order > 0 }
+  }
+  return id > position.id
+}
+
+// the position of the index over the column a one-step path names, when it keeps that column in order
+fn ordered_over(model: view Model, path: view List<String>) -> Int {
+  if path.len() != 1 { return -1 }
+  let column = field_index(model.fields, path.at(0))
+  if column < 0 { return -1 }
+  let at = index_of(model, column)
+  if at < 0 || !model.indexes.at(at).ordered { return -1 }
+  return at
+}
+
+// the rows an exact or range condition can be narrowed to with an index, in id order; None to read them all
+fn narrow(model: view Model, tests: view List<Test>) -> Option<List<Int>> {
+  for i in 0..tests.len() {
+    let test = tests.at(i)
+    if test.group != 0 || test.negated || test.path.len() != 1 || !test.lookup.eq("exact") { continue }
+    let column = field_index(model.fields, test.path.at(0))
+    if column < 0 || index_of(model, column) < 0 { continue }
+    return Some(ids_with(model, column, test.value))
+  }
+  let last = 4611686018427387903
+  for i in 0..tests.len() {
+    let test = tests.at(i)
+    if test.group != 0 || test.negated { continue }
+    let at = ordered_over(model, test.path)
+    if at < 0 { continue }
+    let total = model.indexes.at(at).sorted.len()
+    var low = 0
+    var high = total
+    if test.lookup.eq("gt") { low = place_of(model.indexes.at(at).sorted, test.value, last) } else if test.lookup.eq("gte") { low = place_of(model.indexes.at(at).sorted, test.value, 0) } else if test.lookup.eq("lt") { high = place_of(model.indexes.at(at).sorted, test.value, 0) } else if test.lookup.eq("lte") { high = place_of(model.indexes.at(at).sorted, test.value, last) } else { continue }
+    var ids = List<Int>.new()
+    for k in low..high { ids.push(model.indexes.at(at).sorted.at(k).id) }
+    sort.stable(ids)
+    return Some(move ids)
+  }
+  return None
+}
+
+// Reads the ids of an ordered index in query order, one at a time: ascending as stored; descending through the
+// runs of equal values from the end, each run in id order. `start` and `end` bound the run being read.
+struct Cursor { descending: Bool, next: Int, start: Int, end: Int }
+
+fn cursor_over(index: view Index, descending: Bool, position: view Option<Position>) -> Cursor {
+  var next = 0
+  var end = index.sorted.len()
+  match position {
+    Some(from) => {
+      if descending { end = place_of(index.sorted, from.keys.at(0), 4611686018427387903) } else { next = place_of(index.sorted, from.keys.at(0), from.id + 1) }
+    }
+    None => {}
+  }
+  if descending { return Cursor { descending: true, next: 0, start: end, end: 0 } }
+  return Cursor { descending: false, next: next, start: 0, end: end }
+}
+
+// the next row id, or -1 when there are no more
+fn step(index: view Index, cursor: mut Cursor) -> Int {
+  if !cursor.descending {
+    if cursor.next >= cursor.end { return -1 }
+  } else if cursor.next >= cursor.end {
+    // the run before the one just read
+    if cursor.start <= 0 { return -1 }
+    cursor.end = cursor.start
+    var start = cursor.end - 1
+    while start > 0 && compare(index.sorted.at(start - 1).value, index.sorted.at(cursor.end - 1).value) == 0 { start = start - 1 }
+    cursor.start = start
+    cursor.next = start
+  }
+  let id = index.sorted.at(cursor.next).id
+  cursor.next = cursor.next + 1
+  return id
+}
+
+fn matches(state: view State, at: Int, slot: Int, tests: view List<Test>, groups: Int) -> Result<Bool, String> {
+  var any = List<Bool>.new()
+  for g in 0..groups { any.push(false) }
+  for i in 0..tests.len() {
+    let test = tests.at(i)
+    let passed = passes(state, at, slot, test)?
+    if test.group == 0 {
+      if !passed { return Ok(false) }
+    } else if passed {
+      any[test.group - 1] = true
+    }
+  }
+  for g in 0..groups {
+    if !any.at(g) { return Ok(false) }
+  }
+  return Ok(true)
+}
+
+fn sort_keys(state: view State, at: Int, slot: Int, orders: view List<List<String>>) -> Result<List<String>, String> {
+  var keys = List<String>.new()
+  for i in 0..orders.len() {
+    var found = List<String>.new()
+    let _ = reach(state, at, slot, orders.at(i), 0, found)?
+    if found.is_empty() { keys.push(String.new()) } else { keys.push(found.at(0).clone()) }
+  }
+  return Ok(move keys)
+}
+
+fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, String> {
   let at = model_index(state, query.model)
   if at < 0 { return Err("unknown model {query.model}") }
   var tests = List<Test>.new()
@@ -1949,51 +2282,59 @@ fn run_query(state: view State, query: view Query) -> Result<List<Row>, String> 
     orders.push(move path)
     descending.push(down)
   }
+  var position: Option<Position> = None
+  if !query.from.is_empty() {
+    match decode_cursor(query.from, query.order) {
+      Some(found) => { position = Some(Position { keys: found.keys.clone(), id: found.id }) }
+      None => { return Err("invalid cursor") }
+    }
+  }
   var kept = List<Sorted>.new()
   let model = state.models.at(at)
-  // an exact condition on an indexed column narrows the rows to look at
-  var narrowed = false
-  var candidates = List<Int>.new()
-  for i in 0..tests.len() {
-    let test = tests.at(i)
-    if test.group != 0 || test.negated || test.path.len() != 1 || !test.lookup.eq("exact") { continue }
-    let column = field_index(model.fields, test.path.at(0))
-    if column < 0 || index_of(model, column) < 0 { continue }
-    candidates = ids_with(model, column, test.value)
-    narrowed = true
-    break
-  }
-  var total = model.rows.len()
-  if narrowed { total = candidates.len() }
-  for n in 0..total {
-    var r = n
-    if narrowed { r = row_index(model, candidates.at(n)) }
-    var matches = true
-    var any = List<Bool>.new()
-    for g in 0..groups { any.push(false) }
-    for i in 0..tests.len() {
-      let test = tests.at(i)
-      let passed = passes(state, at, r, test)?
-      if test.group == 0 {
-        if !passed { matches = false; break }
-      } else if passed {
-        any[test.group - 1] = true
+  let found = narrow(model, tests)
+  var ordered = -1
+  if found.is_none() && orders.len() == 1 { ordered = ordered_over(model, orders.at(0)) }
+  var wanted = -1
+  if ordered >= 0 && query.most >= 0 { wanted = query.skip + query.most }
+  if ordered >= 0 {
+    // the index gives the order, so reading stops as soon as there is enough
+    let index = model.indexes.at(ordered)
+    var cursor = cursor_over(index, descending.at(0), position)
+    while wanted < 0 || kept.len() < wanted {
+      let id = step(index, cursor)
+      if id < 0 { break }
+      let r = row_index(model, id)
+      if !matches(state, at, r, tests, groups)? { continue }
+      let keys = sort_keys(state, at, r, orders)?
+      match position {
+        Some(from) => { if !is_after(keys, id, from, descending) { continue } }
+        None => {}
       }
+      kept.push(Sorted { keys: move keys, row: make_row(model, model.rows.at(r)) })
     }
-    for g in 0..groups {
-      if !any.at(g) { matches = false }
+  } else {
+    var total = model.rows.len()
+    match found {
+      Some(ids) => { total = ids.len() }
+      None => {}
     }
-    if !matches { continue }
-    var keys = List<String>.new()
-    for i in 0..orders.len() {
-      var found = List<String>.new()
-      let _ = reach(state, at, r, orders.at(i), 0, found)?
-      if found.is_empty() { keys.push(String.new()) } else { keys.push(found.at(0).clone()) }
+    for n in 0..total {
+      var r = n
+      match found {
+        Some(ids) => { r = row_index(model, ids.at(n)) }
+        None => {}
+      }
+      if !matches(state, at, r, tests, groups)? { continue }
+      let keys = sort_keys(state, at, r, orders)?
+      match position {
+        Some(from) => { if !is_after(keys, model.rows.at(r).id, from, descending) { continue } }
+        None => {}
+      }
+      kept.push(Sorted { keys: move keys, row: make_row(model, model.rows.at(r)) })
     }
-    kept.push(Sorted { keys: move keys, row: make_row(model, model.rows.at(r)) })
+    if !descending.is_empty() { kept = merge_sort(kept, descending) }
   }
-  if !descending.is_empty() { kept = merge_sort(kept, descending) }
-  var out = List<Row>.new()
+  var out = List<Sorted>.new()
   var i = query.skip
   if i < 0 { i = 0 }
   while i < kept.len() && (query.most < 0 || out.len() < query.most) {
@@ -2001,7 +2342,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Row>, String> 
     for k in 0..query.related.len() {
       let _ = add_related(state, at, row_index(model, row.id), query.related.at(k), row)?
     }
-    out.push(move row)
+    out.push(Sorted { keys: kept.at(i).keys.clone(), row: move row })
     i = i + 1
   }
   return Ok(move out)

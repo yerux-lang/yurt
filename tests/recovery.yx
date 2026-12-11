@@ -1,0 +1,195 @@
+// Crashes, simulated by cutting and damaging the files: every acknowledged commit survives, none comes back in
+// part, and damage that would lose commits is reported.
+import db
+import std.fs
+import wal
+
+const PATH: Text = "/tmp/yurt_recovery_test.json"
+
+fn clear() {
+  let path = String.from(PATH)
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.wal")
+  let _ = fs.remove_file("{path}.log")
+  let _ = fs.remove_file("{path}.tmp")
+}
+
+fn plan() -> List<db.Migration> {
+  var note = List<db.Field>.new()
+  note.push(db.text("title").indexed())
+  var tag = List<db.Field>.new()
+  tag.push(db.text("name"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("note"), move note))
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateRelation(String.from("note"), String.from("tags"), String.from("tag")))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001", move ops))
+  return move out
+}
+
+fn value(key: Text, text: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from(key), text.clone()))
+  return move out
+}
+
+// everything that matters about the contents, in one string
+fn picture(database: view db.Database) -> String {
+  var out = String.new()
+  let notes = database.all("note")
+  for i in 0..notes.len() { out.push_str("n{notes.at(i).id}={notes.at(i).text("title")};") }
+  let tags = database.all("tag")
+  for i in 0..tags.len() { out.push_str("t{tags.at(i).id}={tags.at(i).text("name")};") }
+  let links = database.all("note_tags")
+  for i in 0..links.len() { out.push_str("l{links.at(i).int("source")}-{links.at(i).int("target")};") }
+  return move out
+}
+
+// a snapshot and a log of five commits: the states after each, the first being the snapshot
+fn history() -> List<String> {
+  clear()
+  let database = db.open(PATH).unwrap()
+  let _ = database.migrate(plan()).unwrap()
+  var states = List<String>.new()
+  states.push(picture(database))
+  assert(database.insert("note", value("title", "año — ñandú")).is_ok())
+  states.push(picture(database))
+  assert(database.insert("tag", value("name", "sea")).is_ok())
+  states.push(picture(database))
+  assert(database.link("note", "tags", 1, 1).unwrap())
+  states.push(picture(database))
+  // a transaction of two changes
+  let done = database.atomic(|tx| {
+    assert(tx.insert("note", value("title", "two")).is_ok())
+    assert(tx.update("note", 1, value("title", "changed")).is_ok())
+    return Ok(true)
+  })
+  assert(done.is_ok())
+  states.push(picture(database))
+  // a delete that takes the link with it
+  assert(database.delete("note", 1).unwrap())
+  states.push(picture(database))
+  return move states
+}
+
+fn put_log(bytes: view [UInt8], length: Int) {
+  var part = List<UInt8>.new()
+  for i in 0..length { part.push(bytes[i]) }
+  let _ = fs.write_bytes("{String.from(PATH)}.wal", part).unwrap()
+}
+
+test "a cut at any byte leaves the commits before it, whole" {
+  let states = history()
+  let log = "{String.from(PATH)}.wal"
+  let bytes = fs.read_bytes(log).unwrap()
+  var reached = 0
+  for length in 0..bytes.len() + 1 {
+    put_log(bytes, length)
+    let database = db.open(PATH).unwrap()
+    let now = picture(database)
+    // never anything but the states that were committed, and never going back as more of the log survives
+    if !now.eq(states.at(reached)) {
+      reached = reached + 1
+      assert(reached < states.len())
+      let expected = states.at(reached).clone()
+      let seen = now.clone()
+      assert_eq(seen, expected)
+    }
+  }
+  assert_eq(reached, 5)
+  clear()
+}
+
+test "the database goes on after recovering" {
+  let states = history()
+  let log = "{String.from(PATH)}.wal"
+  let bytes = fs.read_bytes(log).unwrap()
+  put_log(bytes, bytes.len() - 3)
+  let database = db.open(PATH).unwrap()
+  assert_eq(picture(database), states.at(4).clone())
+  assert(database.insert("tag", value("name", "after")).is_ok())
+  let again = db.open(PATH).unwrap()
+  assert_eq(picture(again), picture(database))
+  assert(again.filter("note", "title", "changed").len() == 1)
+  clear()
+}
+
+test "garbage after the last record is dropped" {
+  let states = history()
+  let log = "{String.from(PATH)}.wal"
+  var junk = List<UInt8>.new()
+  for i in 0..64 { junk.push(0.to_uint8()) }
+  let _ = fs.append_bytes(log, junk).unwrap()
+  assert_eq(picture(db.open(PATH).unwrap()), states.at(5).clone())
+  clear()
+}
+
+test "damage before committed records is an error, not a loss" {
+  let _ = history()
+  let log = "{String.from(PATH)}.wal"
+  var bytes = fs.read_bytes(log).unwrap()
+  bytes[40] = 33.to_uint8()
+  let _ = fs.write_bytes(log, bytes).unwrap()
+  assert(db.open(PATH).is_err())
+  clear()
+}
+
+test "a crash while writing a snapshot or before removing the old log" {
+  let states = history()
+  let path = String.from(PATH)
+  let log = "{path}.wal"
+  let old = fs.read_bytes(log).unwrap()
+  // a half written snapshot is left over
+  let _ = fs.write("{path}.tmp", "YURTDB1 1\n{{\"half").unwrap()
+  assert_eq(picture(db.open(PATH).unwrap()), states.at(5).clone())
+  assert(!fs.exists("{path}.tmp"))
+  // the new snapshot is in place and the log it replaced is still there
+  assert(db.open(PATH).unwrap().compact().is_ok())
+  let _ = fs.write_bytes(log, old).unwrap()
+  let database = db.open(PATH).unwrap()
+  assert_eq(picture(database), states.at(5).clone())
+  assert(!fs.exists(log))
+  clear()
+}
+
+test "a damaged snapshot is refused" {
+  let _ = history()
+  let path = String.from(PATH)
+  let _ = db.open(PATH).unwrap().compact().unwrap()
+  var bytes = fs.read_bytes(path).unwrap()
+  bytes[bytes.len() - 10] = 88.to_uint8()
+  let _ = fs.write_bytes(path, bytes).unwrap()
+  assert(db.open(PATH).is_err())
+  // a log without its snapshot is not an empty database
+  let _ = history()
+  let _ = fs.remove_file(path)
+  assert(db.open(PATH).is_err())
+  clear()
+}
+
+test "the files of 0.6 are read and converted" {
+  clear()
+  let path = String.from(PATH)
+  let first = db.open(PATH).unwrap()
+  let _ = first.migrate(plan()).unwrap()
+  // 0.6 wrote the snapshot without a seal and one line per change
+  let _ = fs.write(path, first.dump()).unwrap()
+  let line = "{{\"g\":1,\"m\":\"tag\",\"id\":1,\"v\":[\"old\"]}}\n"
+  let _ = fs.write("{path}.log", "{line}{{\"g\":1,\"m").unwrap()
+  let database = db.open(PATH).unwrap()
+  assert(database.get("tag", 1).unwrap().text("name").eq("old"))
+  assert(!fs.exists("{path}.log"))
+  assert(db.open(PATH).unwrap().count("tag") == 1)
+  clear()
+}
+
+test "records are framed and checked" {
+  let one = wal.frame(3, "[a]")
+  let both = "{one}{wal.frame(4, "[ñ]")}"
+  let found = wal.scan(both).unwrap()
+  assert(found.records.len() == 2 && !found.torn && found.records.at(1).generation == 4)
+  let cut = wal.scan(both.slice(0, both.len() - 1)).unwrap()
+  assert(cut.records.len() == 1 && cut.torn && cut.good == one.len())
+  assert(wal.unseal(wal.seal("{{}}")).unwrap().eq("{{}}"))
+}

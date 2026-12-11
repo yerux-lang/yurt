@@ -1,0 +1,125 @@
+// Ordered indexes give what a sort gives, and cursors walk it without repeating rows.
+import db
+
+fn plan(indexed: Bool) -> List<db.Migration> {
+  var fields = List<db.Field>.new()
+  if indexed {
+    fields.push(db.integer("score").optional().ordered_index())
+    fields.push(db.text("name").ordered_index())
+  } else {
+    fields.push(db.integer("score").optional())
+    fields.push(db.text("name"))
+  }
+  fields.push(db.text("kind"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("item"), move fields))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001", move ops))
+  return move out
+}
+
+fn row(score: view String, name: view String, kind: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from("score"), score.clone()))
+  out.push((String.from("name"), name.clone()))
+  out.push((String.from("kind"), kind.clone()))
+  return move out
+}
+
+fn filled(indexed: Bool) -> db.Database {
+  let database = db.memory()
+  let _ = database.migrate(plan(indexed)).unwrap()
+  for i in 0..40 {
+    var score = "{(i * 7) % 11}"
+    if i % 13 == 0 { score = String.new() }
+    var kind = String.from("even")
+    if i % 2 == 1 { kind = String.from("odd") }
+    assert(database.insert("item", row(score, "item {(i * 17) % 23}", kind)).is_ok())
+  }
+  assert(database.delete("item", 5).unwrap())
+  assert(database.update("item", 6, row("100", "zz", "odd")).is_ok())
+  assert(database.update("item", 7, row("", "aa", "odd")).is_ok())
+  return move database
+}
+
+fn ids(rows: view List<db.Row>) -> String {
+  var out = String.new()
+  for i in 0..rows.len() { out.push_str("{rows.at(i).id};") }
+  return move out
+}
+
+fn same(a: view db.Database, b: view db.Database, order: view String, key: view String, value: view String) {
+  var left = a.query("item").order_by(order)
+  var right = b.query("item").order_by(order)
+  if !key.is_empty() {
+    left = left.filter(key, value)
+    right = right.filter(key, value)
+  }
+  let expected = ids(right.all().unwrap())
+  let found = ids(left.all().unwrap())
+  assert_eq(found, expected)
+  let part = ids(left.offset(3).limit(5).all().unwrap())
+  assert_eq(part, ids(right.offset(3).limit(5).all().unwrap()))
+}
+
+test "an ordered index orders and bounds like a scan" {
+  let indexed = filled(true)
+  let plain = filled(false)
+  for order in ["score", "-score", "name", "-name"] {
+    same(indexed, plain, String.from(order), "", "")
+    same(indexed, plain, String.from(order), "kind", "odd")
+    same(indexed, plain, String.from(order), "score__gt", "4")
+    same(indexed, plain, String.from(order), "score__gte", "4")
+    same(indexed, plain, String.from(order), "score__lt", "4")
+    same(indexed, plain, String.from(order), "score__lte", "100")
+    same(indexed, plain, String.from(order), "name__gte", "item 2")
+  }
+}
+
+fn walk(database: view db.Database, order: view String, size: Int) -> String {
+  var out = String.new()
+  var cursor = String.new()
+  var pages = 0
+  while true {
+    var query = database.query("item")
+    if !order.is_empty() { query = query.order_by(order) }
+    let page = query.page_after(cursor, size).unwrap()
+    out.push_str(ids(page.rows))
+    pages = pages + 1
+    assert(pages < 100)
+    if page.next.is_empty() { break }
+    cursor = page.next.clone()
+  }
+  return move out
+}
+
+test "cursors read every row once, in order" {
+  for indexed in [true, false] {
+    let database = filled(indexed)
+    for order in ["", "score", "-score", "name", "-score,name", "-id"] {
+      var query = database.query("item")
+      if !String.from(order).is_empty() { query = query.order_by(String.from(order)) }
+      let all = ids(query.all().unwrap())
+      let paged = walk(database, String.from(order), 7)
+      assert_eq(paged, all)
+    }
+  }
+}
+
+test "rows added or removed behind the cursor change nothing ahead" {
+  let database = filled(true)
+  let first = database.query("item").order_by("-score").page_after("", 5).unwrap()
+  let ahead = ids(database.query("item").order_by("-score").offset(5).limit(5).all().unwrap())
+  assert(database.delete("item", first.rows.at(0).id).unwrap())
+  assert(database.insert("item", row("999", "new", "odd")).is_ok())
+  let second = database.query("item").order_by("-score").page_after(first.next, 5).unwrap()
+  assert_eq(ids(second.rows), ahead)
+}
+
+test "a cursor of another order or made up is refused" {
+  let database = filled(true)
+  let page = database.query("item").order_by("score").page_after("", 3).unwrap()
+  assert(database.query("item").order_by("name").page_after(page.next, 3).is_err())
+  assert(database.query("item").order_by("score").page_after("nonsense!", 3).is_err())
+  assert(database.query("item").page_after("", 0).is_err())
+}

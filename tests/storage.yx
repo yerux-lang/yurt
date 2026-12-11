@@ -20,6 +20,7 @@ fn title(value: view String) -> List<(String, String)> {
 fn clear(path: view String) {
   let _ = fs.remove_file(path)
   let _ = fs.remove_file("{path}.log")
+  let _ = fs.remove_file("{path}.wal")
 }
 
 test "writes go to the log, survive reopening and are compacted" {
@@ -31,16 +32,17 @@ test "writes go to the log, survive reopening and are compacted" {
   assert(first.insert("note", title("two \"quoted\"\nline")).unwrap() == 2)
   assert(first.update("note", 1, title("uno")).is_ok())
   assert(first.delete("note", 2).unwrap())
-  assert(fs.exists("{path}.log"))
+  assert(fs.exists("{path}.wal"))
   // a crash in the middle of an append
-  let _ = fs.append("{path}.log", "{{\"g\":1,\"m\":\"no").unwrap()
+  let whole = fs.file_size("{path}.wal").unwrap()
+  let _ = fs.append("{path}.wal", "57 12").unwrap()
   let again = db.open(path).unwrap()
   assert(again.count("note") == 1 && again.get("note", 1).unwrap().text("title").eq("uno"))
-  assert(!fs.exists("{path}.log"))
+  assert(fs.file_size("{path}.wal").unwrap() == whole)
   assert(again.insert("note", title("three")).unwrap() == 3)
   again.compact_after(2)
   assert(again.update("note", 3, title("tres")).is_ok())
-  assert(!fs.exists("{path}.log"))
+  assert(!fs.exists("{path}.wal"))
   assert(db.open(path).unwrap().count("note") == 2)
   clear(path)
 }

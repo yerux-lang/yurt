@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0
+
+- New storage: a write-ahead log (`<path>.wal`) of checksummed records, one per commit and flushed to the
+  device; sealed snapshots; recovery after a crash; `database.sync_commits`. A transaction now writes only its
+  changes. Files of 0.6 are converted on open.
+- Fixed: a crash in the middle of writing could leave a delete or a link half done, or a log that could not be
+  read when the cut fell inside a non-ASCII character.
+- `Field.ordered_index()`: `order_by` and range lookups read only what they return.
+- `query.page_after(cursor, size)`: cursor pagination.
+- Sorting a column that mixes numbers and text now puts empty values first, then numbers, then text.
+
 ## 0.6.0
 
 - Example `blog`: posts, tags and moderated comments.

@@ -77,6 +77,32 @@ app.install(database.handle(), accounts.roles(), admin)
 - **Tests** (`yurt.testing`): `client.login(user, password)`, `client.submit(path, pairs)` (adds the CSRF token),
   `get`, `post`, `header` and `csrf_token`.
 
+## Storage
+
+`db.open("app.db")` keeps a snapshot in `app.db` and a write-ahead log in `app.db.wal`. A change, or a whole
+`database.atomic` transaction, is one record with a CRC, flushed with `fsync` before the call returns. After a
+crash or a power cut the database opens with every commit that was acknowledged and no half of one: an
+unfinished record at the end of the log is cut off. Damage with committed records after it, or a snapshot
+whose checksum fails, is an error and nothing is thrown away. Snapshots are written aside, synced and renamed
+over the old one. `database.sync_commits(false)` trades the latest commits after a power cut for speed.
+
+The data lives in memory and each snapshot writes all of it: this suits small and medium applications, one
+process per database. Files written by Yurt 0.6 are converted when opened.
+
+## Ordered indexes and cursor pagination
+
+```yerux
+fields.push(db.integer("published").ordered_index())
+
+let first = database.query("post").order_by("-published").page_after("", 20)?
+let second = database.query("post").order_by("-published").page_after(first.next, 20)?
+```
+
+`order_by` on one ordered column reads only the rows it returns, and `gt`, `gte`, `lt` and `lte` on it only
+the range. `page_after` returns `rows` and `next`, the cursor of the following page ("" at the end). Rows
+added or removed behind the cursor neither repeat nor skip what is ahead. It works with any order; the
+index makes deep pages cheap.
+
 ## Admin
 
 ```yerux
@@ -169,8 +195,8 @@ for i in 0..groups.len() {
 
 `db.reference("post", "post").indexed()` keeps an in-memory index of the column: `database.filter`, a query
 whose condition is an exact match on it, and relations that go through it no longer read every row. Unique
-fields and the link tables of many-to-many relations always have one. Other lookups (`contains`, `gt`,
-ordering) read the rows. Indexes are rebuilt when the database is opened, and `makemigrations` sees
+fields and the link tables of many-to-many relations always have one. Other lookups read the rows, unless the index is
+ordered (below). Indexes are rebuilt when the database is opened, and `makemigrations` sees
 `.indexed()` as a change of the field.
 
 ## Transactions
@@ -271,7 +297,7 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, exact-match indexes, unique fields, hooks, transactions (nested ones act as savepoints), append-log storage | one-to-one, cascade options, annotations, `F` expressions, ordered and composite indexes, other backends, rename detection |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, hooks, transactions (nested ones act as savepoints), checksummed storage | one-to-one, cascade options, annotations, `F` expressions, composite indexes, other backends, rename detection |
 | Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, path rules | password validators, per-object permissions, remember me, other user models |

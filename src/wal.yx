@@ -1,0 +1,159 @@
+// The files of the database: a write-ahead log of checksummed records and snapshots that replace each other
+// atomically. A record is one commit: it is read back whole or not at all.
+//
+//   <bytes> <crc32> <generation>\n
+//   <payload of that many bytes>\n
+//
+// The generation is that of the snapshot the record follows; the checksum covers it and the payload.
+import std.fs
+import std.hash
+import std.path
+
+pub struct Record { generation: Int, payload: String }
+
+/// What a log holds. `good` is the length of the records that are whole; `torn` says that more bytes follow,
+/// which a crash left behind.
+pub struct Scan { records: List<Record>, good: Int, torn: Bool }
+
+// a file as bytes: a write cut in half may end inside a character
+pub fn read(path: view String) -> Result<String, String> {
+  let bytes = fs.read_bytes(path).map_err(|problem| problem.message.clone())?
+  var out = String.new()
+  out.reserve(bytes.len())
+  for i in 0..bytes.len() { out.push_byte(bytes.at(i).to_int()) }
+  return Ok(move out)
+}
+
+fn checksum(generation: Int, payload: view String) -> Int { return hash.crc32("{generation}|{payload}") }
+
+pub fn frame(generation: Int, payload: view String) -> String {
+  return "{payload.len()} {checksum(generation, payload)} {generation}\n{payload}\n"
+}
+
+struct Parsed { record: Record, end: Int }
+
+fn number(data: view String, at: mut Int, stop: Int) -> Option<Int> {
+  var value = 0
+  var digits = 0
+  while at < data.len() && data.byte(at) >= 48 && data.byte(at) <= 57 {
+    if digits > 15 { return None }
+    value = value * 10 + data.byte(at) - 48
+    at = at + 1
+    digits = digits + 1
+  }
+  if digits == 0 || at >= data.len() || data.byte(at) != stop { return None }
+  at = at + 1
+  return Some(value)
+}
+
+// the record that starts at `start`, when it is whole and its checksum agrees
+fn record_at(data: view String, start: Int) -> Option<Parsed> {
+  var at = start
+  let length = number(data, at, 32)?
+  let sum = number(data, at, 32)?
+  let generation = number(data, at, 10)?
+  if length >= data.len() - at || data.byte(at + length) != 10 { return None }
+  let payload = data.slice(at, at + length)
+  if checksum(generation, payload) != sum { return None }
+  return Some(Parsed { record: Record { generation: generation, payload: move payload }, end: at + length + 1 })
+}
+
+/// Read the records of a log. A damaged end is what a crash leaves and is only reported as `torn`; damage with
+/// whole records after it is an error, as dropping those would lose data without a word.
+pub fn scan(data: view String) -> Result<Scan, String> {
+  var records = List<Record>.new()
+  var at = 0
+  while at < data.len() {
+    match record_at(data, at) {
+      Some(found) => {
+        records.push(Record { generation: found.record.generation, payload: found.record.payload.clone() })
+        at = found.end
+      }
+      None => {
+        var next = at + 1
+        while next < data.len() {
+          if data.byte(next - 1) == 10 && record_at(data, next).is_some() { return Err("damaged log: a record at byte {at} is corrupt and others follow it") }
+          next = next + 1
+        }
+        return Ok(Scan { records: move records, good: at, torn: true })
+      }
+    }
+  }
+  return Ok(Scan { records: move records, good: at, torn: false })
+}
+
+fn problem_of(path: view String, message: view String) -> String { return "{path}: {message}" }
+
+// make a created or renamed name durable
+fn sync_directory(file_path: view String) -> Result<Bool, String> {
+  var directory = path.parent(file_path)
+  if directory.is_empty() { directory = String.from(".") }
+  var handle = fs.open(directory).map_err(|problem| problem_of(directory, problem.message))?
+  let _ = handle.sync().map_err(|problem| problem_of(directory, problem.message))?
+  let _ = fs.close(move handle).map_err(|problem| problem_of(directory, problem.message))?
+  return Ok(true)
+}
+
+fn private_options() -> fs.OpenOptions {
+  var options = fs.options()
+  options.read = false
+  options.write = true
+  options.create = true
+  // only the owner: the files hold password hashes
+  options.mode = 384
+  return move options
+}
+
+/// Add one record to the log at `file_path`. With `durable`, it is on the device when this returns.
+pub fn append(file_path: view String, record: view String, durable: Bool) -> Result<Bool, String> {
+  let fresh = !fs.exists(file_path)
+  var options = private_options()
+  options.append = true
+  var file = fs.open_with(file_path, options).map_err(|problem| problem_of(file_path, problem.message))?
+  let _ = file.write_str(record).map_err(|problem| problem_of(file_path, problem.message))?
+  if durable { let _ = file.sync().map_err(|problem| problem_of(file_path, problem.message))? }
+  let _ = fs.close(move file).map_err(|problem| problem_of(file_path, problem.message))?
+  if durable && fresh { let _ = sync_directory(file_path)? }
+  return Ok(true)
+}
+
+/// Cut the file to its first `length` bytes, durably.
+pub fn truncate(file_path: view String, length: Int) -> Result<Bool, String> {
+  var options = fs.options()
+  options.write = true
+  var file = fs.open_with(file_path, options).map_err(|problem| problem_of(file_path, problem.message))?
+  let _ = file.set_len(length).map_err(|problem| problem_of(file_path, problem.message))?
+  let _ = file.sync().map_err(|problem| problem_of(file_path, problem.message))?
+  let _ = fs.close(move file).map_err(|problem| problem_of(file_path, problem.message))?
+  return Ok(true)
+}
+
+/// Replace the file at `file_path` with `content`: whoever reads it, even after a crash, finds the old content or
+/// the new one.
+pub fn replace(file_path: view String, content: view String) -> Result<Bool, String> {
+  let temp = "{file_path}.tmp"
+  var options = private_options()
+  options.truncate = true
+  var file = fs.open_with(temp, options).map_err(|problem| problem_of(temp, problem.message))?
+  let _ = file.write_str(content).map_err(|problem| problem_of(temp, problem.message))?
+  let _ = file.sync().map_err(|problem| problem_of(temp, problem.message))?
+  let _ = fs.close(move file).map_err(|problem| problem_of(temp, problem.message))?
+  let _ = fs.rename(temp, file_path).map_err(|problem| problem_of(file_path, problem.message))?
+  let _ = sync_directory(file_path)?
+  return Ok(true)
+}
+
+// a snapshot starts with a line "YURTDB1 <crc32>"
+pub fn seal(content: view String) -> String { return "YURTDB1 {hash.crc32(content)}\n{content}" }
+
+/// The content of a sealed snapshot, checked. A file without the seal (written by 0.6) is returned as it is.
+pub fn unseal(data: view String) -> Result<String, String> {
+  if !data.starts_with("YURTDB1 ") { return Ok(data.clone()) }
+  let end = data.find("\n")
+  if end < 0 { return Err("damaged database file: no content") }
+  var sum = 0
+  let written = data.slice(8, end)
+  let content = data.slice(end + 1, data.len())
+  if !written.parse_int(sum) || hash.crc32(content) != sum { return Err("damaged database file: the checksum does not match") }
+  return Ok(move content)
+}
