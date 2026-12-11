@@ -85,6 +85,7 @@ test "a committed transaction is whole and survives reopening" {
   let again = db.open(path).unwrap()
   assert_eq(balance(again, 1), 70)
   assert_eq(balance(again, 2), 80)
+  let _ = fs.remove_file("{path}.owner")
   let _ = fs.remove_file(path)
   let _ = fs.remove_file("{path}.wal")
 }

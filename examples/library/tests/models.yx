@@ -24,6 +24,7 @@ test "migrations run once and the data survives reopening" {
   assert_eq(again.migrate(library.plan()).unwrap(), 0)
   assert_eq(again.count("author"), 1)
   assert(again.first("author", "name", "Octavia").is_some())
+  let _ = fs.remove_file("{path}.owner")
   let _ = fs.remove_file(path)
   let _ = fs.remove_file("{path}.log")
   let _ = fs.remove_file("{path}.wal")
