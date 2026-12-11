@@ -13,7 +13,19 @@ pub fn configure(key: view String, settings: view server.SessionConfig) -> Resul
 
 fn token(auth: view Auth, id: view String) -> String { return hash.hmac_sha256(auth.csrf_key, id) }
 
+/// Whether the permissions include `wanted`: by name, by "*" or by "<model>.*" for "<model>.<anything>".
+pub fn allows(permissions: view List<String>, wanted: view String) -> Bool {
+  if permissions.contains(wanted) || permissions.contains("*") { return true }
+  let dot = wanted.find(".")
+  if dot <= 0 { return false }
+  return permissions.contains("{wanted.slice(0, dot)}.*")
+}
+
 impl Auth {
+  /// A signature of `text` with this application's key, for links that must not be forged. Put what the text
+  /// is for in it, so that a signature cannot be used for something else.
+  fn signature(view self, text: view String) -> String { return hash.hmac_sha256(self.csrf_key, "signature|{text}") }
+
   fn user(view self, request: view server.Request) -> Option<User> {
     let id = self.sessions.id(request)?
     let name = self.sessions.get(id, "username")?
@@ -125,7 +137,7 @@ impl Auth {
 pub fn require(user: view Option<User>, permission: view String) -> Result<Bool, Int> {
   match user {
     Some(account) => {
-      if account.permissions.contains(permission) || account.permissions.contains("*") { return Ok(true) }
+      if allows(account.permissions, permission) { return Ok(true) }
       return Err(403)
     }
     None => { return Err(401) }

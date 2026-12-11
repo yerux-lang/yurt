@@ -210,6 +210,28 @@ permission get 403. With `app.install`, `/accounts/password/` lets a user change
 started with the old one end. A login view of your own should call `accounts.sign_in` for the same guarantee,
 and `services.accounts.put`, `peek` and `take` keep values in the visitor's session.
 
+## Groups, password reset and login limit
+
+Add `accounts.groups_migration()` to the plan (at any point after `accounts.migration()`). It creates the
+model `group` (name and permissions), the relation `users.groups`, and gives users an `email` and
+permissions of their own. A user is allowed what their roles, their own permissions and their groups allow;
+permissions are names such as `post.change` (see `accounts.model_permissions`), `post.*` or `*`. Register
+`group` and `users` in the admin to manage them there, or use `accounts.join_group`.
+
+```yerux
+app.install(database, roles, admin)
+app.password_reset(mailer, "site@example.org", "https://example.org", 30)
+app.limit_logins(5, 900000)
+```
+
+`password_reset` serves `/accounts/reset/`: the link mailed to the user works for the given minutes and
+stops working once the password changes. The answer does not say whether the address has an account, and an
+address gets at most three messages an hour. The mail is sent while the request waits. Give the site's own
+address: it is never taken from the request.
+
+After ten wrong passwords for a user name (change it with `limit_logins`) the name is refused with 429 for a
+while, even with the right one. The count is per name, not per address, and lives in one process.
+
 ## Form classes and messages
 
 A type implementing `forms.Form` declares `fields` (the same `db` fields as models) and `clean` for rules that
@@ -252,7 +274,7 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, exact-match indexes, unique fields, hooks, transactions (nested ones act as savepoints), append-log storage | one-to-one, cascade options, annotations, `F` expressions, ordered and composite indexes, other backends, rename detection |
 | Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
-| Auth | users, roles, permissions, login, logout, password change, path rules | password reset, password validators, login throttling |
+| Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, path rules | password validators, per-object permissions, remember me, other user models |
 | Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions | inlines, history, date hierarchy |
 | Commands | migrate, makemigrations, showmigrations, createsuperuser, dumpdata, loaddata, flush, collectstatic | startproject, startapp, shell, runserver, test, check, custom commands |
 | Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |

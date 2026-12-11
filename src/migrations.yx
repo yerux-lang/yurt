@@ -181,7 +181,7 @@ pub fn make(plan: view List<db.Migration>, wanted: view Models, label: view Stri
   // relations that go away, before the models they join
   for i in 0..relations.len() {
     let old = relations.at(i)
-    if related(wanted.relations, old.0, old.1, old.2) { continue }
+    if related(wanted.relations, old.0, old.1, old.2) || old.0.eq("users") { continue }
     changes.push("remove relation {old.0}.{old.1}")
     body.push_str("  ops.push(db.Op.DeleteModel({owned(links.at(i))}))\n")
   }
@@ -252,7 +252,8 @@ pub fn make(plan: view List<db.Migration>, wanted: view Models, label: view Stri
   while i >= 0 {
     let name = existing.at(i).clone()
     i = i - 1
-    if links.contains(name) || declared(wanted, name) >= 0 || name.eq("users") { continue }
+    // the models of `accounts` are not the application's to declare
+    if links.contains(name) || declared(wanted, name) >= 0 || name.eq("users") || name.eq("group") { continue }
     changes.push("delete model {name}")
     body.push_str("  ops.push(db.Op.DeleteModel({owned(name)}))\n")
   }

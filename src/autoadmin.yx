@@ -108,9 +108,7 @@ fn layout(site: view Site, status: Int, title: view String, user: view auth.User
   return server.response(status, "text/html; charset=utf-8", page)
 }
 
-fn may(user: view auth.User, permission: view String) -> Bool {
-  return user.permissions.contains(permission) || user.permissions.contains("*")
-}
+fn may(user: view auth.User, permission: view String) -> Bool { return auth.allows(user.permissions, permission) }
 
 fn see_other(location: view String) -> server.Response {
   var answer = server.empty(303)

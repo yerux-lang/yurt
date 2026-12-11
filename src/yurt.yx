@@ -1,6 +1,8 @@
 import accounts
 import auth
 import autoadmin
+import mail
+import ratelimit
 import db
 import security
 import staticfiles
@@ -105,6 +107,8 @@ pub struct App<S> {
   headers: security.Policy,
   /// (path prefix, permission or "" for any signed-in user)
   rules: List<(String, String)>,
+  /// the limit on failed passwords and the reset by e-mail
+  account_options: accounts.Options,
   /// whether /accounts/ and /admin/ are served and permissions come from the database
   installed: Bool,
 }
@@ -116,6 +120,8 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
     services: Services { accounts: move sessions, templates: move pages, urls: move names, database: db.memory() },
     routes: move routes, roles: accounts.roles(), admin: autoadmin.site("Administration"),
     headers: security.defaults(), installed: false, assets: staticfiles.disabled(), rules: List<(String, String)>.new(),
+    // ten wrong passwords for a name lock it for the rest of a quarter of an hour
+    account_options: accounts.Options { limits: Some(ratelimit.limiter(10, 900000)), reset: None },
   }
 }
 
@@ -192,7 +198,7 @@ fn refused<S>(app: view App<S>, req: view server.Request, user: view Option<auth
 fn builtin<S>(app: view App<S>, req: view server.Request, user: view Option<auth.User>) -> Option<Response> {
   if !app.installed { return None }
   if req.raw_path.starts_with("/accounts/") {
-    return Some(accounts.handle(app.services.database, app.roles, app.services.accounts, req, "/admin/"))
+    return Some(accounts.handle_with(app.services.database, app.roles, app.services.accounts, req, "/admin/", app.account_options))
   }
   if req.raw_path.eq("/admin") { return Some(redirect("/admin/")) }
   if req.raw_path.starts_with("/admin/") {
@@ -239,6 +245,18 @@ impl < S > App<S> {
 
   /// Change the security headers; `security.defaults()` apply otherwise.
   fn secure(mut self, policy: security.Policy) { self.headers = move policy }
+
+  /// After `most` wrong passwords for a user name within `window_ms`, refuse the name with 429 until the oldest
+  /// one is that long ago (10 in 15 minutes unless changed). `most` 0 turns the limit off.
+  fn limit_logins(mut self, most: Int, window_ms: Int) {
+    if most <= 0 { self.account_options.limits = None } else { self.account_options.limits = Some(ratelimit.limiter(most, window_ms)) }
+  }
+
+  /// Serve /accounts/reset/: a link to choose a new password is mailed to users that have an e-mail address
+  /// (`accounts.groups_migration` adds the field). `base` is the site's own address, as in "https://example.org".
+  fn password_reset(mut self, mailer: mail.Mailer, from: view String, base: view String, minutes: Int) {
+    self.account_options.reset = Some(accounts.reset(move mailer, from, base, minutes))
+  }
 
   /// Use `database` (migrate it first), with the login pages under /accounts/ and the admin under /admin/.
   fn install(mut self, database: db.Database, roles: accounts.Roles, admin: autoadmin.Site) {

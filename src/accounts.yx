@@ -1,11 +1,15 @@
-// Users, roles and the login pages. A role is a named set of permissions; a user holds role names.
+// Users, roles, groups and the login pages. A role is a set of permissions named in the code and a group one
+// kept in the database; a user holds role names, groups and permissions of their own.
 import std.crypto
 import std.hash
 import std.http.server
+import std.time
 import std.validation
 import auth
 import db
 import forms
+import mail
+import ratelimit
 import template_engine as template
 
 struct Role { name: String, permissions: List<String> }
@@ -54,6 +58,65 @@ pub fn migration() -> db.Migration {
   return db.migration("accounts_0001_users", move ops)
 }
 
+/// The model "group" (name, permissions), the relation `users.groups`, and the e-mail address and own
+/// permissions of a user. Add it to the plan after `migration()`; it can come at any later point.
+pub fn groups_migration() -> db.Migration {
+  var group = List<db.Field>.new()
+  group.push(db.text("name").distinct().limit(64))
+  group.push(db.long_text("permissions").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("group"), move group))
+  ops.push(db.Op.AddField(String.from("users"), db.email("email").optional().indexed()))
+  ops.push(db.Op.AddField(String.from("users"), db.long_text("permissions").optional()))
+  ops.push(db.Op.CreateRelation(String.from("users"), String.from("groups"), String.from("group")))
+  return db.migration("accounts_0002_groups", move ops)
+}
+
+/// The permissions that guard a model in the admin.
+pub fn model_permissions(model: view String) -> List<String> {
+  var out = List<String>.new()
+  out.push("{model}.view")
+  out.push("{model}.add")
+  out.push("{model}.change")
+  out.push("{model}.delete")
+  return move out
+}
+
+// permissions written one per line, or separated by spaces or commas
+fn add_written(out: mut List<String>, written: view String) {
+  let spaced = written.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace(",", " ")
+  let parts = spaced.split(" ")
+  for i in 0..parts.len() {
+    let name = String.from(parts.at(i))
+    if !name.is_empty() && !out.contains(name) { out.push(move name) }
+  }
+}
+
+/// Everything a row of "users" is allowed: through its roles, its own permissions and its groups.
+pub fn grants(database: view db.Database, granted: view Roles, row: view db.Row) -> List<String> {
+  var out = granted.permissions(row.text("roles"))
+  add_written(out, row.text("permissions"))
+  let groups = database.related("users", "groups", row.id)
+  for i in 0..groups.len() { add_written(out, groups.at(i).text("permissions")) }
+  return move out
+}
+
+/// Put the user in the group called `group`. False when they already were.
+pub fn join_group(database: view db.Database, username: view String, group: view String) -> Result<Bool, String> {
+  let user = match database.first("users", "username", username) {
+    Some(found) => { move found }
+    None => { return Err("no user '{username}'") }
+  }
+  let found = match database.first("group", "name", group) {
+    Some(row) => { move row }
+    None => { return Err("no group '{group}'") }
+  }
+  match database.link("users", "groups", user.id, found.id) {
+    Ok(added) => { return Ok(added) }
+    Err(problems) => { return Err(validation.display(problems)) }
+  }
+}
+
 /// Like Django's createsuperuser when `role_names` is "superuser".
 pub fn create_user(database: view db.Database, username: view String, password: view String, role_names: view String) -> Result<Int, validation.Errors> {
   var pairs = List < (String, String) >.new()
@@ -68,7 +131,7 @@ pub fn authenticate(database: view db.Database, granted: view Roles, username: v
   match database.first("users", "username", username) {
     Some(row) => {
       if !crypto.verify_password(password, row.text("password")) { return None }
-      return Some(auth.User { name: username.clone(), permissions: granted.permissions(row.text("roles")) })
+      return Some(auth.User { name: username.clone(), permissions: grants(database, granted, row) })
     }
     None => {
       let filler = database.first("users", "username", "").is_some()
@@ -83,7 +146,7 @@ pub fn refresh(database: view db.Database, granted: view Roles, user: view Optio
   match user {
     Some(account) => {
       let row = database.first("users", "username", account.name)?
-      return Some(auth.User { name: account.name.clone(), permissions: granted.permissions(row.text("roles")) })
+      return Some(auth.User { name: account.name.clone(), permissions: grants(database, granted, row) })
     }
     None => { return None }
   }
@@ -138,7 +201,7 @@ fn password_page(sessions: view auth.Auth, request: view server.Request, status:
   return move answer
 }
 
-fn change_password(database: view db.Database, granted: view Roles, sessions: view auth.Auth, request: view server.Request) -> server.Response {
+fn change_password(database: view db.Database, granted: view Roles, sessions: view auth.Auth, request: view server.Request, limits: view Option<ratelimit.Limiter>) -> server.Response {
   let user = match current(database, granted, sessions, request) {
     Some(found) => { move found }
     None => { return see_other("/accounts/login/?next=/accounts/password/") }
@@ -149,7 +212,10 @@ fn change_password(database: view db.Database, granted: view Roles, sessions: vi
     Ok(value) => { move value }
     Err(answer) => { return move answer }
   }
+  let wait = waiting(limits, user.name)
+  if wait > 0 { return slow_down(password_page(sessions, request, 429, "Too many attempts. Try again later."), wait) }
   if authenticate(database, granted, user.name, forms.value(sent.fields, "current")).is_none() {
+    count(limits, user.name)
     return password_page(sessions, request, 422, "The current password is wrong.")
   }
   let fresh = forms.value(sent.fields, "password")
@@ -207,8 +273,162 @@ fn see_other(location: view String) -> server.Response {
   return move answer
 }
 
+/// Password reset by e-mail: who sends the message, the address of this site as links must name it (such as
+/// "https://example.org"; the request's Host header is never trusted for it) and how long a link works.
+pub struct Reset { mailer: mail.Mailer, from: String, base: String, minutes: Int, asked: ratelimit.Limiter }
+
+pub fn reset(mailer: mail.Mailer, from: view String, base: view String, minutes: Int) -> Reset {
+  var site = base.clone()
+  while site.ends_with("/") { site = site.slice(0, site.len() - 1) }
+  // three messages per address and hour
+  return Reset { mailer: move mailer, from: from.clone(), base: move site, minutes: minutes, asked: ratelimit.limiter(3, 3600000) }
+}
+
+/// What the account pages may do besides signing in and out.
+pub struct Options { limits: Option<ratelimit.Limiter>, reset: Option<Reset> }
+
+pub fn options() -> Options { return Options { limits: None, reset: None } }
+
+fn waiting(limits: view Option<ratelimit.Limiter>, username: view String) -> Int {
+  match limits {
+    Some(limit) => { return limit.wait_ms(username.to_lower()) }
+    None => { return 0 }
+  }
+}
+
+fn count(limits: view Option<ratelimit.Limiter>, username: view String) {
+  match limits {
+    Some(limit) => { limit.hit(username.to_lower()) }
+    None => {}
+  }
+}
+
+fn forget(limits: view Option<ratelimit.Limiter>, username: view String) {
+  match limits {
+    Some(limit) => { limit.forget(username.to_lower()) }
+    None => {}
+  }
+}
+
+fn slow_down(page: server.Response, wait_ms: Int) -> server.Response {
+  var answer = move page
+  server.add_header(answer, "Retry-After", "{(wait_ms + 999) / 1000}")
+  return move answer
+}
+
+// a page with one form, with the CSRF token and the cookie it needs
+fn form_page(sessions: view auth.Auth, request: view server.Request, status: Int, title: view String, message: view String, action: view String, inputs: view String) -> server.Response {
+  var cookies = server.empty(200)
+  let token = match sessions.csrf(request, cookies) {
+    Some(value) => { move value }
+    None => { return server.text(503, "too many sessions") }
+  }
+  var body = String.from("<!doctype html><meta charset=utf-8><title>{template.escape(title)}</title><h1>{template.escape(title)}</h1>")
+  if !message.is_empty() { body.push_str("<p>{template.escape(message)}</p>") }
+  if !action.is_empty() {
+    body.push_str("<form method=\"post\" action=\"{template.escape(action)}\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">")
+    body.push_str(inputs)
+    body.push_str("</form>")
+  }
+  var answer = server.response(status, "text/html; charset=utf-8", body)
+  for i in 0..cookies.headers.len() {
+    server.add_header(answer, cookies.headers.at(i).0, cookies.headers.at(i).1)
+  }
+  return move answer
+}
+
+// "<id>-<expiry>-<signature>": the password hash is signed too, so a used or outdated link stops working
+fn reset_token(sessions: view auth.Auth, row: view db.Row, expiry: Int) -> String {
+  let signed = sessions.signature("password-reset|{row.id}|{expiry}|{row.text("password")}")
+  return "{row.id}-{expiry}-{signed}"
+}
+
+fn reset_user(database: view db.Database, sessions: view auth.Auth, token: view String) -> Option<db.Row> {
+  let parts = token.split("-")
+  if parts.len() != 3 { return None }
+  var id = 0
+  var expiry = 0
+  let first = String.from(parts.at(0))
+  let second = String.from(parts.at(1))
+  if !first.parse_int(id) || !second.parse_int(expiry) { return None }
+  if expiry < time.unix_secs() { return None }
+  let row = database.get("users", id)?
+  if !crypto.constant_time_eq(reset_token(sessions, row, expiry), token) { return None }
+  return Some(move row)
+}
+
+fn send_link(database: view db.Database, sessions: view auth.Auth, service: view Reset, address: view String) {
+  let wanted = address.trim().to_lower()
+  if wanted.is_empty() || !service.asked.allow(wanted) { return }
+  let users = database.all("users")
+  for i in 0..users.len() {
+    let row = users.at(i)
+    let held = row.text("email")
+    if !held.to_lower().eq(wanted) { continue }
+    let token = reset_token(sessions, row, time.unix_secs() + service.minutes * 60)
+    var text = String.from("Someone asked to reset the password of {row.text("username")}.\n\n")
+    text.push_str("Choose a new one here, within {service.minutes} minutes:\n{service.base}/accounts/reset/{token}/\n\n")
+    text.push_str("If it was not you, ignore this message.\n")
+    match service.mailer.send(mail.message(service.from, held, "Reset your password", text)) {
+      Ok(_) => {}
+      Err(problem) => { print("password reset: could not send mail: {problem}") }
+    }
+  }
+}
+
+fn reset_pages(database: view db.Database, sessions: view auth.Auth, request: view server.Request, service: view Reset, limits: view Option<ratelimit.Limiter>) -> server.Response {
+  let reading = request.method.eq("GET") || request.method.eq("HEAD")
+  if !reading && !request.method.eq("POST") { return server.text(405, "method not allowed") }
+  var sent = List<(String, String)>.new()
+  if !reading {
+    match forms.secure(request, sessions) {
+      Ok(value) => { sent = value.fields.clone() }
+      Err(answer) => { return move answer }
+    }
+  }
+  if request.raw_path.eq("/accounts/reset/") {
+    let inputs = "<p><label>E-mail address <input name=\"email\" type=\"email\" autocomplete=\"email\" required></label></p><button>Send the link</button>"
+    if reading { return form_page(sessions, request, 200, "Reset password", "", request.raw_path, inputs) }
+    send_link(database, sessions, service, forms.value(sent, "email"))
+    // the same answer whether or not there is such an account
+    return form_page(sessions, request, 200, "Reset password", "If an account uses that address, a link was sent to it.", "", "")
+  }
+  let token = request.raw_path.slice(16, request.raw_path.len() - 1)
+  var row = match reset_user(database, sessions, token) {
+    Some(found) => { move found }
+    None => { return form_page(sessions, request, 400, "Reset password", "This link is no longer valid.", "", "") }
+  }
+  var inputs = String.from("<p><label>New password <input name=\"password\" type=\"password\" autocomplete=\"new-password\" required></label></p>")
+  inputs.push_str("<p><label>New password again <input name=\"again\" type=\"password\" autocomplete=\"new-password\" required></label></p><button>Change</button>")
+  if reading { return form_page(sessions, request, 200, "Choose a new password", "", request.raw_path, inputs) }
+  let fresh = forms.value(sent, "password")
+  var problem = String.new()
+  if !fresh.eq(forms.value(sent, "again")) { problem = String.from("The new passwords differ.") }
+  if fresh.len() < 8 { problem = String.from("A password needs at least 8 characters.") }
+  if !problem.is_empty() { return form_page(sessions, request, 422, "Choose a new password", problem, request.raw_path, inputs) }
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("password"), move fresh))
+  match database.update("users", row.id, pairs) {
+    Ok(_) => {}
+    Err(errors) => { return form_page(sessions, request, 422, "Choose a new password", validation.display(errors), request.raw_path, inputs) }
+  }
+  forget(limits, row.text("username"))
+  return form_page(sessions, request, 200, "Reset password", "Your password was changed. You can sign in with it.", "", "")
+}
+
 /// /accounts/login/, /accounts/logout/ and /accounts/password/. `home` is where a sign-in without `next` ends.
 pub fn handle(database: view db.Database, granted: view Roles, sessions: view auth.Auth, request: view server.Request, home: view String) -> server.Response {
+  return handle_with(database, granted, sessions, request, home, options())
+}
+
+/// `handle`, with a limit on failed passwords and with /accounts/reset/, as `options` has them.
+pub fn handle_with(database: view db.Database, granted: view Roles, sessions: view auth.Auth, request: view server.Request, home: view String, options: view Options) -> server.Response {
+  if request.raw_path.starts_with("/accounts/reset/") && request.raw_path.ends_with("/") {
+    match options.reset {
+      Some(service) => { return reset_pages(database, sessions, request, service, options.limits) }
+      None => { return server.text(404, "no such route") }
+    }
+  }
   if request.raw_path.eq("/accounts/login/") {
     if request.method.eq("GET") || request.method.eq("HEAD") {
       let wanted = server.query_param(request, "next").unwrap_or(String.new())
@@ -221,13 +441,19 @@ pub fn handle(database: view db.Database, granted: view Roles, sessions: view au
     }
     let target = safe_next(forms.value(sent.fields, "next"), home)
     let username = forms.value(sent.fields, "username")
+    let wait = waiting(options.limits, username)
+    if wait > 0 { return slow_down(login_page(sessions, request, 429, target, "Too many attempts. Try again later."), wait) }
     match authenticate(database, granted, username, forms.value(sent.fields, "password")) {
       Some(user) => {
+        forget(options.limits, username)
         var answer = see_other(target)
         if !sign_in(database, sessions, request, answer, user) { return server.text(503, "could not start a session") }
         return move answer
       }
-      None => { return login_page(sessions, request, 401, target, "Wrong username or password.") }
+      None => {
+        count(options.limits, username)
+        return login_page(sessions, request, 401, target, "Wrong username or password.")
+      }
     }
   }
   if request.raw_path.eq("/accounts/logout/") {
@@ -240,6 +466,6 @@ pub fn handle(database: view db.Database, granted: view Roles, sessions: view au
     sessions.sign_out(request, answer)
     return move answer
   }
-  if request.raw_path.eq("/accounts/password/") { return change_password(database, granted, sessions, request) }
+  if request.raw_path.eq("/accounts/password/") { return change_password(database, granted, sessions, request, options.limits) }
   return server.text(404, "no such route")
 }

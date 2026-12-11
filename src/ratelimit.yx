@@ -1,0 +1,85 @@
+// Counting attempts per key in a sliding stretch of time, to slow down password guessing. It lives in the
+// memory of one process.
+import std.time
+
+struct Count { times: List<Int> }
+
+derive Clone for Count
+
+pub struct Limiter { counts: Shared<Locked<Map<String, Count>>>, most: Int, window_ms: Int, keys: Int }
+
+/// At most `most` attempts per key every `window_ms` milliseconds. Up to 10000 keys are remembered.
+pub fn limiter(most: Int, window_ms: Int) -> Limiter {
+  return Limiter { counts: Shared.new(Locked.new(Map<String, Count>.new())), most: most, window_ms: window_ms, keys: 10000 }
+}
+
+fn now_ms() -> Int { return time.monotonic_ns() / 1000000 }
+
+fn recent(times: view List<Int>, since: Int) -> List<Int> {
+  var out = List<Int>.new()
+  for i in 0..times.len() {
+    if times.at(i) > since { out.push(times.at(i)) }
+  }
+  return move out
+}
+
+// milliseconds until `key` may try again, 0 when it may now
+fn waiting(counts: mut Map<String, Count>, key: view String, most: Int, window: Int, now: Int) -> Int {
+  let at = counts.find(key)
+  if at < 0 { return 0 }
+  let live = recent(counts.vals.at(at).times, now - window)
+  if live.len() < most { return 0 }
+  return live.at(live.len() - most) + window - now
+}
+
+fn record(counts: mut Map<String, Count>, key: view String, most: Int, window: Int, keys: Int, now: Int) {
+  let at = counts.find(key)
+  var times = List<Int>.new()
+  if at >= 0 { times = recent(counts.vals.at(at).times, now - window) }
+  times.push(now)
+  // only the last `most` matter
+  while times.len() > most { let _ = times.remove(0) }
+  if at < 0 && counts.len() >= keys {
+    let oldest = counts.keys.at(0).clone()
+    let _ = counts.remove(oldest)
+  }
+  counts.insert(key.clone(), Count { times: move times })
+}
+
+impl Limiter {
+  fn handle(view self) -> Limiter {
+    return Limiter { counts: self.counts.clone(), most: self.most, window_ms: self.window_ms, keys: self.keys }
+  }
+
+  /// How long `key` has to wait, in milliseconds; 0 when it may try.
+  fn wait_ms(view self, key: view String) -> Int {
+    let now = now_ms()
+    return self.counts.get().with(|counts| waiting(counts, key, self.most, self.window_ms, now))
+  }
+
+  /// Count one attempt of `key`.
+  fn hit(view self, key: view String) {
+    let now = now_ms()
+    self.counts.get().with(|counts| {
+      record(counts, key, self.most, self.window_ms, self.keys, now)
+      return 0
+    })
+  }
+
+  /// Count an attempt unless `key` is already at the limit, in one step. False when it was refused.
+  fn allow(view self, key: view String) -> Bool {
+    let now = now_ms()
+    return self.counts.get().with(|counts| {
+      if waiting(counts, key, self.most, self.window_ms, now) > 0 { return false }
+      record(counts, key, self.most, self.window_ms, self.keys, now)
+      return true
+    })
+  }
+
+  fn forget(view self, key: view String) {
+    self.counts.get().with(|counts| {
+      let _ = counts.remove(key)
+      return 0
+    })
+  }
+}
