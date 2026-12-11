@@ -1,0 +1,105 @@
+import db
+import std.fs
+import std.validation
+
+fn plan() -> List<db.Migration> {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("owner").distinct())
+  fields.push(db.integer("balance"))
+  fields.push(db.text("branch").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("account"), move fields))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("bank_0001", move ops))
+  return move out
+}
+
+fn account(database: view db.Database, owner: view String, balance: Int, branch: view String) {
+  var pairs = List < (String, String) >.new()
+  pairs.push((String.from("owner"), owner.clone()))
+  pairs.push((String.from("balance"), "{balance}"))
+  pairs.push((String.from("branch"), branch.clone()))
+  assert(database.insert("account", pairs).is_ok())
+}
+
+fn add(database: view db.Database, id: Int, amount: Int) -> Result<Bool, String> {
+  let row = match database.get("account", id) {
+    Some(found) => { move found }
+    None => { return Err("no such account") }
+  }
+  let balance = row.int("balance") + amount
+  if balance < 0 { return Err("not enough money") }
+  var pairs = List < (String, String) >.new()
+  pairs.push((String.from("balance"), "{balance}"))
+  match database.update("account", id, pairs) {
+    Ok(_) => { return Ok(true) }
+    Err(errors) => { return Err(validation.display(errors)) }
+  }
+}
+
+fn bank(path: view String) -> db.Database {
+  var database = db.test_database()
+  if !path.is_empty() { database = db.open(path).unwrap() }
+  assert(database.migrate(plan()).is_ok())
+  account(database, "ann", 100, "north")
+  account(database, "bob", 50, "south")
+  account(database, "cat", 10, "north")
+  return move database
+}
+
+fn balance(database: view db.Database, id: Int) -> Int {
+  let row = database.get("account", id).unwrap()
+  return row.int("balance")
+}
+
+test "a failed transaction leaves nothing behind" {
+  let database = bank("")
+  // the deposit happens first and is undone with the refused withdrawal
+  let moved = database.atomic(|tx| {
+    let _ = add(tx, 2, 200)?
+    return add(tx, 1, -200)
+  })
+  match moved {
+    Ok(_) => { assert(false) }
+    Err(why) => { assert(why.eq("not enough money")) }
+  }
+  assert_eq(balance(database, 1), 100)
+  assert_eq(balance(database, 2), 50)
+}
+
+test "a committed transaction is whole and survives reopening" {
+  let path = "transactions-test.json"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.log")
+  let database = bank(path)
+  let moved = database.atomic(|tx| {
+    let _ = add(tx, 1, -30)?
+    return add(tx, 2, 30)
+  })
+  assert(moved.is_ok())
+  let again = db.open(path).unwrap()
+  assert_eq(balance(again, 1), 70)
+  assert_eq(balance(again, 2), 80)
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.log")
+}
+
+test "aggregates over a query" {
+  let database = bank("")
+  let all = database.query("account")
+  assert_eq(all.sum("balance").unwrap(), 160)
+  assert_eq(all.min("balance").unwrap().unwrap(), 10)
+  assert_eq(all.max("balance").unwrap().unwrap(), 100)
+  let mean = all.filter("branch", "north").average("balance").unwrap().unwrap()
+  assert(mean == 55.0)
+  assert(all.filter("owner", "zed").max("balance").unwrap().is_none())
+  let counts = all.group_count("branch").unwrap()
+  assert_eq(counts.len(), 2)
+  assert(counts.at(0).0.eq("north"))
+  assert_eq(counts.at(0).1, 2)
+  let sums = all.group_sum("branch", "balance").unwrap()
+  assert_eq(sums.at(0).1, 110)
+  assert_eq(sums.at(1).1, 50)
+  assert(all.sum("owner").is_err())
+  assert(all.sum("missing").is_err())
+}

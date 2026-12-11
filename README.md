@@ -64,8 +64,9 @@ app.install(database.handle(), accounts.roles(), admin)
   `derive FromForm`. Errors are `std.validation` errors, one per field.
 - **Storage** is a JSON snapshot plus an append log (or memory). A row change appends one line; the log is
   folded into the snapshot when it has 1000 lines and no fewer than the rows (`compact_after`, `compact`).
-  Reads copy rows and everything is held in memory, there are no transactions and no `fsync`: it suits small
-  sites in one server process.
+  Reads copy rows and everything is held in memory: it suits small sites in one server process. Snapshots are
+  synced before they replace the old file; a single row appended to the log is not, so a power cut can lose the
+  last writes.
 - **Accounts** (`yurt.accounts`): PBKDF2 password hashes, `create_user`, `/accounts/login/` and
   `/accounts/logout/`, and roles (`roles.define("editor", permissions)`). The role `superuser` has every
   permission. Permissions are read from the database on every request.
@@ -139,6 +140,22 @@ many-to-many relation by its name, and a reference back by the other model's nam
 relation is declared with `db.Op.CreateRelation(owner, name, target)` in a migration and used with
 `database.link`, `unlink` and `related`.
 
+`sum`, `min`, `max` and `average` work on a numeric column (empty values are left out), and
+`group_count("status")` or `group_sum("status", "total")` give one number per value.
+
+## Transactions
+
+```yerux
+let moved = database.atomic(|tx| {
+  let _ = withdraw(tx, from, amount)?
+  return deposit(tx, to, amount)
+})
+```
+
+`work` gets a private copy of the database. `Ok` publishes all its changes with one synced snapshot; `Err`
+discards them. Other writers wait meanwhile, so write only through `tx`. A commit rewrites the whole
+snapshot.
+
 ## Form classes and messages
 
 A type implementing `forms.Form` declares `fields` (the same `db` fields as models) and `clean` for rules that
@@ -177,7 +194,7 @@ The [shop](examples/shop/README.md) example uses all of these.
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters, function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, sum, unique fields, hooks, append-log storage | one-to-one, cascade options, annotations and grouping, `F` expressions, indexes, transactions, other backends, `makemigrations`, many-to-many in the admin |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, unique fields, hooks, transactions, append-log storage | one-to-one, cascade options, annotations, `F` expressions, indexes, savepoints, other backends, `makemigrations`, many-to-many in the admin |
 | Forms | form classes, field controls, errors, CSRF, forms from models, uploads | custom widgets, reusable validators, formsets, file model fields |
 | Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
 | Auth | users, roles, permissions, login and logout | groups, password change and reset, password validators |

@@ -680,10 +680,21 @@ fn decode(source: view String) -> Result<State, String> {
   return Ok(move state)
 }
 
+// the snapshot is on disk before it replaces the old one, and only its owner may read it (it holds hashes)
 fn store(path: view String, state: view State) -> Result<Bool, String> {
   if path.is_empty() { return Ok(true) }
   let temp = "{path}.tmp"
-  let _ = fs.write(temp, encode(state)).map_err(|problem| problem.message.clone())?
+  var options = fs.options()
+  options.read = false
+  options.write = true
+  options.create = true
+  options.truncate = true
+  options.mode = 384
+  var file = fs.open_with(temp, options).map_err(|problem| problem.message.clone())?
+  let record = encode(state)
+  let _ = file.write_str(record).map_err(|problem| problem.message.clone())?
+  let _ = file.sync().map_err(|problem| problem.message.clone())?
+  let _ = fs.close(move file).map_err(|problem| problem.message.clone())?
   let _ = fs.rename(temp, path).map_err(|problem| problem.message.clone())?
   return Ok(true)
 }
@@ -921,6 +932,47 @@ impl Database {
     }
     let _ = publish(self.core, next)?
     return Ok(total)
+  }
+
+  /// A transaction. `work` reads and writes through the handle it is given, a private copy of the database:
+  /// `Ok` publishes every change at once, with one synced snapshot, and `Err` throws all of them away. Other
+  /// writers wait (and give up as busy after 5 seconds) and readers keep seeing the old data meanwhile, so
+  /// `work` must not write through the outer handle. Hooks run inside it, even if it is then rolled back.
+  fn atomic(view self, work: view fn(view Database) -> Result<Bool, String>) -> Result<Bool, String> {
+    if !enter(self.core) { return Err("the database is busy") }
+    defer leave(self.core)
+    let before = snapshot(self.core)
+    let draft = core(move before, "", self.core.get().rounds)
+    let hooks = self.core.get().hooks.with(|all| {
+      var copies = List<Hook>.new()
+      for i in 0..all.len() {
+        copies.push(Hook { signal: all.at(i).signal, model: all.at(i).model.clone(), run: all.at(i).run.clone() })
+      }
+      return move copies
+    })
+    draft.core.get().hooks.with(|all| {
+      for i in 0..hooks.len() {
+        all.push(Hook { signal: hooks.at(i).signal, model: hooks.at(i).model.clone(), run: hooks.at(i).run.clone() })
+      }
+      return 0
+    })
+    let _ = work(draft)?
+    var next = snapshot(draft.core)
+    return publish(self.core, next)
+  }
+
+  /// The many-to-many relations, as (owner, name, target).
+  fn relations(view self) -> List<(String, String, String)> {
+    return self.core.get().state.with(|state| {
+      var out = List<(String, String, String)>.new()
+      for i in 0..state.models.len() {
+        let model = state.models.at(i)
+        if !model.junction { continue }
+        let owner = model.fields.at(0).target.clone()
+        out.push((owner.clone(), model.name.slice(owner.len() + 1, model.name.len()), model.fields.at(1).target.clone()))
+      }
+      return move out
+    })
   }
 
   /// Names of the applied migrations, oldest first.
@@ -1382,11 +1434,97 @@ impl Query {
   }
 
   fn sum(view self, field_name: view String) -> Result<Int, String> {
-    let rows = self.all()?
+    let numbers = self.numbers(field_name)?
     var total = 0
-    for i in 0..rows.len() { total = total + rows.at(i).int(field_name) }
+    for i in 0..numbers.len() { total = total + numbers.at(i) }
     return Ok(total)
   }
+
+  // the integers of a column; empty values are left out, as SQL leaves out NULL
+  fn numbers(view self, field_name: view String) -> Result<List<Int>, String> {
+    let texts = self.column(field_name)?
+    var out = List<Int>.new()
+    for i in 0..texts.len() {
+      if texts.at(i).is_empty() { continue }
+      var number = 0
+      if !texts.at(i).parse_int(number) { return Err("{self.model}: '{field_name}' is not a number") }
+      out.push(number)
+    }
+    return Ok(move out)
+  }
+
+  // like `values`, refusing a name the rows do not have
+  fn column(view self, field_name: view String) -> Result<List<String>, String> {
+    let rows = self.all()?
+    var out = List<String>.new()
+    for i in 0..rows.len() {
+      if field_name.eq("id") { out.push("{rows.at(i).id}") } else {
+        if !rows.at(i).names.contains(field_name) { return Err("{self.model}: the rows have no '{field_name}'") }
+        out.push(rows.at(i).text(field_name))
+      }
+    }
+    return Ok(move out)
+  }
+
+  /// The smallest value; None when no row has one.
+  fn min(view self, field_name: view String) -> Result<Option<Int>, String> {
+    let numbers = self.numbers(field_name)?
+    if numbers.is_empty() { return Ok(None) }
+    var found = numbers.at(0)
+    for i in 1..numbers.len() { if numbers.at(i) < found { found = numbers.at(i) } }
+    return Ok(Some(found))
+  }
+
+  /// The largest value; None when no row has one.
+  fn max(view self, field_name: view String) -> Result<Option<Int>, String> {
+    let numbers = self.numbers(field_name)?
+    if numbers.is_empty() { return Ok(None) }
+    var found = numbers.at(0)
+    for i in 1..numbers.len() { if numbers.at(i) > found { found = numbers.at(i) } }
+    return Ok(Some(found))
+  }
+
+  /// The mean; None when no row has a value.
+  fn average(view self, field_name: view String) -> Result<Option<Float>, String> {
+    let numbers = self.numbers(field_name)?
+    if numbers.is_empty() { return Ok(None) }
+    var total = 0.0
+    for i in 0..numbers.len() { total = total + numbers.at(i).to_float() }
+    return Ok(Some(total / numbers.len().to_float()))
+  }
+
+  /// How many rows have each value of `group`, in the order the values appear (order the query to choose it).
+  /// A reference to follow is brought with `select_related` and named `reference__field`.
+  fn group_count(view self, group: view String) -> Result<List<(String, Int)>, String> {
+    let keys = self.column(group)?
+    var out = List<(String, Int)>.new()
+    for i in 0..keys.len() { add_to(out, keys.at(i), 1) }
+    return Ok(move out)
+  }
+
+  /// The sum of `field_name` for each value of `group`.
+  fn group_sum(view self, group: view String, field_name: view String) -> Result<List<(String, Int)>, String> {
+    let keys = self.column(group)?
+    let values = self.column(field_name)?
+    var out = List<(String, Int)>.new()
+    for i in 0..keys.len() {
+      var number = 0
+      if !values.at(i).is_empty() && !values.at(i).parse_int(number) { return Err("{self.model}: '{field_name}' is not a number") }
+      add_to(out, keys.at(i), number)
+    }
+    return Ok(move out)
+  }
+}
+
+fn add_to(groups: mut List<(String, Int)>, key: view String, amount: Int) {
+  for i in 0..groups.len() {
+    if groups.at(i).0.eq(key) {
+      let total = groups.at(i).1 + amount
+      groups.set(i, (key.clone(), total))
+      return
+    }
+  }
+  groups.push((key.clone(), amount))
 }
 
 // The values `path` reaches from a row: one for a field or a chain of references, any number through a

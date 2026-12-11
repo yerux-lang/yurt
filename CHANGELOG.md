@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+- `database.atomic`: transactions that publish every change at once or none.
+- Queries: `min`, `max`, `average`, `group_count` and `group_sum`; `sum` now refuses a column that is not there
+  or not numeric.
+- Snapshots are synced to disk before they replace the old one and are readable by their owner only.
+
 ## 0.4.0
 
 - Queries: `database.query(model)` with `filter`, `exclude`, `filter_any`, `order_by`, `limit`, `offset` and
