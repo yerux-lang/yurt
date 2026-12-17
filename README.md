@@ -6,7 +6,7 @@ A small Django-style web toolkit over `std.http.server`: models with versioned m
 
 ## Install and take the tour
 
-Install Yerux 2.1.2 or newer. Add the pinned release to your manifest and run `yerux lock`.
+Install Yerux 3.0.0 or newer. Add the pinned release to your manifest and run `yerux lock`.
 
 ```toml
 [dependencies]
