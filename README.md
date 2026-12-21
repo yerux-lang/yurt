@@ -165,7 +165,7 @@ Without `POLLS_DATABASE`, changes live in memory. Stop the server before running
 on the same file.
 
 The [optional SQLite entry point](examples/polls/README.md#sqlite-on-linux) stores Polls snapshots
-using Linux system SQLite through the C backend. The library itself uses only the standard library.
+using Linux system SQLite through the foreign function interface. The library itself uses only the standard library.
 Relationships, multi-table transactions and a persistent account database are outside the example.
 Run `bash check.sh` to test the library and all examples, including SQLite.
 
