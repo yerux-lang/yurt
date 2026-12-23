@@ -2,10 +2,10 @@ import yurt
 import template_engine as template
 import std.http.server
 
-pub struct Client<S> { inner: server.TestClient<yurt.App<S>>, cookie: String, token: String }
+pub struct Client<S> { inner: server.TestClient<yurt.App<S>>, cookie: String, token: String, headers: List<(String, String)> }
 
 pub fn client<S>(site: yurt.App<S>) -> Client<S> {
-  return Client<S> { inner: server.test_client(move site), cookie: String.new(), token: String.new() }
+  return Client<S> { inner: server.test_client(move site), cookie: String.new(), token: String.new(), headers: List<(String, String)>.new() }
 }
 
 pub fn header(answer: view server.Response, name: view String) -> Option<String> {
@@ -19,6 +19,17 @@ impl < S > Client<S> {
   /// Send `Authorization: Token <token>` from now on, "" to stop.
   fn authorize(mut self, token: view String) { self.token = token.clone() }
 
+  /// Send this header with every request from now on (a second call with the same name replaces it); "" as the value
+  /// stops sending it. `Host` replaces the default "localhost"; `Cookie`, `Authorization` and `Content-Length` are the client's own.
+  fn set_header(mut self, name: view String, value: view String) {
+    var kept = List<(String, String)>.new()
+    for i in 0..self.headers.len() {
+      if !self.headers.at(i).0.to_lower().eq(name.to_lower()) { kept.push(self.headers.at(i).clone()) }
+    }
+    if !value.is_empty() { kept.push((name.clone(), value.clone())) }
+    self.headers = move kept
+  }
+
   /// The session cookie the client holds, as "name=value".
   fn held_cookie(view self) -> String { return self.cookie.clone() }
 
@@ -28,9 +39,19 @@ impl < S > Client<S> {
   /// Send one request through the same parser and handler as the socket server.
   /// The client retains the session cookie between calls.
   fn send(mut self, method: view String, target: view String, content_type: view String, body: view String) -> Result<server.Response, String> {
-    var raw = String.from("{method} {target} HTTP/1.1\r\nHost: localhost\r\n")
+    var host = String.from("localhost")
+    for i in 0..self.headers.len() {
+      if self.headers.at(i).0.to_lower().eq("host") { host = self.headers.at(i).1.clone() }
+    }
+    var raw = String.from("{method} {target} HTTP/1.1\r\nHost: {host}\r\n")
     if !self.cookie.is_empty() { raw.push_str("Cookie: {self.cookie}\r\n") }
     if !self.token.is_empty() { raw.push_str("Authorization: Token {self.token}\r\n") }
+    for i in 0..self.headers.len() {
+      let name = self.headers.at(i).0.to_lower()
+      if name.eq("host") || name.eq("cookie") || name.eq("authorization") || name.eq("content-length") { continue }
+      if self.headers.at(i).0.contains("\r") || self.headers.at(i).0.contains("\n") || self.headers.at(i).1.contains("\r") || self.headers.at(i).1.contains("\n") { continue }
+      raw.push_str("{self.headers.at(i).0}: {self.headers.at(i).1}\r\n")
+    }
     if !content_type.is_empty() { raw.push_str("Content-Type: {content_type}\r\n") }
     raw.push_str("Content-Length: {body.len()}\r\n\r\n")
     raw.push_str(body)

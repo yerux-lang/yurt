@@ -318,11 +318,180 @@ fn evaluate(env: view Scope, e: view String) -> Result<json.Value, String> {
     let inner = evaluate(env, trimmed(e, 4, e.len()))?
     return Ok(json.Value.Bool(!truthy(inner)))
   }
+  let bar = outside(e, "|")
+  if bar >= 0 {
+    var value = evaluate(env, trimmed(e, 0, bar))?
+    var rest = trimmed(e, bar + 1, e.len())
+    while !rest.is_empty() {
+      var cut = outside(rest, "|")
+      var more = true
+      if cut < 0 {
+        cut = rest.len()
+        more = false
+      }
+      let step = trimmed(rest, 0, cut)
+      value = filtered(env, value, step)?
+      if more { rest = trimmed(rest, cut + 1, rest.len()) } else { rest = String.new() }
+    }
+    return Ok(move value)
+  }
   if e.starts_with("url_for(") && e.ends_with(")") { return link(env, trimmed(e, 8, e.len() - 1)) }
   if e.len() >= 2 && (e.byte(0) == 34 || e.byte(0) == 39) { return Ok(string_value(unquote(e))) }
   var number = 0
   if e.parse_int(number) { return Ok(json.Value.Int(number)) }
   return Ok(path(env, e))
+}
+
+// UTF-8 code points of `text`
+fn letters(text: view String) -> Int {
+  var count = 0
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b < 128 || b >= 192 { count = count + 1 }
+  }
+  return count
+}
+
+// the first `most` code points of `text`
+fn first_letters(text: view String, most: Int) -> String {
+  var seen = 0
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b < 128 || b >= 192 {
+      if seen == most { return String.from(text.slice(0, i)) }
+      seen = seen + 1
+    }
+  }
+  return String.from(text)
+}
+
+// `title` capitalizes every word, `capitalize` only the first letter; the rest is lower case
+fn capitalized(text: view String, every: Bool) -> String {
+  var out = String.new()
+  var start = true
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    // a letter outside ASCII is kept as it is
+    if b >= 128 {
+      var size = 2
+      if b >= 240 { size = 4 } else if b >= 224 { size = 3 }
+      if i + size > text.len() { size = text.len() - i }
+      out.push_str(text.slice(i, i + size))
+      start = false
+      i = i + size
+      continue
+    }
+    let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    let piece = String.from(text.slice(i, i + 1))
+    if letter && start {
+      out.push_str(piece.to_upper())
+      start = false
+    } else {
+      out.push_str(piece.to_lower())
+      // a word ends at anything that is neither a letter, a digit nor an apostrophe
+      if every && !letter && !(b >= 48 && b <= 57) && b != 39 { start = true }
+    }
+    i = i + 1
+  }
+  return out
+}
+
+// `name` or `name:argument` applied to `value`: upper, lower, capitalize, title, trim, length, default, truncate,
+// join, first, last, urlencode, yesno, pluralize, add and safe (which `emit` reads)
+fn filtered(env: view Scope, value: view json.Value, step: view String) -> Result<json.Value, String> {
+  var name = String.from(step)
+  var argument = json.Value.Null
+  var given = false
+  let colon = outside(step, ":")
+  if colon >= 0 {
+    name = trimmed(step, 0, colon)
+    argument = evaluate(env, trimmed(step, colon + 1, step.len()))?
+    given = true
+  }
+  let text = shown(value)
+  if name.eq("safe") || name.eq("escape") { return Ok(value.clone()) }
+  if name.eq("upper") { return Ok(string_value(text.to_upper())) }
+  if name.eq("lower") { return Ok(string_value(text.to_lower())) }
+  if name.eq("capitalize") { return Ok(string_value(capitalized(text, false))) }
+  if name.eq("title") { return Ok(string_value(capitalized(text, true))) }
+  if name.eq("trim") { return Ok(string_value(String.from(text.trim()))) }
+  if name.eq("urlencode") { return Ok(string_value(quote(text))) }
+  if name.eq("length") {
+    match value {
+      Arr(items) => { return Ok(json.Value.Int(items.len())) }
+      Obj(members) => { return Ok(json.Value.Int(members.len())) }
+      _ => { return Ok(json.Value.Int(letters(text))) }
+    }
+  }
+  if name.eq("default") {
+    if !given { return Err("the default filter takes a value: default:'none'") }
+    if truthy(value) { return Ok(value.clone()) }
+    return Ok(move argument)
+  }
+  if name.eq("truncate") {
+    var most = 0
+    if !given || !shown(argument).parse_int(most) || most < 0 { return Err("the truncate filter takes a length: truncate:20") }
+    if letters(text) <= most { return Ok(string_value(text)) }
+    var cut = most - 3
+    if cut < 0 { cut = 0 }
+    return Ok(string_value("{first_letters(text, cut)}..."))
+  }
+  if name.eq("join") {
+    var glue = String.new()
+    if given { glue = shown(argument) }
+    match value {
+      Arr(items) => {
+        var out = String.new()
+        for i in 0..items.len() {
+          if i > 0 { out.push_str(glue) }
+          out.push_str(shown(items.at(i)))
+        }
+        return Ok(string_value(out))
+      }
+      _ => { return Ok(string_value(text)) }
+    }
+  }
+  if name.eq("first") || name.eq("last") {
+    match value {
+      Arr(items) => {
+        if items.is_empty() { return Ok(json.Value.Null) }
+        if name.eq("first") { return Ok(items.at(0).clone()) }
+        return Ok(items.at(items.len() - 1).clone())
+      }
+      _ => {
+        if text.is_empty() { return Ok(string_value("")) }
+        if name.eq("first") { return Ok(string_value(first_letters(text, 1))) }
+        return Ok(string_value(String.from(text.slice(text.len() - 1, text.len()))))
+      }
+    }
+  }
+  if name.eq("yesno") {
+    var words = String.from("yes,no")
+    if given { words = shown(argument) }
+    let parts = words.split(",")
+    if parts.len() < 2 { return Err("the yesno filter takes two words: yesno:'on,off'") }
+    if truthy(value) { return Ok(string_value(parts.at(0))) }
+    return Ok(string_value(parts.at(1)))
+  }
+  if name.eq("pluralize") {
+    var ending = String.from("s")
+    if given { ending = shown(argument) }
+    var count = 0
+    match value {
+      Arr(items) => { count = items.len() }
+      _ => { if !text.parse_int(count) { count = 0 } }
+    }
+    if count == 1 { return Ok(string_value("")) }
+    return Ok(string_value(ending))
+  }
+  if name.eq("add") {
+    var left = 0
+    var right = 0
+    if !text.parse_int(left) || !given || !shown(argument).parse_int(right) { return Err("the add filter takes whole numbers") }
+    return Ok(json.Value.Int(left + right))
+  }
+  return Err("unknown filter: {name}")
 }
 
 // the arguments of url_for: the endpoint, then name=expression

@@ -20,6 +20,19 @@ pub enum Rule {
   OneOf(List<String>),
   /// the whole value matches this expression of `std.regex`; the text is the message when it does not
   Pattern(String, String),
+  /// the value is an integer that is a multiple of this (`StepValueValidator`)
+  MultipleOf(Int),
+  /// a UUID in the 8-4-4-4-12 form
+  Uuid,
+  /// an IPv4 address such as 192.0.2.1
+  Ipv4,
+  /// a number with an optional sign and at most this many digits after the point; the text is not a float, so
+  /// "0.1" stays exact (`DecimalValidator`)
+  Decimal(Int),
+  /// a value that does not contain this text, case apart (`ProhibitNullCharactersValidator` is `Printable`)
+  Without(String),
+  /// the value has no NUL and no other control character but tab
+  Printable,
 }
 
 fn only(value: view String, extra: view [Int], letters: Bool) -> Bool {
@@ -44,6 +57,45 @@ fn characters(value: view String) -> Int {
     if b < 128 || b >= 192 { count = count + 1 }
   }
   return count
+}
+
+fn uuid_text(value: view String) -> Bool {
+  if value.len() != 36 { return false }
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if b != 45 { return false }
+    } else if !((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { return false }
+  }
+  return true
+}
+
+fn ipv4_text(value: view String) -> Bool {
+  let parts = value.split(".")
+  if parts.len() != 4 { return false }
+  for i in 0..4 {
+    let part = parts.at(i)
+    // no empty or signed part, no leading zero
+    if part.is_empty() || part.len() > 3 || !only(part, [48], false) { return false }
+    if part.len() > 1 && part.byte(0) == 48 { return false }
+    var n = 0
+    if !part.parse_int(n) || n > 255 { return false }
+  }
+  return true
+}
+
+fn decimal_text(value: view String, places: Int) -> Bool {
+  var start = 0
+  if value.starts_with("-") || value.starts_with("+") { start = 1 }
+  let body = value.slice(start, value.len())
+  let dot = body.find(".")
+  if dot < 0 { return only(body, [48], false) }
+  let whole = body.slice(0, dot)
+  let fraction = body.slice(dot + 1, body.len())
+  if !whole.is_empty() && !only(whole, [48], false) { return false }
+  if whole.is_empty() && fraction.is_empty() { return false }
+  if !fraction.is_empty() && !only(fraction, [48], false) { return false }
+  return fraction.len() <= places
 }
 
 /// What is wrong with `value`, if anything. An empty value passes every rule but `Required`.
@@ -79,6 +131,22 @@ pub fn check(rule: view Rule, value: view String) -> Option<String> {
     Rule.Slug => { if !only(value, [45, 95], true) { return Some(String.from("use letters, digits, - and _")) } }
     Rule.Digits => { if !only(value, [48], false) { return Some(String.from("use digits only")) } }
     Rule.OneOf(allowed) => { if !allowed.contains(value) { return Some(String.from("not one of the choices")) } }
+    Rule.MultipleOf(step) => {
+      if !value.parse_int(number) { return Some(String.from("enter a whole number")) }
+      if step == 0 || number % step != 0 { return Some("must be a multiple of {step}") }
+    }
+    Rule.Uuid => { if !uuid_text(value) { return Some(String.from("enter a valid UUID")) } }
+    Rule.Ipv4 => { if !ipv4_text(value) { return Some(String.from("enter a valid IPv4 address")) } }
+    Rule.Decimal(places) => { if !decimal_text(value, places) { return Some("enter a number with at most {places} decimal places") } }
+    Rule.Without(bad) => {
+      if !bad.is_empty() && value.to_lower().contains(bad.to_lower()) { return Some("must not contain {bad}") }
+    }
+    Rule.Printable => {
+      for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { return Some(String.from("remove the control characters")) }
+      }
+    }
     Rule.Pattern(expression, message) => {
       let whole = "^({expression})$"
       if !regex.is_match(whole, value) { return Some(message.clone()) }

@@ -93,6 +93,61 @@ impl Cache {
     })
   }
 
+  /// `incr` with a negative step.
+  fn decr(view self, key: view String, delta: Int) -> Option<Int> { return self.incr(key, 0 - delta) }
+
+  /// Whether there is a live value under `key`.
+  fn has_key(view self, key: view String) -> Bool { return self.get(key).is_some() }
+
+  /// The live values of `keys` as (key, value) pairs; missing keys are left out.
+  fn get_many(view self, keys: view List<String>) -> List<(String, String)> {
+    let now = now_ms()
+    return self.items.get().with(|items| {
+      var found = List<(String, String)>.new()
+      for i in 0..keys.len() {
+        match live(items, keys.at(i), now) {
+          Some(value) => { found.push((keys.at(i).clone(), move value)) }
+          None => {}
+        }
+      }
+      return move found
+    })
+  }
+
+  /// `set` every pair with the same `ttl_ms`.
+  fn set_many(view self, pairs: view List<(String, String)>, ttl_ms: Int) {
+    let now = now_ms()
+    let limit = self.max_entries
+    self.items.get().with(|items| {
+      for i in 0..pairs.len() { put(items, pairs.at(i).0, pairs.at(i).1, deadline(ttl_ms, now), limit, now) }
+      return 0
+    })
+  }
+
+  /// Remove every key of `keys`; how many were there.
+  fn delete_many(view self, keys: view List<String>) -> Int {
+    return self.items.get().with(|items| {
+      var removed = 0
+      for i in 0..keys.len() {
+        if items.remove(keys.at(i)) { removed = removed + 1 }
+      }
+      return removed
+    })
+  }
+
+  /// Give a live value a new lifetime of `ttl_ms` (0 for none); whether it was there.
+  fn touch(view self, key: view String, ttl_ms: Int) -> Bool {
+    let now = now_ms()
+    return self.items.get().with(|items| {
+      let value = match live(items, key, now) {
+        Some(found) => { move found }
+        None => { return false }
+      }
+      items.insert(key.clone(), Item { value: move value, expires_ms: deadline(ttl_ms, now) })
+      return true
+    })
+  }
+
   fn delete(view self, key: view String) -> Bool { return self.items.get().with(|items| items.remove(key)) }
 
   fn clear(view self) {

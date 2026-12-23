@@ -1,0 +1,173 @@
+import auth
+import cache
+import templates
+import testing
+import validators
+import yurt
+import std.http.server
+import std.hex
+import std.json
+import std.validation
+
+struct Site {}
+
+fn hello(_state: view Site, _services: view yurt.Services, _context: view yurt.Context, _request: view server.Request) -> server.Response {
+  return server.text(200, "hello")
+}
+
+fn site() -> yurt.App<Site> {
+  var routes = yurt.router<Site>()
+  assert(routes.on("GET", "/", "home", |state, services, context, request| hello(state, services, context, request)).is_ok())
+  let sessions = auth.configure("test only; not a deployed session secret", server.session_config()).unwrap()
+  return yurt.app(Site {}, move sessions, templates.registry(), move routes)
+}
+
+fn same(got: view String, want: view String) -> Bool { return got.eq(want) }
+
+fn code(answer: view Result<server.Response, String>) -> Int {
+  match answer {
+    Ok(found) => { return found.status }
+    Err(_) => { return 0 }
+  }
+}
+
+test "only the allowed hosts are served" {
+  var app = site()
+  var hosts = List<String>.new()
+  hosts.push(String.from("example.org"))
+  hosts.push(String.from(".shop.example"))
+  app.allow_hosts(hosts)
+  var browser = testing.client(move app)
+  browser.set_header("Host", "example.org:8080")
+  assert(code(browser.get("/")) == 200)
+  browser.set_header("Host", "EXAMPLE.org")
+  assert(code(browser.get("/")) == 200)
+  browser.set_header("Host", "www.shop.example")
+  assert(code(browser.get("/")) == 200)
+  browser.set_header("Host", "shop.example")
+  assert(code(browser.get("/")) == 200)
+  browser.set_header("Host", "evil.example")
+  assert(code(browser.get("/")) == 400)
+  browser.set_header("Host", "notexample.org")
+  assert(code(browser.get("/")) == 400)
+  browser.set_header("Host", "xshop.example")
+  assert(code(browser.get("/")) == 400)
+}
+
+test "plain HTTP goes to HTTPS on the site's own host" {
+  var app = site()
+  app.redirect_https("example.org", "x-forwarded-proto")
+  var browser = testing.client(move app)
+  let plain = browser.get("/?a=1").unwrap()
+  assert(plain.status == 301)
+  assert(same(testing.header(plain, "Location").unwrap(), "https://example.org/?a=1"))
+  // the Host header cannot choose where the visitor goes
+  browser.set_header("Host", "evil.example")
+  assert(same(testing.header(browser.get("/").unwrap(), "Location").unwrap(), "https://example.org/"))
+  assert(browser.post("/", "x=1").unwrap().status == 308)
+  browser.set_header("X-Forwarded-Proto", "https")
+  assert(code(browser.get("/")) == 200)
+  browser.set_header("X-Forwarded-Proto", "https, http")
+  assert(code(browser.get("/")) == 200)
+  browser.set_header("X-Forwarded-Proto", "http")
+  assert(code(browser.get("/")) == 301)
+}
+
+test "a visitor that has the page gets 304" {
+  var app = site()
+  app.conditional_get()
+  var browser = testing.client(move app)
+  let first = browser.get("/").unwrap()
+  assert(first.status == 200)
+  let tag = testing.header(first, "ETag").unwrap()
+  browser.set_header("If-None-Match", tag)
+  let again = browser.get("/").unwrap()
+  assert(again.status == 304 && again.body.is_empty())
+  browser.set_header("If-None-Match", "W/{tag}, \"other\"")
+  assert(code(browser.get("/")) == 304)
+  browser.set_header("If-None-Match", "\"other\"")
+  assert(code(browser.get("/")) == 200)
+  browser.set_header("If-None-Match", "*")
+  assert(code(browser.get("/")) == 304)
+  // only a safe method is answered with 304
+  assert(code(browser.post("/", "")) != 304)
+}
+
+fn render(source: view String) -> String {
+  var pages = templates.registry()
+  pages.add("t", source)
+  var data = json.record()
+  data.put_str("name", "ada <b>lovelace</b>")
+  data.put_str("empty", "")
+  data.put_int("n", 3)
+  data.put_bool("on", true)
+  var tags = List<json.Value>.new()
+  tags.push(json.Value.Str(String.from("x")))
+  tags.push(json.Value.Str(String.from("<y>")))
+  data.put("tags", json.Value.Arr(move tags))
+  match templates.render(pages, "t", data.value()) {
+    Ok(text) => { return text }
+    Err(problem) => { return "error: {problem}" }
+  }
+}
+
+test "template filters" {
+  assert(same(render("{{{{ name|upper }}}}"), "ADA &lt;B&gt;LOVELACE&lt;/B&gt;"))
+  assert(same(render("{{{{ name|lower|truncate:7 }}}}"), "ada ..."))
+  assert(same(render("{{{{ empty|default:'none' }}}}"), "none"))
+  assert(same(render("{{{{ name|default:'none'|length }}}}"), "19"))
+  assert(same(render("{{{{ tags|length }}}} {{{{ tags|first }}}} {{{{ tags|last }}}}"), "2 x &lt;y&gt;"))
+  assert(same(render("{{{{ tags|join:', ' }}}}"), "x, &lt;y&gt;"))
+  assert(same(render("{{{{ 'hello wORLD'|title }}}}|{{{{ 'hello wORLD'|capitalize }}}}"), "Hello World|Hello world"))
+  assert(same(render("{{{{ on|yesno }}}} {{{{ empty|yesno:'on,off' }}}}"), "yes off"))
+  assert(same(render("{{{{ n|add:4 }}}} item{{{{ n|pluralize }}}} {{{{ tags|pluralize:'es' }}}}"), "7 items es"))
+  assert(same(render("{{{{ '  a b  '|trim }}}}|{{{{ 'a b/c'|urlencode }}}}"), "a b|a%20b%2Fc"))
+  assert(same(render("{{% if tags|length == 2 %}}two{{% endif %}}"), "two"))
+  // the output stays escaped unless |safe is the last filter
+  assert(same(render("{{{{ name|safe }}}}"), "ada <b>lovelace</b>"))
+  assert(same(render("{{{{ name|upper|safe }}}}"), "ADA <B>LOVELACE</B>"))
+  assert(same(render("{{{{ name|safe|upper }}}}"), "ADA &lt;B&gt;LOVELACE&lt;/B&gt;"))
+  assert(render("{{{{ name|nonsense }}}}").starts_with("error: unknown filter"))
+  assert(same(render("{{{{ 'a|b' }}}}"), "a|b"))
+}
+
+test "the cache keeps, counts and expires many keys" {
+  let store = cache.cache(10)
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("a"), String.from("1")))
+  pairs.push((String.from("b"), String.from("x")))
+  store.set_many(pairs, 0)
+  var keys = List<String>.new()
+  keys.push(String.from("a"))
+  keys.push(String.from("b"))
+  keys.push(String.from("c"))
+  assert(store.get_many(keys).len() == 2)
+  assert(store.has_key("a") && !store.has_key("c"))
+  assert(store.decr("a", 3).unwrap() == -2)
+  assert(store.touch("a", 60000) && !store.touch("c", 1))
+  assert(store.delete_many(keys) == 2)
+  assert(!store.has_key("a"))
+}
+
+test "more rules for values" {
+  assert(validators.check(validators.Rule.MultipleOf(5), "15").is_none())
+  assert(validators.check(validators.Rule.MultipleOf(5), "16").is_some())
+  assert(validators.check(validators.Rule.MultipleOf(0), "16").is_some())
+  assert(validators.check(validators.Rule.Uuid, "123e4567-e89b-12d3-a456-426614174000").is_none())
+  assert(validators.check(validators.Rule.Uuid, "123e4567e89b12d3a456426614174000").is_some())
+  assert(validators.check(validators.Rule.Ipv4, "192.0.2.1").is_none())
+  assert(validators.check(validators.Rule.Ipv4, "192.0.2.256").is_some())
+  assert(validators.check(validators.Rule.Ipv4, "192.0.2").is_some())
+  assert(validators.check(validators.Rule.Ipv4, "01.0.2.1").is_some())
+  assert(validators.check(validators.Rule.Ipv4, "1..2.3").is_some())
+  assert(validators.check(validators.Rule.Decimal(2), "-12.34").is_none())
+  assert(validators.check(validators.Rule.Decimal(2), "12.345").is_some())
+  assert(validators.check(validators.Rule.Decimal(2), ".5").is_none())
+  assert(validators.check(validators.Rule.Decimal(2), ".").is_some())
+  assert(validators.check(validators.Rule.Decimal(2), "1e5").is_some())
+  assert(validators.check(validators.Rule.Without("<script"), "a <SCRIPT>").is_some())
+  assert(validators.check(validators.Rule.Without("<script"), "plain").is_none())
+  assert(validators.check(validators.Rule.Printable, hex.decode("610062").unwrap()).is_some())
+  assert(validators.check(validators.Rule.Printable, "a\tb\nc").is_none())
+  assert(validators.check(validators.Rule.Ipv4, "").is_none())
+}

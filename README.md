@@ -6,7 +6,7 @@ A small Django-style web toolkit over `std.http.server`: models with versioned m
 
 ## Install and take the tour
 
-Install Yerux 3.0.0 or newer. Add the pinned release to your manifest and run `yerux lock`.
+Install Yerux 3.2.7 or newer. Add the pinned release to your manifest and run `yerux lock`.
 
 ```toml
 [dependencies]
@@ -156,7 +156,7 @@ Add a path dependency named `yurt` pointing at this directory. Use the modules b
 | Authentication and permissions | `yurt.auth` wraps `SessionStore`, rotates credentials by issuing a new session after application-level verification, and distinguishes unauthenticated (401) from missing permission (403). Grants are stored for the session's lifetime. |
 | Generic JSON views | `yurt.views.list` and `detail` render query snapshots through a projection. |
 | Middleware | Register `before_request` callbacks in execution order. A returned response short-circuits routing. `after_request` callbacks run in reverse order on every handler response, including short circuits and 404s. |
-| `TestClient` | `yurt.testing.client` goes through the real parser and handler in process and carries the session cookie between calls. Redirects are explicit. |
+| `TestClient` | `yurt.testing.client` goes through the real parser and handler in process and carries the session cookie between calls. Redirects are explicit. `set_header` adds a header (such as `Host` or `If-None-Match`) to every request. |
 
 Polls serializes writes inside one server process. With `POLLS_DATABASE`, votes and admin edits
 commit to a dedicated KV file before the server publishes them to readers. The file is synced
@@ -177,6 +177,14 @@ Run `bash check.sh` to test the library and all examples, including SQLite.
 Every answer carries `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy` and `Cross-Origin-Opener-Policy`
 unless the view set that header itself. Change them with `app.secure(policy)`, starting from
 `security.defaults()`; CSP and HSTS are off by default.
+
+Three more settings of Django's `SecurityMiddleware` and `ConditionalGetMiddleware` are methods of the app:
+`app.allow_hosts(["example.org", ".example.org"])` answers 400 to any other `Host` (as `ALLOWED_HOSTS`; ".name" admits
+its subdomains, "*" anything); `app.redirect_https("example.org", "x-forwarded-proto")` sends plain-HTTP requests to
+`https://example.org/...` (301 for GET and HEAD, 308 otherwise) when the proxy in front, which ends TLS, says in that
+header that the visitor did not use HTTPS, and the target host is the one you name, never the request's;
+`app.conditional_get()` adds an `ETag` to every 200 answer to a GET and answers 304 to a visitor whose
+`If-None-Match` has it.
 
 `yurt.manage.run(database, plan, args)` runs `migrate`, `showmigrations`, `createsuperuser NAME` (password in
 `YURT_SUPERUSER_PASSWORD`), `dumpdata [FILE]`, `loaddata FILE` and `flush --yes`. A dump includes password
@@ -355,7 +363,7 @@ links are never served or collected.
 |---|---|
 | `yurt.mail` | `mailer(Backend.Console / Files(dir) / Memory / Smtp(ip, port)).send(message(from, to, subject, text))`. SMTP has no TLS or authentication: use a relay on the same host or a private network. |
 | `yurt.tasks` | `queue(attempts, retry_ms)`, `enqueue`, `enqueue_in`; implement `tasks.Worker` and call `run_due`, or `run` on a thread inside `scope`. The queue is lost on restart. |
-| `yurt.cache` | `cache(max_entries)` with `get`, `set(key, value, ttl_ms)`, `add`, `incr`, `delete`, `clear`. |
+| `yurt.cache` | `cache(max_entries)` with `get`, `set(key, value, ttl_ms)`, `add`, `incr`, `decr`, `has_key`, `touch`, `get_many`, `set_many`, `delete_many`, `delete`, `clear`. |
 | `yurt.i18n` | `catalog(fallback)`, `load(lang, json)`, `text`, `format`, `plural`, `negotiate(accept_language)`. |
 | `yurt.uploads` | `save(part, directory, rules)` checks size, extension and the file signature and picks the name. |
 | `yurt.forms` | `model_form(database, model, include, current, errors, token, action)` and `secure_upload`. |
@@ -444,16 +452,16 @@ repeat. With `db.open_shared`, workers in several processes can take from one qu
 | URLs and views | named routes, converters (`str`, `int`, `slug`, `uuid`, `path`), function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
 | Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | one-to-one, cascade options, annotations, `F` expressions, composite indexes, other backends, rename detection |
 | Forms | form classes, field controls, errors, CSRF, forms from models with many-to-many, formsets, reusable validators, uploads | custom widgets, file model fields |
-| Templates | inheritance, loops, conditions, escaping | filters and tags library, context processors, custom tags |
+| Templates | inheritance, loops, conditions, escaping, built-in filters (`upper`, `lower`, `title`, `capitalize`, `trim`, `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`, `safe`) | custom filters and tags, context processors |
 | Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, password validators, path rules | per-object permissions, remember me, other user models |
 | Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts, history, CSV/JSON import and export | inlines, date hierarchy |
 | Commands | migrate, makemigrations, showmigrations, check, createsuperuser, changepassword, clearsessions, dumpdata, loaddata, flush, collectstatic, startproject, startapp, runserver, commands of your own; tests are `yerux test` | shell (Yerux is compiled), sqlmigrate (no SQL) |
-| Middleware and security | hooks, security headers, signed sessions | SSL redirect, allowed hosts, gzip, conditional requests |
+| Middleware and security | hooks, security headers, signed sessions, allowed hosts, HTTPS redirect, conditional GET (`ETag`/304) | gzip |
 | Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |
 | Tasks | in-memory and persistent queues, delays, retries, leases | results, scheduling |
 | REST (DRF) | serializers, viewsets, router, filters, search, ordering, page and cursor pagination, permissions, ownership, throttling, tokens, OpenAPI, browsable pages | custom serializer fields, nested writes, versioning, renderers |
 | Channels | WebSocket consumers, groups, publishing from views | several processes (channel layers), binary messages |
-| Cache | local memory with TTL | file, database and remote backends, per-view caching |
+| Cache | local memory with TTL, counters, many keys at once, `touch` | file, database and remote backends, per-view caching |
 | i18n | catalogues, plurals, negotiation | message extraction, template tags, localised formats, time zones |
 | Other contrib | pagination, messages, static files with hashed names, media served by a view, sitemaps, RSS/Atom, flatpages, redirects, database sessions | sites, humanize, logging |
 | Docs | this README, polls tutorial, deployment guide, API list, stability, migration, benchmarks, example READMEs | topic guides |

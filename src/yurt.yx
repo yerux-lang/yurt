@@ -123,6 +123,12 @@ pub struct App<S> {
   /// answer unknown addresses from the database
   moved: Bool,
   pages: Bool,
+  /// the Host values served, empty for any (see `security.host_allowed`)
+  hosts: List<String>,
+  /// (the site's host, the header a proxy sets to say how the visitor connected) when plain HTTP is sent to HTTPS
+  https: Option<(String, String)>,
+  /// answer a GET with an ETag and a 304 when the visitor has the page
+  etags: Bool,
 }
 
 fn first_options() -> accounts.Options {
@@ -141,6 +147,7 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
     // ten wrong passwords for a name lock it for the rest of a quarter of an hour
     account_options: first_options(),
     apis: List<rest.Api>.new(), sockets: List<(String, channels.Consumer)>.new(), most_sockets: 32, moved: false, pages: false,
+    hosts: List<String>.new(), https: None, etags: false,
   }
 }
 
@@ -271,6 +278,18 @@ impl < S > App<S> {
   /// Change the security headers; `security.defaults()` apply otherwise.
   fn secure(mut self, policy: security.Policy) { self.headers = move policy }
 
+  /// Serve only these Host values (400 for others), as `ALLOWED_HOSTS`: "example.org", ".example.org" for it and its
+  /// subdomains, or "*". Without a call every host is served.
+  fn allow_hosts(mut self, hosts: view List<String>) { self.hosts = hosts.clone() }
+
+  /// Send requests that came over plain HTTP to `https://host/...` (301 for GET and HEAD, else 308), as
+  /// `SECURE_SSL_REDIRECT`. Run it behind a proxy that ends TLS and sets `proxy_header` (usually "x-forwarded-proto")
+  /// to the visitor's scheme; the server itself speaks HTTP only. Pair it with `hsts_seconds` in `secure`.
+  fn redirect_https(mut self, host: view String, proxy_header: view String) { self.https = Some((host.clone(), proxy_header.clone())) }
+
+  /// Give GET answers an `ETag` and answer 304 to a visitor that has the page (see `security.conditional`).
+  fn conditional_get(mut self) { self.etags = true }
+
   /// After `most` wrong passwords for a user name within `window_ms`, refuse the name with 429 until the oldest
   /// one is that long ago (10 in 15 minutes unless changed). `most` 0 turns the limit off.
   fn limit_logins(mut self, most: Int, window_ms: Int) {
@@ -379,6 +398,17 @@ impl < S > server.Handler for App<S> {
   }
 
   fn handle(view self, req: view server.Request) -> Response {
+    if !security.host_allowed(self.hosts, req) { return server.text(400, "host not allowed") }
+    match self.https {
+      Some(rule) => {
+        if security.plain_http(req, rule.1) {
+          var moved = security.to_https(req, rule.0)
+          security.apply(self.headers, moved)
+          return move moved
+        }
+      }
+      None => {}
+    }
     // a handshake that was not taken ends here, with the reason
     let at = consumer_of(self, req)
     if at >= 0 { return refused_socket(self, req, at) }
@@ -391,6 +421,7 @@ impl < S > server.Handler for App<S> {
     if self.installed && (req.raw_path.starts_with("/accounts/") || req.raw_path.starts_with("/admin/") || req.raw_path.eq("/admin")) {
       server.add_header(answer, "Cache-Control", "no-store")
     }
+    if self.etags { security.conditional(req, answer) }
     security.apply(self.headers, answer)
     return move answer
   }

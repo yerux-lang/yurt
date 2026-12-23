@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Tested with Yerux 3.2.7.
+
+- Templates: filters in `{{ }}`, `{% if %}` and `{% for %}` (`upper`, `lower`, `title`, `capitalize`, `trim`,
+  `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`). Output is
+  still escaped unless `|safe` is the last filter.
+- Security: `app.allow_hosts`, `app.redirect_https` and `app.conditional_get` (`ETag` and 304).
+- Cache: `decr`, `has_key`, `touch`, `get_many`, `set_many`, `delete_many`.
+- Validators: `MultipleOf`, `Uuid`, `Ipv4`, `Decimal`, `Without`, `Printable`.
+- Test client: `set_header`.
+
 ## 1.0.0
 
 Requires Yerux 2.1.2 or newer. See [Migrating to 1.0](docs/MIGRATION.md).

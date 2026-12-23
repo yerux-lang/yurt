@@ -67,11 +67,17 @@ autoadmin: struct ModelAdmin
 autoadmin: struct Site
 cache: Cache.fn add(view self, key: view String, value: view String, ttl_ms: Int) -> Bool
 cache: Cache.fn clear(view self)
+cache: Cache.fn decr(view self, key: view String, delta: Int) -> Option<Int>
 cache: Cache.fn delete(view self, key: view String) -> Bool
+cache: Cache.fn delete_many(view self, keys: view List<String>) -> Int
 cache: Cache.fn get(view self, key: view String) -> Option<String>
+cache: Cache.fn get_many(view self, keys: view List<String>) -> List<(String, String)>
 cache: Cache.fn handle(view self) -> Cache
+cache: Cache.fn has_key(view self, key: view String) -> Bool
 cache: Cache.fn incr(view self, key: view String, delta: Int) -> Option<Int>
 cache: Cache.fn set(view self, key: view String, value: view String, ttl_ms: Int)
+cache: Cache.fn set_many(view self, pairs: view List<(String, String)>, ttl_ms: Int)
+cache: Cache.fn touch(view self, key: view String, ttl_ms: Int) -> Bool
 cache: fn cache(max_entries: Int) -> Cache
 cache: struct Cache
 channels: Connection.fn join(view self, group: view String)
@@ -369,7 +375,11 @@ rest: struct Api
 rest: struct Call
 rest: struct Viewset
 security: fn apply(policy: view Policy, answer: mut server.Response)
+security: fn conditional(req: view server.Request, answer: mut server.Response)
 security: fn defaults() -> Policy
+security: fn host_allowed(allowed: view List<String>, req: view server.Request) -> Bool
+security: fn plain_http(req: view server.Request, proxy_header: view String) -> Bool
+security: fn to_https(req: view server.Request, host: view String) -> server.Response
 security: struct Policy
 sitemaps: Sitemap.fn add(mut self, path: view String)
 sitemaps: Sitemap.fn add_full(mut self, path: view String, lastmod: view String, changefreq: view String, priority: view String)
@@ -425,6 +435,7 @@ testing: Client.fn held_cookie(view self) -> String
 testing: Client.fn login(mut self, username: view String, password: view String) -> Result<Bool, String>
 testing: Client.fn post(mut self, target: view String, body: view String) -> Result<server.Response, String>
 testing: Client.fn send(mut self, method: view String, target: view String, content_type: view String, body: view String) -> Result<server.Response, String>
+testing: Client.fn set_header(mut self, name: view String, value: view String)
 testing: Client.fn submit(mut self, target: view String, pairs: view List<(String, String)>) -> Result<server.Response, String>
 testing: Client.fn upload(mut self, form_page: view String, target: view String, pairs: view List<(String, String)>, field: view String, filename: view String, data: view String) -> Result<server.Response, String>
 testing: Client.fn use_cookie(mut self, cookie: view String)
@@ -445,30 +456,39 @@ urls: Urls.fn url(view self, name: view String) -> Result<String, String>
 urls: fn conf() -> Urls
 urls: struct Resolution
 urls: struct Urls
+validators: Rule.Decimal(Int)
 validators: Rule.Digits
 validators: Rule.Email
+validators: Rule.Ipv4
 validators: Rule.MaxLength(Int)
 validators: Rule.MaxValue(Int)
 validators: Rule.MinLength(Int)
 validators: Rule.MinValue(Int)
+validators: Rule.MultipleOf(Int)
 validators: Rule.OneOf(List<String>)
 validators: Rule.Pattern(String, String)
+validators: Rule.Printable
 validators: Rule.Required
 validators: Rule.Slug
 validators: Rule.Url
+validators: Rule.Uuid
+validators: Rule.Without(String)
 validators: enum Rule
 validators: fn check(rule: view Rule, value: view String) -> Option<String>
 validators: fn password_problems(password: view String, username: view String) -> List<String>
 validators: fn validate(errors: mut validation.Errors, field: view String, value: view String, rules: view List<Rule>)
 views: fn detail<R: Clone>(rows: view models.QuerySet<R>, project: view fn(view R) -> json.Value) -> server.Response
 views: fn list<R>(rows: view models.QuerySet<R>, project: view fn(view R) -> json.Value) -> server.Response
+yurt: App.fn allow_hosts(mut self, hosts: view List<String>)
 yurt: App.fn channel(mut self, path: view String, consumer: channels.Consumer)
+yurt: App.fn conditional_get(mut self)
 yurt: App.fn install(mut self, database: db.Database, roles: accounts.Roles, admin: autoadmin.Site)
 yurt: App.fn limit_connections(mut self, most: Int)
 yurt: App.fn limit_logins(mut self, most: Int, window_ms: Int)
 yurt: App.fn mount(mut self, api: rest.Api)
 yurt: App.fn on_auth(mut self, receiver: shared fn(view accounts.AuthEvent))
 yurt: App.fn password_reset(mut self, mailer: mail.Mailer, from: view String, base: view String, minutes: Int)
+yurt: App.fn redirect_https(mut self, host: view String, proxy_header: view String)
 yurt: App.fn require_login(mut self, prefix: view String)
 yurt: App.fn require_permission(mut self, prefix: view String, permission: view String)
 yurt: App.fn secure(mut self, policy: security.Policy)

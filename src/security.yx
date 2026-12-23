@@ -1,4 +1,5 @@
 // The response headers of Django's SecurityMiddleware, XFrameOptionsMiddleware and CSP settings.
+import std.hash
 import std.http.server
 
 pub struct Policy {
@@ -50,5 +51,102 @@ pub fn apply(policy: view Policy, answer: mut server.Response) {
     var value = "max-age={policy.hsts_seconds}"
     if policy.hsts_subdomains { value.push_str("; includeSubDomains") }
     set(answer, "Strict-Transport-Security", value)
+  }
+}
+
+// ───────────── hosts, HTTPS and conditional requests ─────────────
+
+// the host of a request without its port, in lower case; "" when it sends none
+fn host_of(req: view server.Request) -> String {
+  let value = server.header(req, "host").unwrap_or(String.new()).to_lower()
+  // a literal IPv6 address is "[::1]:8080"
+  if value.starts_with("[") {
+    let close = value.find("]")
+    if close < 0 { return value }
+    return String.from(value.slice(0, close + 1))
+  }
+  let colon = value.find(":")
+  if colon < 0 { return value }
+  return String.from(value.slice(0, colon))
+}
+
+/// Whether the Host header of `req` is one of `allowed`, as `ALLOWED_HOSTS`: "example.org" is that name only,
+/// ".example.org" is it and every subdomain, "*" is any. An empty list admits every host.
+pub fn host_allowed(allowed: view List<String>, req: view server.Request) -> Bool {
+  if allowed.is_empty() { return true }
+  let host = host_of(req)
+  if host.is_empty() { return false }
+  for i in 0..allowed.len() {
+    let rule = allowed.at(i).to_lower()
+    if rule.eq("*") || rule.eq(host) { return true }
+    if rule.starts_with(".") && (host.eq(rule.slice(1, rule.len())) || host.ends_with(rule)) { return true }
+  }
+  return false
+}
+
+/// Whether `req` reached a proxy over plain HTTP: the header the proxy sets (as "x-forwarded-proto") is missing or is
+/// not "https". Only a proxy that sets or overwrites that header makes the answer trustworthy.
+pub fn plain_http(req: view server.Request, proxy_header: view String) -> Bool {
+  var value = String.new()
+  let wanted = proxy_header.to_lower()
+  for i in 0..req.headers.len() {
+    if req.headers.at(i).0.to_lower().eq(wanted) { value = req.headers.at(i).1.clone() }
+  }
+  // a proxy chain writes "https, http": the first entry is the client's connection
+  let entries = value.split(",")
+  let first = String.from(entries.at(0).trim()).to_lower()
+  return !first.eq("https")
+}
+
+/// The answer that sends `req` to the same page on `host` over HTTPS: 301 for GET and HEAD, 308 for the others, which
+/// keeps the method and the body. `host` is the site's own name, never the Host header of the request.
+pub fn to_https(req: view server.Request, host: view String) -> server.Response {
+  var status = 308
+  if req.method.eq("GET") || req.method.eq("HEAD") { status = 301 }
+  var answer = server.empty(status)
+  server.add_header(answer, "Location", "https://{host}{req.target}")
+  return move answer
+}
+
+// whether the If-None-Match list holds `tag`, comparing weakly as RFC 9110 asks for GET
+fn listed(header: view String, tag: view String) -> Bool {
+  let parts = header.split(",")
+  for i in 0..parts.len() {
+    var item = String.from(parts.at(i).trim())
+    if item.eq("*") { return true }
+    if item.starts_with("W/") { item = String.from(item.slice(2, item.len())) }
+    if item.eq(tag) { return true }
+  }
+  return false
+}
+
+/// As `ConditionalGetMiddleware`, on the answer to a GET or HEAD: a 200 with a body gets an `ETag` of the body
+/// (unless it has one), and when the request's `If-None-Match` holds it the answer becomes an empty 304.
+pub fn conditional(req: view server.Request, answer: mut server.Response) {
+  if !(req.method.eq("GET") || req.method.eq("HEAD")) || answer.status != 200 { return }
+  var tag = String.new()
+  for i in 0..answer.headers.len() {
+    if answer.headers.at(i).0.to_lower().eq("etag") { tag = answer.headers.at(i).1.clone() }
+  }
+  if tag.is_empty() {
+    if answer.body.is_empty() { return }
+    tag = "\"{hash.sha256(answer.body).slice(0, 32)}\""
+    server.add_header(answer, "ETag", tag)
+  }
+  match server.header(req, "if-none-match") {
+    Some(sent) => {
+      if listed(sent, tag.trim()) {
+        answer.status = 304
+        answer.body = String.new()
+        // a 304 carries no representation headers
+        var kept = List<(String, String)>.new()
+        for i in 0..answer.headers.len() {
+          let name = answer.headers.at(i).0.to_lower()
+          if !name.eq("content-type") && !name.eq("content-length") { kept.push(answer.headers.at(i).clone()) }
+        }
+        answer.headers = move kept
+      }
+    }
+    None => {}
   }
 }
