@@ -72,7 +72,7 @@ app.install(database.handle(), accounts.roles(), admin)
   refined with `.optional()`, `.distinct()` (unique), `.limit(n)` and `.with_default(v)`.
 - **Migrations** are applied once each, in order and all or none: `CreateModel`, `DeleteModel`, `AddField`,
   `RemoveField`, `RenameField`, `AlterField` and `Transform` (rewrite rows). Their names are recorded.
-- **Rows**: `insert`, `update` (only the given fields), `delete` (refused while referenced), `get`, `all`,
+- **Rows**: `insert`, `update` (only the given fields), `delete` (refused while referenced, unless the reference says `cascade` or `set_null`), `get`, `all`,
   `filter`, `first`, `count`. Read values with `row.text`, `row.int` and `row.flag`; `row.pairs()` feeds
   `derive FromForm`. Errors are `std.validation` errors, one per field.
 - **Storage** is a JSON snapshot plus an append log (or memory). A row change appends one line; the log is
@@ -151,6 +151,7 @@ Add a path dependency named `yurt` pointing at this directory. Use the modules b
 | Models and `QuerySet` | `yurt.models.table<R>()`, `insert`, `all`, then eager chainable `filter`, `exclude`, stable `order_by`, `get` and `count`. Predicates and comparators are typed functions. `get` distinguishes zero matches from multiple matches. Wrap a shared table in `Locked` and take snapshots under that lock. |
 | Migrations | `models.migrate` applies a consecutive, forward list of numbered callbacks to a copy of the rows. An error leaves the original version and rows intact. Callbacks edit only the supplied rows. Run migrations before sharing a table. `yurt.storage` loads and saves a versioned snapshot in `std.kv`. For dedicated files, `replace_snapshot` writes a single KV record by atomic replacement. |
 | `Form.is_valid()` | `yurt.forms.secure` checks the session's CSRF token and strips it from the URL-encoded form. Bind the remaining pairs with `YourForm.from_form`, then add domain rules using `std.validation`. `forms.invalid` returns 422. |
+| Custom filters and tags | `pages.filter("money", fn)` makes `{{ price|money:'EUR' }}`; `pages.tag("greet", fn)` makes `{% greet user.name, 'hi' %}` (arguments are expressions separated by commas; the result is escaped). `pages.html_tag` writes what it returns as it is, so it must call `templates.escape` on user data. Names that a built-in uses, or that are not lowercase words, are refused. |
 | Template inheritance | `yurt.templates` ships a local renderer for `extends`, named `block` overrides, loops and automatic escaping. Resolve URLs in the view and pass them as template data. Load templates from trusted local files at startup. |
 | `AdminSite` / `ModelAdmin` | `yurt.admin` generates an index, list views, edit links and escaped text-field forms. The application declares the permission and supplies validation and write logic. |
 | Authentication and permissions | `yurt.auth` wraps `SessionStore`, rotates credentials by issuing a new session after application-level verification, and distinguishes unauthenticated (401) from missing permission (403). Grants are stored for the session's lifetime. |
@@ -222,6 +223,42 @@ for i in 0..groups.len() {
 }
 ```
 
+### One-to-one, deleting and on_delete
+
+A reference refuses to let its row be deleted while another row holds it. Say otherwise on the field:
+
+```yerux
+profile.push(db.one_to_one("author", "author").cascade())    // at most one profile per author; goes with the author
+book.push(db.reference("author", "author").cascade())        // books go with their author, and their reviews with them
+loan.push(db.reference("book", "book").set_null())           // the loan stays, with no book
+```
+
+`database.delete` (and `Query.delete`) follows the cascades through every level, empties the `set_null`
+fields, removes the many-to-many links of every row that goes, runs the delete signals of each of those rows, and
+is one commit. If any other reference still holds one of the rows, nothing is deleted and the error names the
+referrer. `first("profile", "author", "1")` reads the other side of a one-to-one; in a query path it is the model's
+name, as for any reference back (`filter("profile__bio__contains", "x")`).
+
+### Annotations and updating many rows
+
+```yerux
+let busy = database.query("author")
+    .annotate_count("books", "book")            // how many books refer to each author
+    .annotate_sum("pages", "book", "pages")     // and their pages (also annotate_min and annotate_max)
+    .filter("books__gte", "2")
+    .order_by("-pages")
+    .all()?
+let _ = busy.at(0).int("books")
+let _ = database.query("item").filter("stock__lt", "5").increment("stock", 10)?   // F("stock") + 10, no lost update
+let _ = database.query("item").filter("hidden", "true").update(changes)?          // all or none
+```
+
+An annotation takes a many-to-many name, a model that refers to this one, or a path of those
+(`"book__review"`). It becomes a column of the rows: filter it, order by it, group by it, read it with `text`.
+Index the reference field (`.indexed()`) when the table is large. `increment` reads and writes inside one transaction,
+so concurrent increments add up; `update`, `increment` and `delete` apply to the rows the query selects and
+fail as a whole when one row is refused.
+
 ### Indexes
 
 `db.reference("post", "post").indexed()` keeps an in-memory index of the column: `database.filter`, a query
@@ -257,7 +294,11 @@ all.relation("book", "tags", "tag")
 Pass it to `manage.run_with_models(database, plan, all, args)`: `makemigrations LABEL [FILE]` prints or writes
 the Yerux source of the new migration, to review and add to the plan, and `makemigrations --check` exits 1
 when something is missing (use it in CI, or assert in a test that `migrations.make` returns `None`). Renames
-are seen as a removal plus an addition, and data transforms are yours to write.
+are seen as a removal plus an addition, and data transforms are yours to write. By hand, `db.Op.RenameModel(old,
+new)` keeps the rows, the references to the model and its many-to-many tables, and `RenameField` keeps a column.
+A migration that changes a field (`AlterField`) or adds one with a default checks the rows already stored: a
+text column that holds `"x"` cannot become a whole number, nor two equal values a unique field; the migration fails
+whole and is not recorded.
 
 The admin can also export a model as CSV or JSON and import it back: rows with an existing `id` are changed,
 the others added, and one invalid row cancels the whole file (at most 5000 rows). Passwords are never
@@ -450,9 +491,9 @@ repeat. With `db.open_shared`, workers in several processes can take from one qu
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters (`str`, `int`, `slug`, `uuid`, `path`), function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates and grouping, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | one-to-one, cascade options, annotations, `F` expressions, composite indexes, other backends, rename detection |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates, grouping and annotations, one-to-one, `cascade`/`set_null`, bulk `update`, `increment` and `delete`, data checks when a field changes, `RenameModel`, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | composite indexes, other backends, rename detection (`RenameModel` and `RenameField` exist, but `makemigrations` does not infer them) |
 | Forms | form classes, field controls, errors, CSRF, forms from models with many-to-many, formsets, reusable validators, uploads | custom widgets, file model fields |
-| Templates | inheritance, loops, conditions, escaping, built-in filters (`upper`, `lower`, `title`, `capitalize`, `trim`, `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`, `safe`) | custom filters and tags, context processors |
+| Templates | inheritance, loops, conditions, escaping, built-in filters (`upper`, `lower`, `title`, `capitalize`, `trim`, `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`, `safe`), filters and tags of your own | context processors |
 | Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, password validators, path rules | per-object permissions, remember me, other user models |
 | Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts, history, CSV/JSON import and export | inlines, date hierarchy |
 | Commands | migrate, makemigrations, showmigrations, check, createsuperuser, changepassword, clearsessions, dumpdata, loaddata, flush, collectstatic, startproject, startapp, runserver, commands of your own; tests are `yerux test` | shell (Yerux is compiled), sqlmigrate (no SQL) |

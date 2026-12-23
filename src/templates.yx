@@ -25,3 +25,6 @@ pub fn html(templates: view Templates, name: view String, data: json.Value) -> s
     Err(_) => { return server.text(500, "template could not be rendered") }
   }
 }
+
+/// `text` with the characters of HTML replaced, for a tag that writes markup itself.
+pub fn escape(text: view String) -> String { return engine.escape(text) }

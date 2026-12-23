@@ -1,0 +1,58 @@
+// Filters and tags the application adds to its templates.
+import std.json
+import templates
+
+fn money(value: view String, currency: view String) -> String {
+  if currency.is_empty() { return "{value}.00" }
+  return "{value}.00 {currency}"
+}
+
+fn greet(arguments: view List<String>) -> String {
+  if arguments.len() < 2 { return "hello" }
+  return "{arguments.at(1)}, {arguments.at(0)}"
+}
+
+fn bold(arguments: view List<String>) -> String {
+  return "<b>{templates.escape(arguments.at(0))}</b>"
+}
+
+fn page(source: view String) -> String {
+  var pages = templates.registry()
+  assert(pages.filter("money", money))
+  assert(pages.tag("greet", greet))
+  assert(pages.html_tag("bold", bold))
+  pages.add("t", source)
+  var data = json.record()
+  data.put_str("name", "Ada <i>")
+  data.put_int("price", 12)
+  match templates.render(pages, "t", data.value()) {
+    Ok(text) => { return text }
+    Err(problem) => { return "error: {problem}" }
+  }
+}
+
+test "a filter of the application gets the value and its argument" {
+  assert(page("{{{{ price|money }}}}").eq("12.00"))
+  assert(page("{{{{ price|money:'EUR' }}}}").eq("12.00 EUR"))
+  assert(page("{{{{ price|money|upper }}}}").eq("12.00"))
+  assert(page("{{% if price|money == '12.00' %}}yes{{% endif %}}").eq("yes"))
+}
+
+test "tags take comma separated expressions and escape what they return" {
+  assert(page("{{% greet name, 'dear' %}}").eq("dear, Ada &lt;i&gt;"))
+  assert(page("{{% greet %}}").eq("hello"))
+  assert(page("{{% bold name %}}").eq("<b>Ada &lt;i&gt;</b>"))
+  assert(page("{{% for n in names %}}{{% greet n, 'x' %}}{{% endfor %}}.").eq("."))
+}
+
+test "names that clash or are malformed are refused, and unknown ones fail when drawn" {
+  var pages = templates.registry()
+  assert(pages.filter("money", money))
+  assert(!pages.filter("money", money))
+  assert(!pages.filter("upper", money))
+  assert(!pages.tag("end_it", greet))
+  assert(!pages.tag("Has Space", greet))
+  assert(!pages.tag("money", greet))
+  assert(page("{{% nothing %}}").starts_with("error: unknown tag"))
+  assert(page("{{{{ price|nothing }}}}").starts_with("error: unknown filter"))
+}

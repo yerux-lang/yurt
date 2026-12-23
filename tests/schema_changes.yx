@@ -1,0 +1,91 @@
+// A migration that changes a field checks the rows already stored; models can be renamed.
+import db
+
+fn row(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn start() -> db.Database {
+  var group = List<db.Field>.new()
+  group.push(db.text("name"))
+  var member = List<db.Field>.new()
+  member.push(db.text("name"))
+  member.push(db.text("note").optional())
+  member.push(db.reference("group", "group"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("group"), move group))
+  ops.push(db.Op.CreateModel(String.from("member"), move member))
+  ops.push(db.Op.CreateRelation(String.from("member"), String.from("friends"), String.from("member")))
+  let database = db.test_database()
+  let _ = database.migrate(plan_of("m1", move ops)).unwrap()
+  assert(database.insert("group", row(["name", "g"])).is_ok())
+  assert(database.insert("member", row(["name", "ann", "note", "12", "group", "1"])).is_ok())
+  assert(database.insert("member", row(["name", "bob", "note", "x", "group", "1"])).is_ok())
+  assert(database.insert("member", row(["name", "cy", "group", "1"])).is_ok())
+  assert(database.link("member", "friends", 1, 2).unwrap())
+  return database
+}
+
+fn plan_of(name: view String, ops: List<db.Op>) -> List<db.Migration> {
+  var out = List<db.Migration>.new()
+  out.push(db.migration(name, move ops))
+  return move out
+}
+
+fn then(database: view db.Database, name: view String, op: db.Op) -> Result<Int, String> {
+  var ops = List<db.Op>.new()
+  ops.push(move op)
+  var plan = List<db.Migration>.new()
+  let applied = database.applied()
+  for i in 0..applied.len() { plan.push(db.migration(applied.at(i), List<db.Op>.new())) }
+  plan.push(db.migration(name, move ops))
+  return database.migrate(plan)
+}
+
+test "a field cannot be changed to what its rows do not satisfy" {
+  let database = start()
+  // "x" is not a number, and the failed migration is not remembered
+  assert(then(database, "m2", db.Op.AlterField(String.from("member"), db.integer("note").optional())).is_err())
+  assert(database.applied().len() == 1)
+  assert(then(database, "m2", db.Op.AlterField(String.from("member"), db.text("note").limit(1).optional())).is_err())
+  // the third row has no note
+  assert(then(database, "m2", db.Op.AlterField(String.from("member"), db.text("note"))).is_err())
+  // two rows share the value
+  assert(database.insert("member", row(["name", "ann", "group", "1"])).is_ok())
+  assert(then(database, "m2", db.Op.AlterField(String.from("member"), db.text("name").distinct())).is_err())
+  assert(then(database, "m2", db.Op.AlterField(String.from("member"), db.boolean("name"))).is_err())
+  assert(database.applied().len() == 1)
+  assert(then(database, "m2", db.Op.AlterField(String.from("member"), db.text("name").limit(10))).is_ok())
+}
+
+test "a new field takes only a default its kind accepts, and a unique one needs rows to differ" {
+  let database = start()
+  assert(then(database, "m2", db.Op.AddField(String.from("member"), db.integer("age").with_default("old"))).is_err())
+  assert(then(database, "m2", db.Op.AddField(String.from("member"), db.text("code").distinct().with_default("a"))).is_err())
+  assert(then(database, "m2", db.Op.AddField(String.from("group"), db.text("code").distinct().with_default("a"))).is_ok())
+  assert(then(database, "m3", db.Op.AddField(String.from("member"), db.integer("age").with_default("7"))).is_ok())
+  assert(database.get("member", 2).unwrap().int("age") == 7)
+}
+
+test "renaming a model keeps its rows, references and relations" {
+  let database = start()
+  assert(then(database, "m2", db.Op.RenameModel(String.from("member"), String.from("person"))).is_ok())
+  assert(database.count("person") == 3)
+  assert(database.models().contains("person_friends"))
+  assert(!database.models().contains("member"))
+  assert(database.related("person", "friends", 1).len() == 1)
+  assert(database.query("group").filter("person__name", "bob").count() == 1)
+  assert(database.insert("person", row(["name", "dee", "group", "1"])).is_ok())
+  assert(then(database, "m3", db.Op.RenameModel(String.from("group"), String.from("team"))).is_ok())
+  assert(database.insert("person", row(["name", "eve", "group", "1"])).is_ok())
+  assert(database.query("person").filter("group__name", "g").count() == 5)
+  assert(then(database, "m4", db.Op.RenameModel(String.from("person"), String.from("team"))).is_err())
+  assert(then(database, "m4", db.Op.RenameModel(String.from("person_friends"), String.from("x"))).is_err())
+  assert(then(database, "m4", db.Op.RenameModel(String.from("nothing"), String.from("x"))).is_err())
+}

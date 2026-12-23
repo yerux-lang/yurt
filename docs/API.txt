@@ -129,11 +129,13 @@ db: Database.fn set_related(view self, owner: view String, name: view String, id
 db: Database.fn sync_commits(view self, on: Bool)
 db: Database.fn unlink(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String>
 db: Database.fn update(view self, model: view String, id: Int, pairs: view List < (String, String) >) -> Result<Int, validation.Errors>
+db: Field.fn cascade(view self) -> Field
 db: Field.fn distinct(view self) -> Field
 db: Field.fn indexed(view self) -> Field
 db: Field.fn limit(view self, length: Int) -> Field
 db: Field.fn optional(view self) -> Field
 db: Field.fn ordered_index(view self) -> Field
+db: Field.fn set_null(view self) -> Field
 db: Field.fn with_default(view self, value: view String) -> Field
 db: Group.fn average(view self, field_name: view String) -> Result<Option<Float>, String>
 db: Group.fn count(view self) -> Int
@@ -146,11 +148,17 @@ db: Op.CreateRelation(String, String, String)
 db: Op.DeleteModel(String)
 db: Op.RemoveField(String, String)
 db: Op.RenameField(String, String, String)
+db: Op.RenameModel(String, String)
 db: Op.Transform(String, shared fn(view Row) -> List < (String, String) >)
 db: Query.fn all(view self) -> Result<List<Row>, String>
+db: Query.fn annotate_count(view self, name: view String, relation: view String) -> Query
+db: Query.fn annotate_max(view self, name: view String, relation: view String, field_name: view String) -> Query
+db: Query.fn annotate_min(view self, name: view String, relation: view String, field_name: view String) -> Query
+db: Query.fn annotate_sum(view self, name: view String, relation: view String, field_name: view String) -> Query
 db: Query.fn average(view self, field_name: view String) -> Result<Option<Float>, String>
 db: Query.fn column(view self, field_name: view String) -> Result<List<String>, String>
 db: Query.fn count(view self) -> Int
+db: Query.fn delete(view self) -> Result<Int, String>
 db: Query.fn exclude(view self, path: view String, value: view String) -> Query
 db: Query.fn filter(view self, path: view String, value: view String) -> Query
 db: Query.fn filter_any(view self, choices: view List<(String, String)>) -> Query
@@ -159,15 +167,18 @@ db: Query.fn get(view self) -> Result<Row, String>
 db: Query.fn group_by(view self, field_name: view String) -> Result<List<Group>, String>
 db: Query.fn group_count(view self, group: view String) -> Result<List<(String, Int)>, String>
 db: Query.fn group_sum(view self, group: view String, field_name: view String) -> Result<List<(String, Int)>, String>
+db: Query.fn increment(view self, field_name: view String, delta: Int) -> Result<Int, String>
 db: Query.fn limit(view self, most: Int) -> Query
 db: Query.fn max(view self, field_name: view String) -> Result<Option<Int>, String>
 db: Query.fn min(view self, field_name: view String) -> Result<Option<Int>, String>
+db: Query.fn note(view self, name: view String, relation: view String, kind: view String, field_name: view String) -> Query
 db: Query.fn numbers(view self, field_name: view String) -> Result<List<Int>, String>
 db: Query.fn offset(view self, skip: Int) -> Query
 db: Query.fn order_by(view self, fields: view String) -> Query
 db: Query.fn page_after(view self, cursor: view String, size: Int) -> Result<CursorPage, String>
 db: Query.fn select_related(view self, reference: view String) -> Query
 db: Query.fn sum(view self, field_name: view String) -> Result<Int, String>
+db: Query.fn update(view self, pairs: view List<(String, String)>) -> Result<Int, String>
 db: Query.fn values(view self, field_name: view String) -> Result<List<String>, String>
 db: Row.fn flag(view self, name: view String) -> Bool
 db: Row.fn int(view self, name: view String) -> Int
@@ -185,6 +196,7 @@ db: fn integer(name: view String) -> Field
 db: fn long_text(name: view String) -> Field
 db: fn memory() -> Database
 db: fn migration(name: view String, ops: List<Op>) -> Migration
+db: fn one_to_one(name: view String, target: view String) -> Field
 db: fn open(path: view String) -> Result<Database, String>
 db: fn open_shared(path: view String) -> Result<Database, String>
 db: fn password(name: view String) -> Field
@@ -418,6 +430,10 @@ tasks: struct Queue
 tasks: struct Task
 tasks: trait Worker
 template_engine: Templates.fn add(mut self, name: view String, source: view String)
+template_engine: Templates.fn filter(mut self, name: view String, run: shared fn(view String, view String) -> String) -> Bool
+template_engine: Templates.fn has_custom(view self, name: view String) -> Bool
+template_engine: Templates.fn html_tag(mut self, name: view String, run: shared fn(view List<String>) -> String) -> Bool
+template_engine: Templates.fn tag(mut self, name: view String, run: shared fn(view List<String>) -> String) -> Bool
 template_engine: fn escape(s: view String) -> String
 template_engine: fn quote(s: view String) -> String
 template_engine: fn render(templates: view Templates, name: view String, data: json.Value, links: view List<Link>) -> Result<String, String>
@@ -425,6 +441,7 @@ template_engine: fn templates() -> Templates
 template_engine: fn url(links: view List<Link>, endpoint: view String, params: view List < (String, String) >) -> Result<String, String>
 template_engine: struct Link
 template_engine: struct Templates
+templates: fn escape(text: view String) -> String
 templates: fn html(templates: view Templates, name: view String, data: json.Value) -> server.Response
 templates: fn load(templates: mut Templates, name: view String, path: view String) -> Result<Bool, String>
 templates: fn registry() -> Templates

@@ -12,14 +12,72 @@ import std.text
 /// A named URL pattern, as the application registered it: what `url_for` fills in.
 pub struct Link { endpoint: String, rule: String }
 
-/// The templates of an application, by name.
-pub struct Templates { names: List<String>, sources: List<String> }
+struct FilterFn { run: shared fn(view String, view String) -> String }
+
+struct TagFn { run: shared fn(view List<String>) -> String }
+
+// a filter or tag of the application; `raw` tags are not escaped
+struct Custom { name: String, filter: Option<Shared<FilterFn>>, tag: Option<Shared<TagFn>>, raw: Bool }
+
+derive Clone for Custom
+
+/// The templates of an application, by name, and the filters and tags it added.
+pub struct Templates { names: List<String>, sources: List<String>, extras: List<Custom> }
 
 pub fn templates() -> Templates {
-  return Templates { names: List<String>.new(), sources: List<String>.new() }
+  return Templates { names: List<String>.new(), sources: List<String>.new(), extras: List<Custom>.new() }
+}
+
+fn reserved(name: view String) -> Bool {
+  let words = ["if", "elif", "else", "for", "block", "extends", "include", "safe", "escape", "upper", "lower", "capitalize", "title", "trim", "length", "default", "truncate", "join", "first", "last", "urlencode", "yesno", "pluralize", "add"]
+  for i in 0..words.len() {
+    if name.eq(String.from(words[i])) { return true }
+  }
+  return name.starts_with("end")
+}
+
+fn custom_name(name: view String) -> Bool {
+  if name.is_empty() || reserved(name) { return false }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if !((b >= 97 && b <= 122) || b == 95 || (i > 0 && b >= 48 && b <= 57)) { return false }
+  }
+  return true
 }
 
 impl Templates {
+  /// A filter of your own: `{{ price|money }}` or `{{ price|money:'EUR' }}` calls `run(value, argument)`, the
+  /// argument being empty when none is given. The result is escaped as any text, unless the last filter is
+  /// `safe`. A name already taken by a built-in filter or tag is refused, as is a malformed one; false then.
+  fn filter(mut self, name: view String, run: shared fn(view String, view String) -> String) -> Bool {
+    if !custom_name(name) || self.has_custom(name) { return false }
+    self.extras.push(Custom { name: name.clone(), filter: Some(Shared.new(FilterFn { run: move run })), tag: None, raw: false })
+    return true
+  }
+
+  /// A tag of your own: `{% greet user.name, 'hello' %}` calls `run` with the arguments, separated by commas and
+  /// evaluated as in `{{ }}`. What it returns is escaped.
+  fn tag(mut self, name: view String, run: shared fn(view List<String>) -> String) -> Bool {
+    if !custom_name(name) || self.has_custom(name) { return false }
+    self.extras.push(Custom { name: name.clone(), filter: None, tag: Some(Shared.new(TagFn { run: move run })), raw: false })
+    return true
+  }
+
+  /// Like `tag`, but what it returns is written as it is: it must escape whatever it takes from users itself
+  /// (`templates.escape`).
+  fn html_tag(mut self, name: view String, run: shared fn(view List<String>) -> String) -> Bool {
+    if !custom_name(name) || self.has_custom(name) { return false }
+    self.extras.push(Custom { name: name.clone(), filter: None, tag: Some(Shared.new(TagFn { run: move run })), raw: true })
+    return true
+  }
+
+  fn has_custom(view self, name: view String) -> Bool {
+    for i in 0..self.extras.len() {
+      if self.extras.at(i).name.eq(name) { return true }
+    }
+    return false
+  }
+
   fn add(mut self, name: view String, source: view String) {
     self.names.push(String.from(name))
     self.sources.push(String.from(source))
@@ -213,7 +271,11 @@ fn parse(all: view List<Piece>, at: mut Int, depth: Int) -> Result<List<Node>, S
       out.push(move node)
       continue
     }
-    return Err("unknown tag `{word}`")
+    // whether the application has such a tag is known when the page is drawn
+    var node = leaf(7, rest)
+    node.name = String.from(word)
+    out.push(move node)
+    continue
   }
   return Ok(move out)
 }
@@ -256,7 +318,7 @@ fn parse_source(source: view String) -> Result<List<Node>, String> {
 
 // ───────────────────────── expressions ─────────────────────────
 
-struct Scope { data: json.Value, locals: List<json.Member>, links: List<Link> }
+struct Scope { data: json.Value, locals: List<json.Member>, links: List<Link>, extras: List<Custom> }
 
 fn string_value(s: view String) -> json.Value { return json.Value.Str(String.from(s)) }
 
@@ -491,6 +553,17 @@ fn filtered(env: view Scope, value: view json.Value, step: view String) -> Resul
     if !text.parse_int(left) || !given || !shown(argument).parse_int(right) { return Err("the add filter takes whole numbers") }
     return Ok(json.Value.Int(left + right))
   }
+  for i in 0..env.extras.len() {
+    if !env.extras.at(i).name.eq(name) { continue }
+    match env.extras.at(i).filter {
+      Some(found) => {
+        var wanted = String.new()
+        if given { wanted = shown(argument) }
+        return Ok(string_value(found.get().run(text, wanted)))
+      }
+      None => {}
+    }
+  }
   return Err("unknown filter: {name}")
 }
 
@@ -634,6 +707,29 @@ fn emit(templates: view Templates, env: mut Scope, nodes: view List<Node>, block
     } else if kind == 4 {
       let own = blocks.names.index_of(nodes.at(i).text)
       if own >= 0 { emit(templates, env, blocks.bodies.at(own), blocks, depth + 1, out)? } else { emit(templates, env, nodes.at(i).body, blocks, depth, out)? }
+    } else if kind == 7 {
+      var place = -1
+      for k in 0..env.extras.len() {
+        if env.extras.at(k).name.eq(nodes.at(i).name) && env.extras.at(k).tag.is_some() { place = k }
+      }
+      if place < 0 { return Err("unknown tag `{nodes.at(i).name}`") }
+      var arguments = List<String>.new()
+      var rest = nodes.at(i).text.clone()
+      while !rest.is_empty() {
+        var comma = outside(rest, ",")
+        if comma < 0 { comma = rest.len() }
+        let part = trimmed(rest, 0, comma)
+        var next = comma + 1
+        if next > rest.len() { next = rest.len() }
+        rest = trimmed(rest, next, rest.len())
+        arguments.push(shown(evaluate(env, part)?))
+      }
+      var made = String.new()
+      match env.extras.at(place).tag {
+        Some(found) => { made = found.get().run(arguments) }
+        None => {}
+      }
+      if env.extras.at(place).raw { out.push_str(made) } else { out.push_str(escape(made)) }
     } else if kind == 5 {
       let found = templates.find(nodes.at(i).text)
       if found < 0 { return Err("no template '{nodes.at(i).text}'") }
@@ -650,7 +746,7 @@ pub fn render(templates: view Templates, name: view String, data: json.Value, li
   var current = String.from(name)
   var copies = List<Link>.new()
   for i in 0..links.len() { copies.push(Link { endpoint: links.at(i).endpoint.clone(), rule: links.at(i).rule.clone() }) }
-  var env = Scope { data: move data, locals: List<json.Member>.new(), links: move copies }
+  var env = Scope { data: move data, locals: List<json.Member>.new(), links: move copies, extras: templates.extras.clone() }
   for depth in 0..20 {
     let found = templates.find(current)
     if found < 0 { return Err("no template '{current}'") }

@@ -5,6 +5,7 @@ import paginator
 import security
 import std.env
 import std.http.server
+import yurt
 
 test "pages clamp their number and elide the middle" {
   var items = List<Int>.new()
@@ -86,4 +87,12 @@ test "check, changepassword and commands of the application" {
   let _ = env.set("YURT_PASSWORD", "a quiet long river").unwrap()
   assert_eq(manage.run(database, plan, change), 0)
   assert(accounts.authenticate(database, accounts.roles(), "ada", "a quiet long river").is_some())
+}
+
+test "a redirect never carries a control character into the header" {
+  let fine = yurt.redirect("/polls/1/")
+  assert(fine.status == 303)
+  assert(fine.headers.at(0).1.eq("/polls/1/"))
+  let split = yurt.redirect("/x\r\nSet-Cookie: a=b")
+  assert(split.headers.at(0).1.eq("/"))
 }

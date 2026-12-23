@@ -427,9 +427,14 @@ impl < S > server.Handler for App<S> {
   }
 }
 
+/// A 303 to `location`. One with a line break or another control character would split the header: it goes home.
 pub fn redirect(location: view String) -> Response {
   var answer = server.empty(303)
-  server.add_header(answer, "Location", location)
+  var target = location.clone()
+  for i in 0..location.len() {
+    if location.byte(i) < 32 || location.byte(i) == 127 { target = String.from("/") }
+  }
+  server.add_header(answer, "Location", target)
   return move answer
 }
 

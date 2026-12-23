@@ -27,6 +27,8 @@ pub struct Field {
   index: Bool,
   /// the index also keeps the values in order
   ordered: Bool,
+  /// what deleting the referenced row does to a row holding it: 0 refuses, 1 deletes it too, 2 empties the field
+  on_delete: Int,
 }
 
 derive Clone for Field
@@ -43,6 +45,7 @@ fn field(name: view String, kind: Kind, limit: Int) -> Field {
     initial: String.new(),
     index: false,
     ordered: false,
+    on_delete: 0,
   }
 }
 
@@ -107,10 +110,19 @@ pub fn check_value(spec: view Field, input: view String) -> Result<String, Strin
   return Ok(move value)
 }
 
-/// The id of a row of `target`. A row that is referenced cannot be deleted.
+/// The id of a row of `target`. A row that is referenced cannot be deleted, unless the field says otherwise
+/// with `cascade` or `set_null`.
 pub fn reference(name: view String, target: view String) -> Field {
   var result = field(name, Kind.Reference, 20)
   result.target = target.clone()
+  return move result
+}
+
+/// A reference that at most one row can hold, as `OneToOneField`: each row of `target` has one row on this side.
+/// Read the other side with `first(model, name, id)`, or through the model's name in a query path.
+pub fn one_to_one(name: view String, target: view String) -> Field {
+  var result = reference(name, target)
+  result.unique = true
   return move result
 }
 
@@ -147,6 +159,23 @@ impl Field {
     var result = self.clone()
     result.index = true
     result.ordered = true
+    return move result
+  }
+
+  /// For a reference: deleting the referenced row deletes the rows that hold it too (`on_delete=CASCADE`),
+  /// and so on through the references to them. Their delete signals run.
+  fn cascade(view self) -> Field {
+    var result = self.clone()
+    result.on_delete = 1
+    return move result
+  }
+
+  /// For a reference: deleting the referenced row empties this field (`on_delete=SET_NULL`). The field becomes
+  /// optional.
+  fn set_null(view self) -> Field {
+    var result = self.clone()
+    result.on_delete = 2
+    result.required = false
     return move result
   }
 
@@ -258,6 +287,8 @@ pub enum Op {
   /// (owner, name, target): a many-to-many relation, kept in the link model `<owner>_<name>`.
   CreateRelation(String, String, String),
   DeleteModel(String),
+  /// (old, new): the rows, the references to the model and its many-to-many relations follow the new name.
+  RenameModel(String, String),
   AddField(String, Field),
   RemoveField(String, String),
   RenameField(String, String, String),
@@ -775,6 +806,31 @@ fn referenced_by(state: view State, name: view String) -> String {
   return String.new()
 }
 
+// whether the rows already stored satisfy a field that is being changed, so that a migration cannot leave
+// values that forms and checks would refuse
+fn check_stored(state: view State, at: Int, column: Int, spec: view Field) -> Result<Bool, String> {
+  let model = state.models.at(at)
+  match spec.kind {
+    Kind.Password => { return Ok(true) }
+    Kind.Boolean => {
+      for r in 0..model.rows.len() {
+        let value = model.rows.at(r).values.at(column)
+        if !value.eq("true") && !value.eq("false") { return Err("{model.name}.{spec.name}: row {model.rows.at(r).id} is not true or false") }
+      }
+      return Ok(true)
+    }
+    _ => {}
+  }
+  for r in 0..model.rows.len() {
+    let value = model.rows.at(r).values.at(column).clone()
+    var errors = validation.new()
+    let kept = clean(state, model, spec, value, model.rows.at(r).id, value, List<(String, String)>.new(), 1, errors)
+    if !validation.is_empty(errors) { return Err("{model.name}.{spec.name}: row {model.rows.at(r).id}: {validation.display(errors)}") }
+    if !kept.eq(value) { return Err("{model.name}.{spec.name}: row {model.rows.at(r).id} is not in the form the field stores") }
+  }
+  return Ok(true)
+}
+
 fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
   match op {
     Op.CreateModel(name, fields) => {
@@ -807,6 +863,25 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       if !user.is_empty() { return Err("model '{name}' is referenced by '{user}'") }
       let _ = state.models.remove(at)
     }
+    Op.RenameModel(old, fresh) => {
+      let at = model_index(state, old)
+      if at < 0 || state.models.at(at).junction { return Err("unknown model '{old}'") }
+      if !valid_name(fresh) || model_index(state, fresh) >= 0 { return Err("cannot rename '{old}' to '{fresh}'") }
+      for m in 0..state.models.len() {
+        let junction = state.models.at(m).junction
+        let owned = junction && state.models.at(m).fields.at(0).target.eq(old)
+        if owned {
+          let tail = state.models.at(m).name.slice(old.len(), state.models.at(m).name.len())
+          let link = "{fresh}{tail}"
+          if model_index(state, link) >= 0 { return Err("cannot rename '{old}': '{link}' exists") }
+          state.models[m].name = move link
+        }
+        for f in 0..state.models.at(m).fields.len() {
+          if state.models.at(m).fields.at(f).target.eq(old) { state.models[m].fields[f].target = fresh.clone() }
+        }
+      }
+      state.models[at].name = fresh.clone()
+    }
     Op.AddField(name, added) => {
       let at = model_index(state, name)
       if at < 0 { return Err("unknown model '{name}'") }
@@ -814,6 +889,21 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       if field_index(state.models.at(at).fields, added.name) >= 0 { return Err("field '{added.name}' already exists") }
       if added.required && added.initial.is_empty() && !state.models.at(at).rows.is_empty() {
         return Err("'{name}' has rows: the new field '{added.name}' needs a default or must be optional")
+      }
+      if added.unique && !added.initial.is_empty() && state.models.at(at).rows.len() > 1 {
+        return Err("'{name}' has rows: the unique field '{added.name}' cannot get the same default in all of them")
+      }
+      if !added.initial.is_empty() {
+        match added.kind {
+          Kind.Password => {}
+          _ => {
+            var errors = validation.new()
+            var probe = added.clone()
+            probe.unique = false
+            let kept = clean(state, state.models.at(at), probe, added.initial, 0, String.new(), List<(String, String)>.new(), 1, errors)
+            if !validation.is_empty(errors) || !kept.eq(added.initial) { return Err("the default of '{name}.{added.name}' is not a valid value: {validation.display(errors)}") }
+          }
+        }
       }
       state.models[at].fields.push(added.clone())
       for r in 0..state.models.at(at).rows.len() { state.models[at].rows[r].values.push(added.initial.clone()) }
@@ -840,6 +930,7 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       let _ = check_field(state, changed)?
       let column = field_index(state.models.at(at).fields, changed.name)
       if column < 0 { return Err("unknown field '{name}.{changed.name}'") }
+      let _ = check_stored(state, at, column, changed)?
       state.models[at].fields[column] = changed.clone()
     }
     Op.Transform(name, change) => {
@@ -912,6 +1003,7 @@ fn encode(state: view State) -> String {
       item.put_str("default", spec.initial)
       item.put_bool("index", spec.index)
       item.put_bool("ordered", spec.ordered)
+      item.put_int("on_delete", spec.on_delete)
       fields.push(item.value())
     }
     var rows = List<json.Value>.new()
@@ -1003,6 +1095,7 @@ fn decode(source: view String) -> Result<State, String> {
       spec.initial = string_of(item, "default")?
       spec.index = json.get_bool(item, "index").unwrap_or(false)
       spec.ordered = json.get_bool(item, "ordered").unwrap_or(false)
+      spec.on_delete = json.get_int(item, "on_delete").unwrap_or(0)
       model.fields.push(move spec)
     }
     let rows = items(entry, "rows")?
@@ -1540,6 +1633,8 @@ impl Database {
   fn compact_after(view self, lines: Int) { self.core.get().compact_after.store(lines) }
 
   /// False when there is no such row; an error when another model refers to it or a hook refuses.
+  /// Delete a row. Rows that hold a reference to it are refused (the default), deleted too (`cascade`) or have
+  /// the reference emptied (`set_null`); all of it is one commit. False when there is no such row.
   fn delete(view self, model: view String, id: Int) -> Result<Bool, String> {
     let row = match self.get(model, id) {
       Some(found) => { move found }
@@ -1547,32 +1642,140 @@ impl Database {
     }
     let event = Event { model: model.clone(), id: id, created: false, row: move row, database: self.handle(), relation: String.new() }
     let removed = delete_row(self.core, event)?
-    if removed { let _ = notify(self.core, 3, event) }
-    return Ok(removed)
+    for i in 0..removed.len() { let _ = notify(self.core, 3, removed.at(i)) }
+    return Ok(!removed.is_empty())
   }
 }
 
-fn delete_row(core: view Shared<Core>, event: view Event) -> Result<Bool, String> {
+// what deleting a row takes with it: the rows to delete, and the (model, id, column) to empty
+struct Reach { gone: List<(String, Int)>, emptied: List<(String, Int, Int)> }
+
+fn is_gone(plan: view Reach, model: view String, id: Int) -> Bool {
+  for i in 0..plan.gone.len() {
+    if plan.gone.at(i).1 == id && plan.gone.at(i).0.eq(model) { return true }
+  }
+  return false
+}
+
+// The rows that go when `model` row `id` does. Cascades are followed to a fixed point, then every other
+// reference to a row that goes must be one that is emptied: a reference that protects refuses the delete.
+fn deletion_plan(state: view State, model: view String, id: Int) -> Result<Reach, String> {
+  var plan = Reach { gone: List<(String, Int)>.new(), emptied: List<(String, Int, Int)>.new() }
+  plan.gone.push((model.clone(), id))
+  var next = 0
+  while next < plan.gone.len() {
+    let name = plan.gone.at(next).0.clone()
+    let key = "{plan.gone.at(next).1}"
+    next = next + 1
+    for m in 0..state.models.len() {
+      let other = state.models.at(m)
+      if other.junction { continue }
+      for f in 0..other.fields.len() {
+        let spec = other.fields.at(f)
+        match spec.kind {
+          Kind.Reference => {}
+          _ => { continue }
+        }
+        if !spec.target.eq(name) || spec.on_delete != 1 { continue }
+        let holders = ids_with(other, f, key)
+        for h in 0..holders.len() {
+          if !is_gone(plan, other.name, holders.at(h)) { plan.gone.push((other.name.clone(), holders.at(h))) }
+        }
+      }
+    }
+  }
+  for g in 0..plan.gone.len() {
+    let name = plan.gone.at(g).0.clone()
+    let key = "{plan.gone.at(g).1}"
+    for m in 0..state.models.len() {
+      let other = state.models.at(m)
+      if other.junction { continue }
+      for f in 0..other.fields.len() {
+        let spec = other.fields.at(f)
+        match spec.kind {
+          Kind.Reference => {}
+          _ => { continue }
+        }
+        if !spec.target.eq(name) || spec.on_delete == 1 { continue }
+        let holders = ids_with(other, f, key)
+        for h in 0..holders.len() {
+          if is_gone(plan, other.name, holders.at(h)) { continue }
+          if spec.on_delete == 2 { plan.emptied.push((other.name.clone(), holders.at(h), f)) } else {
+            return Err("it is referenced by {other.name} {holders.at(h)}")
+          }
+        }
+      }
+    }
+  }
+  return Ok(move plan)
+}
+
+fn plan_for(state: view State, model: view String, id: Int) -> Result<Option<Reach>, String> {
+  let at = model_index(state, model)
+  if at < 0 || row_index(state.models.at(at), id) < 0 { return Ok(None) }
+  let plan = deletion_plan(state, model, id)?
+  return Ok(Some(move plan))
+}
+
+// the events of the rows deleted together with the one asked for, which comes first
+fn delete_row(core: view Shared<Core>, event: view Event) -> Result<List<Event>, String> {
   if !enter(core) { return Err("the database is busy") }
   defer leave(core)
-  let found = core.get().state.with(|state| deletable(state, event.model, event.id))?
-  if !found { return Ok(false) }
-  match notify(core, 2, event) {
-    Some(problem) => { return Err(move problem) }
-    None => {}
+  var events = List<Event>.new()
+  let planned = core.get().state.with(|state| plan_for(state, event.model, event.id))?
+  let plan = match move planned {
+    Some(found) => { move found }
+    None => { return Ok(move events) }
   }
-  let links = core.get().state.with(|state| links_of(state, event.model, event.id))
+  events.push(Event { model: event.model.clone(), id: event.id, created: false, row: event.row.clone(), database: event.database.handle(), relation: String.new() })
+  for i in 1..plan.gone.len() {
+    let name = plan.gone.at(i).0.clone()
+    let seen = core.get().state.with(|state| {
+      let at = model_index(state, name)
+      return make_row(state.models.at(at), state.models.at(at).rows.at(row_index(state.models.at(at), plan.gone.at(i).1)))
+    })
+    events.push(Event { model: name.clone(), id: plan.gone.at(i).1, created: false, row: move seen, database: event.database.handle(), relation: String.new() })
+  }
+  for i in 0..events.len() {
+    match notify(core, 2, events.at(i)) {
+      Some(problem) => { return Err(move problem) }
+      None => {}
+    }
+  }
   var lines = List<String>.new()
+  var links = List<(String, Int)>.new()
+  for i in 0..plan.gone.len() {
+    let found = core.get().state.with(|state| links_of(state, plan.gone.at(i).0, plan.gone.at(i).1))
+    for k in 0..found.len() { links.push((found.at(k).0.clone(), found.at(k).1)) }
+  }
+  var emptied = List<(String, Int, List<String>)>.new()
+  for i in 0..plan.emptied.len() {
+    let name = plan.emptied.at(i).0.clone()
+    let values = core.get().state.with(|state| {
+      let at = model_index(state, name)
+      var current = state.models.at(at).rows.at(row_index(state.models.at(at), plan.emptied.at(i).1)).values.clone()
+      current[plan.emptied.at(i).2] = String.new()
+      return move current
+    })
+    var encoded = List<json.Value>.new()
+    for v in 0..values.len() { encoded.push(json.Value.Str(values.at(v).clone())) }
+    lines.push("\"m\":{quoted(name)},\"id\":{plan.emptied.at(i).1},\"v\":{json.to_string(json.Value.Arr(move encoded))}")
+    emptied.push((name.clone(), plan.emptied.at(i).1, move values))
+  }
   for i in 0..links.len() { lines.push("\"m\":{quoted(links.at(i).0)},\"del\":{links.at(i).1}") }
-  lines.push("\"m\":{quoted(event.model)},\"del\":{event.id}")
+  for i in 0..plan.gone.len() { lines.push("\"m\":{quoted(plan.gone.at(i).0)},\"del\":{plan.gone.at(i).1}") }
   let _ = append(core, lines)?
   core.get().state.with(|state| {
+    for i in 0..emptied.len() {
+      let at = model_index(state, emptied.at(i).0)
+      put_row(state, at, emptied.at(i).1, emptied.at(i).2)
+    }
     for i in 0..links.len() { drop_row(state, links.at(i).0, links.at(i).1) }
-    drop_row(state, event.model, event.id)
+    for i in 0..plan.gone.len() { drop_row(state, plan.gone.at(i).0, plan.gone.at(i).1) }
     return 0
   })
   tidy(core)
-  return Ok(true)
+  return Ok(move events)
 }
 
 fn drop_row(state: mut State, model: view String, id: Int) {
@@ -1598,30 +1801,6 @@ fn links_of(state: view State, model: view String, id: Int) -> List<(String, Int
     }
   }
   return move out
-}
-
-fn deletable(state: view State, model: view String, id: Int) -> Result<Bool, String> {
-  let at = model_index(state, model)
-  if at < 0 { return Ok(false) }
-  if row_index(state.models.at(at), id) < 0 { return Ok(false) }
-  let key = "{id}"
-  for m in 0..state.models.len() {
-    let other = state.models.at(m)
-    if other.junction { continue }
-    for f in 0..other.fields.len() {
-      let spec = other.fields.at(f)
-      match spec.kind {
-        Kind.Reference => {
-          if !spec.target.eq(model) { continue }
-          for r in 0..other.rows.len() {
-            if other.rows.at(r).values.at(f).eq(key) { return Err("it is referenced by {other.name} {other.rows.at(r).id}") }
-          }
-        }
-        _ => {}
-      }
-    }
-  }
-  return Ok(true)
 }
 
 // the new values of a row, checked; `hashed` holds the passwords already derived
@@ -1819,7 +1998,7 @@ impl Database {
   fn query(view self, model: view String) -> Query {
     return Query {
       database: self.handle(), model: model.clone(), clauses: List<Clause>.new(), order: List<String>.new(),
-      related: List<String>.new(), most: -1, skip: 0, from: String.new(),
+      related: List<String>.new(), most: -1, skip: 0, from: String.new(), notes: List<Note>.new(),
     }
   }
 }
@@ -1840,7 +2019,14 @@ pub struct Query {
   skip: Int,
   /// where `page_after` resumes
   from: String,
+  /// values computed from the rows that relate to each row
+  notes: List<Note>,
 }
+
+/// An annotation: `kind` is count, sum, min or max of `field` over the rows `path` reaches.
+struct Note { name: String, path: String, kind: String, field: String }
+
+derive Clone for Note
 
 /// One page of a query and the cursor of the next one, "" on the last page.
 pub struct CursorPage { rows: List<Row>, next: String }
@@ -1858,6 +2044,7 @@ impl Query {
     return Query {
       database: self.database.handle(), model: self.model.clone(), clauses: self.clauses.clone(),
       order: self.order.clone(), related: self.related.clone(), most: self.most, skip: self.skip, from: self.from.clone(),
+      notes: self.notes.clone(),
     }
   }
 
@@ -1914,6 +2101,101 @@ impl Query {
     var next = self.copy()
     next.related.push(reference.clone())
     return move next
+  }
+
+  /// Add a column `name` with how many rows `relation` reaches from each row: a many-to-many name, or the name
+  /// of a model that refers to this one (`annotate(Count("book"))`). It can be filtered, ordered by, grouped and
+  /// summed like a field.
+  fn annotate_count(view self, name: view String, relation: view String) -> Query {
+    return self.note(name, relation, "count", "")
+  }
+
+  /// Add a column `name` with the sum of `field` over the rows `relation` reaches; 0 when there are none.
+  fn annotate_sum(view self, name: view String, relation: view String, field_name: view String) -> Query {
+    return self.note(name, relation, "sum", field_name)
+  }
+
+  /// Add a column with the smallest value of `field` over the rows `relation` reaches; empty when there are none.
+  fn annotate_min(view self, name: view String, relation: view String, field_name: view String) -> Query {
+    return self.note(name, relation, "min", field_name)
+  }
+
+  /// Add a column with the largest value of `field` over the rows `relation` reaches; empty when there are none.
+  fn annotate_max(view self, name: view String, relation: view String, field_name: view String) -> Query {
+    return self.note(name, relation, "max", field_name)
+  }
+
+  fn note(view self, name: view String, relation: view String, kind: view String, field_name: view String) -> Query {
+    var next = self.copy()
+    next.notes.push(Note { name: name.clone(), path: relation.clone(), kind: kind.clone(), field: field_name.clone() })
+    return move next
+  }
+
+  /// Set `pairs` on every row of the query, all or none. Returns how many rows changed.
+  fn update(view self, pairs: view List<(String, String)>) -> Result<Int, String> {
+    let changed = Atomic<Int>.new(0)
+    let _ = self.database.atomic(|tx| {
+      var again = self.copy()
+      again.database = tx.handle()
+      let rows = again.all()?
+      for i in 0..rows.len() {
+        match tx.update(self.model, rows.at(i).id, pairs) {
+          Ok(_) => {}
+          Err(errors) => { return Err("{self.model} {rows.at(i).id}: {validation.display(errors)}") }
+        }
+      }
+      changed.store(rows.len())
+      return Ok(true)
+    })?
+    return Ok(changed.load())
+  }
+
+  /// Add `delta` to a whole-number field of every row, read and written in one commit so that no change is lost
+  /// (`update(field=F(field) + delta)`). Returns how many rows changed.
+  fn increment(view self, field_name: view String, delta: Int) -> Result<Int, String> {
+    let changed = Atomic<Int>.new(0)
+    let _ = self.database.atomic(|tx| {
+      var again = self.copy()
+      again.database = tx.handle()
+      let fields = tx.fields(self.model)
+      let column = field_index(fields, field_name)
+      if column < 0 { return Err("{self.model} has no field '{field_name}'") }
+      match fields.at(column).kind {
+        Kind.Integer => {}
+        _ => { return Err("{self.model}.{field_name} is not a whole number") }
+      }
+      let rows = again.all()?
+      for i in 0..rows.len() {
+        let current = rows.at(i).int(field_name)
+        if (delta > 0 && current > 4611686018427387903 - delta) || (delta < 0 && current < -4611686018427387903 - delta) {
+          return Err("{self.model} {rows.at(i).id}: '{field_name}' would overflow")
+        }
+        var pair = List<(String, String)>.new()
+        pair.push((field_name.clone(), "{current + delta}"))
+        match tx.update(self.model, rows.at(i).id, pair) {
+          Ok(_) => {}
+          Err(errors) => { return Err("{self.model} {rows.at(i).id}: {validation.display(errors)}") }
+        }
+      }
+      changed.store(rows.len())
+      return Ok(true)
+    })?
+    return Ok(changed.load())
+  }
+
+  /// Delete the rows of the query as `Database.delete` does each one (cascades included), all or none. Returns
+  /// how many rows the query matched.
+  fn delete(view self) -> Result<Int, String> {
+    let matched = Atomic<Int>.new(0)
+    let _ = self.database.atomic(|tx| {
+      var again = self.copy()
+      again.database = tx.handle()
+      let rows = again.all()?
+      for i in 0..rows.len() { let _ = tx.delete(self.model, rows.at(i).id)? }
+      matched.store(rows.len())
+      return Ok(true)
+    })?
+    return Ok(matched.load())
   }
 
   fn all(view self) -> Result<List<Row>, String> {
@@ -2286,9 +2568,57 @@ fn satisfies(found: view String, lookup: view String, wanted: view String) -> Bo
 
 struct Test { path: List<String>, lookup: String, value: String, negated: Bool, group: Int }
 
-fn passes(state: view State, at: Int, slot: Int, test: view Test) -> Result<Bool, String> {
+fn note_at(notes: view List<Note>, name: view String) -> Int {
+  for i in 0..notes.len() {
+    if notes.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+// the value of an annotation on one row
+fn note_value(state: view State, at: Int, slot: Int, note: view Note) -> Result<String, String> {
+  var path = split_path(note.path)
+  if note.kind.eq("count") {
+    let _ = check_path(state, at, path, 0)?
+    var found = List<String>.new()
+    let _ = reach(state, at, slot, path, 0, found)?
+    return Ok("{found.len()}")
+  }
+  path.push(note.field.clone())
+  let _ = check_path(state, at, path, 0)?
   var found = List<String>.new()
-  let _ = reach(state, at, slot, test.path, 0, found)?
+  let _ = reach(state, at, slot, path, 0, found)?
+  var total = 0
+  var best = 0
+  var seen = false
+  for i in 0..found.len() {
+    if found.at(i).is_empty() { continue }
+    var number = 0
+    if !found.at(i).parse_int(number) { return Err("annotation '{note.name}': '{note.field}' is not a number") }
+    total = total + number
+    if !seen || (note.kind.eq("min") && number < best) || (note.kind.eq("max") && number > best) { best = number }
+    seen = true
+  }
+  if note.kind.eq("sum") { return Ok("{total}") }
+  if !seen { return Ok(String.new()) }
+  return Ok("{best}")
+}
+
+// what a path reaches from a row, an annotation by its name
+fn values_of(state: view State, at: Int, slot: Int, path: view List<String>, notes: view List<Note>, out: mut List<String>) -> Result<Bool, String> {
+  if path.len() == 1 {
+    let place = note_at(notes, path.at(0))
+    if place >= 0 {
+      out.push(note_value(state, at, slot, notes.at(place))?)
+      return Ok(true)
+    }
+  }
+  return reach(state, at, slot, path, 0, out)
+}
+
+fn passes(state: view State, at: Int, slot: Int, test: view Test, notes: view List<Note>) -> Result<Bool, String> {
+  var found = List<String>.new()
+  let _ = values_of(state, at, slot, test.path, notes, found)?
   var matched = false
   if test.lookup.eq("isnull") {
     var empty = true
@@ -2463,12 +2793,12 @@ fn step(index: view Index, cursor: mut Cursor) -> Int {
   return id
 }
 
-fn matches(state: view State, at: Int, slot: Int, tests: view List<Test>, groups: Int) -> Result<Bool, String> {
+fn matches(state: view State, at: Int, slot: Int, tests: view List<Test>, groups: Int, notes: view List<Note>) -> Result<Bool, String> {
   var any = List<Bool>.new()
   for g in 0..groups { any.push(false) }
   for i in 0..tests.len() {
     let test = tests.at(i)
-    let passed = passes(state, at, slot, test)?
+    let passed = passes(state, at, slot, test, notes)?
     if test.group == 0 {
       if !passed { return Ok(false) }
     } else if passed {
@@ -2481,11 +2811,11 @@ fn matches(state: view State, at: Int, slot: Int, tests: view List<Test>, groups
   return Ok(true)
 }
 
-fn sort_keys(state: view State, at: Int, slot: Int, orders: view List<List<String>>) -> Result<List<String>, String> {
+fn sort_keys(state: view State, at: Int, slot: Int, orders: view List<List<String>>, notes: view List<Note>) -> Result<List<String>, String> {
   var keys = List<String>.new()
   for i in 0..orders.len() {
     var found = List<String>.new()
-    let _ = reach(state, at, slot, orders.at(i), 0, found)?
+    let _ = values_of(state, at, slot, orders.at(i), notes, found)?
     if found.is_empty() { keys.push(String.new()) } else { keys.push(found.at(0).clone()) }
   }
   return Ok(move keys)
@@ -2494,6 +2824,13 @@ fn sort_keys(state: view State, at: Int, slot: Int, orders: view List<List<Strin
 fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, String> {
   let at = model_index(state, query.model)
   if at < 0 { return Err("unknown model {query.model}") }
+  for n in 0..query.notes.len() {
+    let note = query.notes.at(n)
+    if !valid_name(note.name) || field_index(state.models.at(at).fields, note.name) >= 0 || note_at(query.notes, note.name) != n {
+      return Err("{query.model}: '{note.name}' cannot name an annotation")
+    }
+    if !note.kind.eq("count") && note.field.is_empty() { return Err("{query.model}: annotation '{note.name}' needs a field") }
+  }
   var tests = List<Test>.new()
   var groups = 0
   for i in 0..query.clauses.len() {
@@ -2501,7 +2838,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
     var path = split_path(clause.path)
     var lookup = String.from("exact")
     if path.len() > 1 && operator(path.at(path.len() - 1)) { lookup = path.remove(path.len() - 1) }
-    let _ = check_path(state, at, path, 0)?
+    if !(path.len() == 1 && note_at(query.notes, path.at(0)) >= 0) { let _ = check_path(state, at, path, 0)? }
     if clause.group > groups { groups = clause.group }
     tests.push(Test { path: move path, lookup: move lookup, value: clause.value.clone(), negated: clause.negated, group: clause.group })
   }
@@ -2512,7 +2849,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
     let down = field_path.starts_with("-")
     if down { field_path = field_path.slice(1, field_path.len()) }
     let path = split_path(field_path)
-    let _ = check_path(state, at, path, 0)?
+    if !(path.len() == 1 && note_at(query.notes, path.at(0)) >= 0) { let _ = check_path(state, at, path, 0)? }
     orders.push(move path)
     descending.push(down)
   }
@@ -2538,8 +2875,8 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
       let id = step(index, cursor)
       if id < 0 { break }
       let r = row_index(model, id)
-      if !matches(state, at, r, tests, groups)? { continue }
-      let keys = sort_keys(state, at, r, orders)?
+      if !matches(state, at, r, tests, groups, query.notes)? { continue }
+      let keys = sort_keys(state, at, r, orders, query.notes)?
       match position {
         Some(from) => { if !is_after(keys, id, from, descending) { continue } }
         None => {}
@@ -2558,8 +2895,8 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
         Some(ids) => { r = row_index(model, ids.at(n)) }
         None => {}
       }
-      if !matches(state, at, r, tests, groups)? { continue }
-      let keys = sort_keys(state, at, r, orders)?
+      if !matches(state, at, r, tests, groups, query.notes)? { continue }
+      let keys = sort_keys(state, at, r, orders, query.notes)?
       match position {
         Some(from) => { if !is_after(keys, model.rows.at(r).id, from, descending) { continue } }
         None => {}
@@ -2575,6 +2912,10 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
     var row = kept.at(i).row.clone()
     for k in 0..query.related.len() {
       let _ = add_related(state, at, row_index(model, row.id), query.related.at(k), row)?
+    }
+    for k in 0..query.notes.len() {
+      row.names.push(query.notes.at(k).name.clone())
+      row.values.push(note_value(state, at, row_index(model, row.id), query.notes.at(k))?)
     }
     out.push(Sorted { keys: kept.at(i).keys.clone(), row: move row })
     i = i + 1

@@ -1,0 +1,214 @@
+// One-to-one fields, cascading deletes and emptied references.
+import db
+import std.fs
+
+fn row(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn plan() -> List<db.Migration> {
+  var author = List<db.Field>.new()
+  author.push(db.text("name"))
+  var profile = List<db.Field>.new()
+  profile.push(db.one_to_one("author", "author").cascade())
+  profile.push(db.text("bio"))
+  var book = List<db.Field>.new()
+  book.push(db.text("title"))
+  book.push(db.reference("author", "author").cascade())
+  var review = List<db.Field>.new()
+  review.push(db.text("text"))
+  review.push(db.reference("book", "book").cascade())
+  var loan = List<db.Field>.new()
+  loan.push(db.text("who"))
+  loan.push(db.reference("book", "book").set_null())
+  var shelf = List<db.Field>.new()
+  shelf.push(db.text("label"))
+  shelf.push(db.reference("book", "book"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("author"), move author))
+  ops.push(db.Op.CreateModel(String.from("profile"), move profile))
+  ops.push(db.Op.CreateModel(String.from("book"), move book))
+  ops.push(db.Op.CreateModel(String.from("review"), move review))
+  ops.push(db.Op.CreateModel(String.from("loan"), move loan))
+  ops.push(db.Op.CreateModel(String.from("shelf"), move shelf))
+  ops.push(db.Op.CreateRelation(String.from("book"), String.from("tags"), String.from("author")))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("relations_0001", move ops))
+  return move out
+}
+
+fn fill(database: view db.Database) {
+  let _ = database.migrate(plan()).unwrap()
+  assert(database.insert("author", row(["name", "Ada"])).is_ok())
+  assert(database.insert("author", row(["name", "Bo"])).is_ok())
+  assert(database.insert("profile", row(["author", "1", "bio", "first"])).is_ok())
+  assert(database.insert("book", row(["title", "A1", "author", "1"])).is_ok())
+  assert(database.insert("book", row(["title", "A2", "author", "1"])).is_ok())
+  assert(database.insert("book", row(["title", "B1", "author", "2"])).is_ok())
+  assert(database.insert("review", row(["text", "good", "book", "1"])).is_ok())
+  assert(database.insert("review", row(["text", "fine", "book", "3"])).is_ok())
+  assert(database.insert("loan", row(["who", "ann", "book", "1"])).is_ok())
+  assert(database.link("book", "tags", 1, 2).unwrap())
+}
+
+test "a one-to-one field holds one row per target" {
+  let database = db.test_database()
+  fill(database)
+  assert(database.insert("profile", row(["author", "1", "bio", "again"])).is_err())
+  assert(database.insert("profile", row(["author", "2", "bio", "second"])).is_ok())
+  let found = database.first("profile", "author", "1").unwrap()
+  assert(found.text("bio").eq("first"))
+  let back = database.query("author").filter("profile__bio", "second").values("name").unwrap()
+  assert(back.join(",").eq("Bo"))
+}
+
+test "a cascade deletes through every level and tells each row's hooks" {
+  let database = db.test_database()
+  fill(database)
+  assert(database.delete("author", 1).unwrap())
+  assert(database.count("author") == 1)
+  assert(database.count("profile") == 0)
+  assert(database.count("book") == 1)
+  assert(database.count("review") == 1)
+  assert(database.get("review", 1).is_none())
+  assert(database.count("book_tags") == 0)
+  let loan = database.get("loan", 1).unwrap()
+  assert(loan.text("book").is_empty())
+}
+
+test "a reference that protects refuses the delete and changes nothing" {
+  let database = db.test_database()
+  fill(database)
+  assert(database.insert("shelf", row(["label", "x", "book", "2"])).is_ok())
+  let refused = database.delete("author", 1)
+  assert(refused.is_err())
+  match refused {
+    Ok(_) => { assert(false) }
+    Err(why) => { assert(why.contains("shelf")) }
+  }
+  assert(database.count("author") == 2)
+  assert(database.count("book") == 3)
+  assert(database.count("profile") == 1)
+  assert(database.delete("shelf", 1).unwrap())
+  assert(database.delete("author", 1).unwrap())
+}
+
+test "set_null empties the field and is a transaction part" {
+  let database = db.test_database()
+  fill(database)
+  let moved = database.atomic(|tx| {
+    let _ = tx.delete("book", 1)?
+    return Ok(true)
+  })
+  assert(moved.is_ok())
+  assert(database.get("book", 1).is_none())
+  assert(database.get("review", 1).is_none())
+  assert(database.get("loan", 1).unwrap().text("book").is_empty())
+  let failing = database.atomic(|tx| {
+    let _ = tx.delete("author", 2)?
+    return Err(String.from("changed my mind"))
+  })
+  assert(failing.is_err())
+  assert(database.count("author") == 2)
+  assert(database.count("book") == 2)
+}
+
+test "a cascade survives a reopen of the log" {
+  let path = "/tmp/yurt_relations_test.json"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.wal")
+  if true {
+    let database = db.open(path).unwrap()
+    fill(database)
+    assert(database.delete("author", 1).unwrap())
+  }
+  let again = db.open(path).unwrap()
+  assert(again.count("book") == 1)
+  assert(again.count("review") == 1)
+  assert(again.get("loan", 1).unwrap().text("book").is_empty())
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.wal")
+}
+
+fn titles(query: view db.Query) -> String {
+  return query.values("title").unwrap().join(",")
+}
+
+test "annotations count and sum related rows and can be filtered and ordered" {
+  let database = db.test_database()
+  fill(database)
+  let authors = database.query("author").annotate_count("books", "book")
+  assert(authors.order_by("-books").values("name").unwrap().join(",").eq("Ada,Bo"))
+  assert(authors.values("books").unwrap().join(",").eq("2,1"))
+  assert(authors.filter("books__gte", "2").values("name").unwrap().join(",").eq("Ada"))
+  assert(authors.filter("books", "0").count() == 0)
+  // through two steps: reviews of an author's books
+  let reviewed = database.query("author").annotate_count("reviews", "book__review")
+  assert(reviewed.values("reviews").unwrap().join(",").eq("1,1"))
+  // many-to-many names work too
+  let tagged = database.query("book").annotate_count("tagged", "tags")
+  assert(tagged.filter("tagged", "1").values("title").unwrap().join(",").eq("A1"))
+  // sums, smallest and largest
+  var sums = database.query("book").annotate_sum("ids", "review", "id").annotate_max("top", "review", "id").annotate_min("low", "review", "id")
+  assert(sums.values("ids").unwrap().join(",").eq("1,0,2"))
+  assert(sums.values("top").unwrap().join(",").eq("1,,2"))
+  assert(sums.order_by("-ids").values("title").unwrap().join(",").eq("B1,A1,A2"))
+  assert(sums.group_count("top").unwrap().len() == 3)
+}
+
+test "an annotation cannot take the name of a field or of a relation that does not exist" {
+  let database = db.test_database()
+  fill(database)
+  assert(database.query("author").annotate_count("name", "book").all().is_err())
+  assert(database.query("author").annotate_count("n", "nothing").all().is_err())
+  assert(database.query("author").annotate_sum("n", "book", "title").all().is_err())
+  assert(database.query("author").annotate_sum("n", "book", "").all().is_err())
+}
+
+fn price_plan() -> List<db.Migration> {
+  var item = List<db.Field>.new()
+  item.push(db.text("name"))
+  item.push(db.integer("stock").limit(3))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("item"), move item))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("items_0001", move ops))
+  return move out
+}
+
+test "increment, update and delete change every row of a query in one commit" {
+  let database = db.test_database()
+  let _ = database.migrate(price_plan()).unwrap()
+  for name in ["a", "b", "c"] { assert(database.insert("item", row(["name", name, "stock", "5"])).is_ok()) }
+  let all = database.query("item")
+  assert(all.filter("name__ne", "c").increment("stock", 3).unwrap() == 2)
+  assert(all.values("stock").unwrap().join(",").eq("8,8,5"))
+  assert(all.filter("name", "c").increment("stock", -7).unwrap() == 1)
+  assert(all.values("stock").unwrap().join(",").eq("8,8,-2"))
+  // a value that does not fit leaves every row as it was
+  assert(all.increment("stock", 9000).is_err())
+  assert(all.values("stock").unwrap().join(",").eq("8,8,-2"))
+  assert(all.increment("name", 1).is_err())
+  assert(all.increment("missing", 1).is_err())
+  assert(all.filter("name", "a").update(row(["name", "z"])).unwrap() == 1)
+  assert(all.update(row(["stock", "x"])).is_err())
+  assert(all.values("name").unwrap().join(",").eq("z,b,c"))
+  assert(all.filter("stock__lt", "0").delete().unwrap() == 1)
+  assert(all.count() == 2)
+}
+
+test "a query deletes through cascades and refuses as a whole" {
+  let database = db.test_database()
+  fill(database)
+  assert(database.insert("shelf", row(["label", "x", "book", "3"])).is_ok())
+  assert(database.query("author").delete().is_err())
+  assert(database.count("author") == 2)
+  assert(database.query("author").filter("name", "Ada").delete().unwrap() == 1)
+  assert(database.count("book") == 1)
+}

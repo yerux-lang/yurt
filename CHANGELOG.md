@@ -7,7 +7,13 @@ Tested with Yerux 3.2.7.
 - Templates: filters in `{{ }}`, `{% if %}` and `{% for %}` (`upper`, `lower`, `title`, `capitalize`, `trim`,
   `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`). Output is
   still escaped unless `|safe` is the last filter.
-- Security: `app.allow_hosts`, `app.redirect_https` and `app.conditional_get` (`ETag` and 304).
+- ORM: `db.one_to_one`, `Field.cascade()` and `Field.set_null()` (one commit; delete signals run for every row that goes),
+  `Query.annotate_count`, `annotate_sum`, `annotate_min` and `annotate_max` (filterable, orderable and groupable
+  columns), `Query.update`, `increment` and `delete` (all or none), `db.Op.RenameModel`.
+- Migrations: `AlterField` and `AddField` check the stored rows (kind, length, required, unique, choices,
+  references) and fail whole instead of leaving values the field would refuse. This tightens what was accepted.
+- Templates: `Templates.filter`, `tag` and `html_tag` for filters and tags of your own; `templates.escape`.
+- Security: `yurt.redirect` ignores a location with control characters; `app.allow_hosts`, `app.redirect_https` and `app.conditional_get` (`ETag` and 304).
 - Cache: `decr`, `has_key`, `touch`, `get_many`, `set_many`, `delete_many`.
 - Validators: `MultipleOf`, `Uuid`, `Ipv4`, `Decimal`, `Without`, `Printable`.
 - Test client: `set_header`.
