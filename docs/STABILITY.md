@@ -19,6 +19,7 @@ or change anything listed below, and a major release says how to move ([migratio
 
 ## What it does not cover
 
+- The modules `sqlorm` and `sqladmin`, which are experimental ([models on std.sql](SQL.md)).
 - The modules `wal`, `filelock` and `scaffold`, and the names listed in `tools/internal`: public only so that
   the modules of the library can call them.
 - Any other field of a public type.

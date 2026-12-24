@@ -1,0 +1,238 @@
+// A minimal admin for the models of `yurt.sqlorm` (experimental): list, add, change and delete, guarded by the
+// permissions `<model>.view`, `.add`, `.change` and `.delete`, with CSRF on every form.
+import auth
+import sqlorm as orm
+import template_engine as template
+import std.http.server
+
+const PAGE_ROWS: Int = 50
+
+struct Entry { model: String, columns: List<String> }
+
+derive Clone for Entry
+
+pub struct Site { prefix: String, entries: List<Entry> }
+
+/// A site served under `prefix`, which begins and ends with "/".
+pub fn site(prefix: view String) -> Site { return Site { prefix: prefix.clone(), entries: List<Entry>.new() } }
+
+impl Site {
+  /// Show a model; `columns` are the ones listed (empty: all of them).
+  fn register(mut self, model: view String, columns: List<String>) {
+    self.entries.push(Entry { model: model.clone(), columns: move columns })
+  }
+}
+
+fn page(status: Int, title: view String, body: view String) -> server.Response {
+  let heading = template.escape(title)
+  return server.response(status, "text/html; charset=utf-8", "<!doctype html><meta charset=utf-8><title>{heading}</title><h1>{heading}</h1>{body}")
+}
+
+fn refused(status: Int) -> server.Response {
+  if status == 401 { return server.text(401, "sign in required") }
+  return server.text(status, "not allowed")
+}
+
+fn allowed(user: view Option<auth.User>, model: view String, action: Text) -> Bool {
+  return auth.require(user, "{model}.{action}").is_ok()
+}
+
+fn moved(location: view String) -> server.Response {
+  var answer = server.response(303, "text/plain", String.new())
+  answer.headers.push((String.from("Location"), location.clone()))
+  return move answer
+}
+
+fn model_of(store: mut orm.Store, name: view String) -> Option<orm.Model> {
+  match store.model(name) {
+    Some(found) => { return Some(found.clone()) }
+    None => { return None }
+  }
+}
+
+fn entry_of(site: view Site, name: view String) -> Int {
+  for i in 0..site.entries.len() {
+    if site.entries.at(i).model.eq(name) { return i }
+  }
+  return -1
+}
+
+/// Answer a request whose path starts with the prefix of the site. `user` is the signed-in user, if any. The
+/// store is locked for one operation at a time; the session and CSRF checks run outside that lock.
+pub fn handle(site: view Site, data: view Locked<orm.Store>, sessions: view auth.Auth, user: view Option<auth.User>, request: view server.Request) -> server.Response {
+  if !request.path.starts_with(site.prefix) { return server.text(404, "not found") }
+  if user.is_none() { return refused(401) }
+  var parts = List<String>.new()
+  for part in request.path.slice(site.prefix.len(), request.path.len()).split("/") {
+    if part.len() > 0 { parts.push(String.from(part)) }
+  }
+  if parts.len() == 0 { return index(site, user) }
+  let at = entry_of(site, parts.at(0))
+  if at < 0 || parts.len() > 2 { return server.text(404, "not found") }
+  let entry = site.entries.at(at).clone()
+  let known = data.with(|store| model_of(store, entry.model))
+  let model = match move known {
+    Some(found) => { move found }
+    None => { return server.text(500, "the model is not migrated") }
+  }
+  if parts.len() == 1 {
+    if !allowed(user, entry.model, "view") { return refused(403) }
+    return listing(site, data, user, entry, model, request)
+  }
+  var id = 0
+  var action = String.from("add")
+  if !parts.at(1).eq("add") {
+    if !parts.at(1).parse_int(id) || id <= 0 { return server.text(404, "not found") }
+    action = String.from("change")
+  }
+  var needed = action.clone()
+  var pairs = List<(String, String)>.new()
+  var token = String.new()
+  var wanted = String.new()
+  let posting = request.method.eq("POST")
+  if posting {
+    match server.form_urlencoded(request) {
+      Ok(fields) => {
+        for i in 0..fields.len() {
+          let pair = fields.at(i)
+          if pair.0.eq("csrf_token") { token = pair.1.clone() }
+          else if pair.0.eq("_action") { wanted = pair.1.clone() }
+          else { pairs.push((pair.0.clone(), pair.1.clone())) }
+        }
+      }
+      Err(_) => { return server.text(400, "bad form") }
+    }
+    if id > 0 && wanted.eq("delete") { needed = String.from("delete") }
+  } else if !request.method.eq("GET") && !request.method.eq("HEAD") {
+    return server.text(405, "method not allowed")
+  }
+  if auth.require(user, "{entry.model}.{needed}").is_err() { return refused(403) }
+  let back = "{site.prefix}{entry.model}/"
+  var problem = String.new()
+  if posting {
+    if !sessions.csrf_valid(request, token) { return server.text(403, "CSRF token missing or wrong") }
+    if needed.eq("delete") {
+      let outcome1 = data.with(|store| store.delete(entry.model, id))
+      match move outcome1 {
+        Ok(found) => {
+          if found { return moved(back) }
+          return server.text(404, "not found")
+        }
+        Err(failed) => { problem = move failed }
+      }
+    } else if id == 0 {
+      let outcome2 = data.with(|store| store.insert(entry.model, pairs))
+      match move outcome2 {
+        Ok(_) => { return moved(back) }
+        Err(failed) => { problem = move failed }
+      }
+    } else {
+      let outcome3 = data.with(|store| store.update(entry.model, id, pairs))
+      match move outcome3 {
+        Ok(found) => {
+          if found { return moved(back) }
+          return server.text(404, "not found")
+        }
+        Err(failed) => { problem = move failed }
+      }
+    }
+  }
+  return form(sessions, user, entry, model, data, id, pairs, problem, request)
+}
+
+fn index(site: view Site, user: view Option<auth.User>) -> server.Response {
+  var body = String.from("<ul>")
+  for i in 0..site.entries.len() {
+    let name = site.entries.at(i).model.clone()
+    if !allowed(user, name, "view") { continue }
+    let shown = template.escape(name)
+    body.push_str("<li><a href=\"{template.escape(site.prefix)}{shown}/\">{shown}</a></li>")
+  }
+  body.push_str("</ul>")
+  return page(200, "Data", body)
+}
+
+fn listing(site: view Site, data: view Locked<orm.Store>, user: view Option<auth.User>, entry: view Entry, model: view orm.Model, request: view server.Request) -> server.Response {
+  var columns = entry.columns.clone()
+  if columns.len() == 0 {
+    for i in 0..model.columns.len() { columns.push(model.columns.at(i).name.clone()) }
+  }
+  var number = 1
+  let asked = server.query_param(request, "p").unwrap_or(String.new())
+  if !asked.parse_int(number) || number < 1 || number > 1000000 { number = 1 }
+  // one row more than a page tells whether there is a next one
+  let wanted = orm.query(entry.model).limit(PAGE_ROWS + 1).offset((number - 1) * PAGE_ROWS)
+  let outcome4 = data.with(|store| store.all(wanted))
+  let rows = match move outcome4 {
+    Ok(found) => { move found }
+    Err(_) => { return server.text(500, "the rows cannot be read") }
+  }
+  let base = "{template.escape(site.prefix)}{template.escape(entry.model)}/"
+  var body = String.new()
+  if allowed(user, entry.model, "add") { body.push_str("<p><a href=\"{base}add/\">Add</a></p>") }
+  body.push_str("<table><thead><tr><th>id</th>")
+  for i in 0..columns.len() { body.push_str("<th>{template.escape(columns.at(i))}</th>") }
+  body.push_str("</tr></thead><tbody>")
+  let change = allowed(user, entry.model, "change")
+  for r in 0..min(rows.len(), PAGE_ROWS) {
+    let row = rows.at(r)
+    if change { body.push_str("<tr><td><a href=\"{base}{row.id}/\">{row.id}</a></td>") } else { body.push_str("<tr><td>{row.id}</td>") }
+    for i in 0..columns.len() {
+      let value = row.text(columns.at(i))
+      body.push_str("<td>{template.escape(value)}</td>")
+    }
+    body.push_str("</tr>")
+  }
+  body.push_str("</tbody></table>")
+  if number > 1 { body.push_str("<a href=\"?p={number - 1}\">Previous</a> ") }
+  if rows.len() > PAGE_ROWS { body.push_str("<a href=\"?p={number + 1}\">Next</a>") }
+  return page(200, entry.model, body)
+}
+
+fn form(sessions: view auth.Auth, user: view Option<auth.User>, entry: view Entry, model: view orm.Model, data: view Locked<orm.Store>, id: Int, pairs: view List<(String, String)>, problem: view String, request: view server.Request) -> server.Response {
+  var values = List<String>.new()
+  for i in 0..model.columns.len() { values.push(model.columns.at(i).initial.clone()) }
+  if id > 0 {
+    let outcome5 = data.with(|store| store.get(entry.model, id))
+    match move outcome5 {
+      Ok(found) => {
+        match found {
+          Some(row) => {
+            for i in 0..model.columns.len() { values.set(i, row.text(model.columns.at(i).name)) }
+          }
+          None => { return server.text(404, "not found") }
+        }
+      }
+      Err(_) => { return server.text(500, "the row cannot be read") }
+    }
+  }
+  // what was typed survives a refused save
+  for i in 0..model.columns.len() {
+    for k in 0..pairs.len() {
+      if pairs.at(k).0.eq(model.columns.at(i).name) { values.set(i, pairs.at(k).1.clone()) }
+    }
+  }
+  var status = 200
+  if !problem.is_empty() { status = 422 }
+  var answer = server.response(status, "text/html; charset=utf-8", String.new())
+  let token = match sessions.csrf(request, answer) {
+    Some(found) => { template.escape(found) }
+    None => { return server.text(503, "no session available") }
+  }
+  var title = "{entry.model} {id}"
+  if id == 0 { title = "new {entry.model}" }
+  let heading = template.escape(title)
+  var body = "<!doctype html><meta charset=utf-8><title>{heading}</title><h1>{heading}</h1>"
+  if !problem.is_empty() { body.push_str("<p role=\"alert\">{template.escape(problem)}</p>") }
+  body.push_str("<form method=\"post\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">")
+  for i in 0..model.columns.len() {
+    let name = template.escape(model.columns.at(i).name)
+    body.push_str("<p><label>{name} <input name=\"{name}\" value=\"{template.escape(values.at(i))}\"></label></p>")
+  }
+  body.push_str("<button>Save</button></form>")
+  if id > 0 && allowed(user, entry.model, "delete") {
+    body.push_str("<form method=\"post\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\"><input type=\"hidden\" name=\"_action\" value=\"delete\"><button>Delete</button></form>")
+  }
+  answer.body = move body
+  return move answer
+}

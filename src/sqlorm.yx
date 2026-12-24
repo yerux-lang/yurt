@@ -1,0 +1,953 @@
+// Models, versioned migrations and querysets over `std.sql` (experimental, like `std.sql` itself; Linux).
+//
+// Values always travel as bound parameters. The only names written into SQL text are the model and column names
+// of the program's own migrations and of its queries, and each is checked against the schema first.
+import std.sql
+import std.text as strings
+
+pub enum Kind { Integer, Float, Text, Boolean }
+
+derive Clone for Kind
+
+/// One column of a model. Every model also has `id`, an integer primary key that is never reused.
+pub struct Column {
+  name: String,
+  kind: Kind,
+  required: Bool,
+  unique: Bool,
+  index: Bool,
+  max_length: Int,
+  /// the value of a column the caller leaves out, and of the rows that exist when it is added
+  initial: String,
+  /// the model a reference points at
+  target: String,
+}
+
+derive Clone for Column
+
+fn column(name: view String, kind: Kind, limit: Int) -> Column {
+  return Column {
+    name: name.clone(), kind: kind, required: true, unique: false, index: false, max_length: limit,
+    initial: String.new(), target: String.new(),
+  }
+}
+
+pub fn text(name: view String) -> Column { return column(name, Kind.Text, 200) }
+
+pub fn long_text(name: view String) -> Column { return column(name, Kind.Text, 20000) }
+
+pub fn integer(name: view String) -> Column { return column(name, Kind.Integer, 40) }
+
+pub fn float(name: view String) -> Column { return column(name, Kind.Float, 40) }
+
+pub fn boolean(name: view String) -> Column {
+  var result = column(name, Kind.Boolean, 5)
+  result.initial = String.from("false")
+  return move result
+}
+
+/// The id of a row of `target`. The row must exist, and it cannot be deleted while it is referenced.
+pub fn reference(name: view String, target: view String) -> Column {
+  var result = column(name, Kind.Integer, 40)
+  result.target = target.clone()
+  result.index = true
+  return move result
+}
+
+impl Column {
+  fn optional(view self) -> Column {
+    var next = self.clone()
+    next.required = false
+    return move next
+  }
+
+  fn distinct(view self) -> Column {
+    var next = self.clone()
+    next.unique = true
+    return move next
+  }
+
+  fn indexed(view self) -> Column {
+    var next = self.clone()
+    next.index = true
+    return move next
+  }
+
+  fn limit(view self, most: Int) -> Column {
+    var next = self.clone()
+    next.max_length = most
+    return move next
+  }
+
+  fn with_default(view self, value: view String) -> Column {
+    var next = self.clone()
+    next.initial = value.clone()
+    return move next
+  }
+}
+
+pub struct Model { name: String, columns: List<Column> }
+
+derive Clone for Model
+
+/// One change of the schema.
+pub enum Op {
+  CreateModel(String, List<Column>),
+  DeleteModel(String),
+  /// (old, new): the rows, their ids and the references to the model follow.
+  RenameModel(String, String),
+  AddColumn(String, Column),
+  RemoveColumn(String, String),
+  /// (model, old, new)
+  RenameColumn(String, String, String),
+  /// Change the type, the rules or the indexes of a column; the values are converted or the migration fails.
+  AlterColumn(String, Column),
+}
+
+/// Migrations are applied in order, once, and remembered by name.
+pub struct Migration { name: String, ops: List<Op> }
+
+pub fn migration(name: view String, ops: List<Op>) -> Migration {
+  return Migration { name: name.clone(), ops: move ops }
+}
+
+/// A row as text: numbers as written, booleans "true" or "false", NULL as "" (`is_null` tells it apart).
+pub struct Record { id: Int, names: List<String>, values: List<String>, nulls: List<Bool> }
+
+impl Record {
+  fn text(view self, name: view String) -> String {
+    if name.eq("id") { return "{self.id}" }
+    for i in 0..self.names.len() {
+      if self.names.at(i).eq(name) { return self.values.at(i).clone() }
+    }
+    return String.new()
+  }
+
+  fn int(view self, name: view String) -> Int {
+    var number = 0
+    let value = self.text(name)
+    if !value.parse_int(number) { return 0 }
+    return number
+  }
+
+  fn flag(view self, name: view String) -> Bool { return self.text(name).eq("true") }
+
+  fn is_null(view self, name: view String) -> Bool {
+    for i in 0..self.names.len() {
+      if self.names.at(i).eq(name) { return self.nulls.at(i) }
+    }
+    return false
+  }
+}
+
+// ---- querysets ----
+
+struct Clause { lookup: String, value: String, negated: Bool }
+
+derive Clone for Clause
+
+/// A description of the rows wanted; `Store.all`, `first`, `count` and `delete_all` run it.
+pub struct Query { model: String, clauses: List<Clause>, order: String, most: Int, skip: Int }
+
+pub fn query(model: view String) -> Query {
+  return Query { model: model.clone(), clauses: List<Clause>.new(), order: String.new(), most: -1, skip: 0 }
+}
+
+impl Query {
+  fn copy(view self) -> Query {
+    return Query { model: self.model.clone(), clauses: self.clauses.clone(), order: self.order.clone(), most: self.most, skip: self.skip }
+  }
+
+  fn clause(view self, lookup: view String, value: view String, negated: Bool) -> Query {
+    var next = self.copy()
+    next.clauses.push(Clause { lookup: lookup.clone(), value: value.clone(), negated: negated })
+    return move next
+  }
+
+  /// Keep the rows matching `column__lookup`. Lookups: exact (the default), ne, lt, lte, gt, gte, icontains,
+  /// istartswith (both ignore ASCII case), in (values separated by commas) and isnull ("true" or "false").
+  fn filter(view self, lookup: view String, value: view String) -> Query { return self.clause(lookup, value, false) }
+
+  /// Drop the rows that match.
+  fn exclude(view self, lookup: view String, value: view String) -> Query { return self.clause(lookup, value, true) }
+
+  /// Columns separated by commas, each descending when it starts with "-". Without it, rows come by id.
+  fn order_by(view self, spec: view String) -> Query {
+    var next = self.copy()
+    next.order = spec.clone()
+    return move next
+  }
+
+  fn limit(view self, most: Int) -> Query {
+    var next = self.copy()
+    next.most = max(most, 0)
+    return move next
+  }
+
+  fn offset(view self, skip: Int) -> Query {
+    var next = self.copy()
+    next.skip = max(skip, 0)
+    return move next
+  }
+}
+
+// ---- names and values ----
+
+/// Lower case letters, digits and single underscores, starting with a letter, and not a word of SQL.
+pub fn valid_name(name: view String) -> Bool {
+  if name.is_empty() || name.len() > 60 || name.contains("__") { return false }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if !((b >= 97 && b <= 122) || (i > 0 && ((b >= 48 && b <= 57) || b == 95))) { return false }
+  }
+  let words = String.from(" select from where group having order by limit offset join inner left outer on as and or not null is in like between insert into values update set delete create table drop alter add column rename to index unique primary key default begin commit rollback transaction distinct all asc desc if exists true false ")
+  let probe = " {name} "
+  return !words.contains(probe)
+}
+
+fn sql_type(kind: view Kind) -> Text {
+  match kind {
+    Kind.Integer => { return "INTEGER" }
+    Kind.Float => { return "FLOAT" }
+    Kind.Text => { return "TEXT" }
+    Kind.Boolean => { return "INTEGER" }
+  }
+}
+
+// The value to bind for the text `input`, NULL when it is empty and the column allows it.
+fn convert(spec: view Column, input: view String) -> Result<sql.Value, String> {
+  var value = input.clone()
+  match spec.kind {
+    Kind.Text => {}
+    _ => { value = String.from(input.trim()) }
+  }
+  if value.is_empty() {
+    if spec.required { return Err("{spec.name}: this field is required") }
+    return Ok(sql.null())
+  }
+  if value.len() > spec.max_length { return Err("{spec.name}: at most {spec.max_length} bytes") }
+  match spec.kind {
+    Kind.Text => { return Ok(sql.text(value)) }
+    Kind.Integer => {
+      var number = 0
+      if !value.parse_int(number) { return Err("{spec.name}: enter a whole number") }
+      return Ok(sql.int(number))
+    }
+    Kind.Float => {
+      match strings.parse_float(value) {
+        Ok(number) => { return Ok(sql.float(number)) }
+        Err(_) => { return Err("{spec.name}: enter a number") }
+      }
+    }
+    Kind.Boolean => {
+      if value.eq("true") || value.eq("1") || value.eq("on") { return Ok(sql.int(1)) }
+      if value.eq("false") || value.eq("0") { return Ok(sql.int(0)) }
+      return Err("{spec.name}: enter true or false")
+    }
+  }
+}
+
+fn shown(kind: view Kind, value: view sql.Value) -> String {
+  match value {
+    sql.Value.Null => { return String.new() }
+    _ => {}
+  }
+  match kind {
+    Kind.Boolean => {
+      match value {
+        sql.Value.Int(n) => {
+          if n == 0 { return String.from("false") }
+          return String.from("true")
+        }
+        _ => {}
+      }
+    }
+    _ => {}
+  }
+  return sql.render(value)
+}
+
+fn run(db: mut sql.Database, statement: view String, args: view sql.Args) -> Result<Int, String> {
+  match db.execute_with(statement, args) {
+    Ok(changed) => { return Ok(changed) }
+    Err(problem) => { return Err("{problem}") }
+  }
+}
+
+fn command(db: mut sql.Database, statement: view String) -> Result<Int, String> {
+  let none = sql.args()
+  return run(db, statement, none)
+}
+
+fn read(db: mut sql.Database, statement: view String, args: view sql.Args) -> Result<sql.Rows, String> {
+  match db.query_with(statement, args) {
+    Ok(rows) => { return Ok(move rows) }
+    Err(problem) => { return Err("{problem}") }
+  }
+}
+
+fn model_at(models: view List<Model>, name: view String) -> Int {
+  for i in 0..models.len() {
+    if models.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+fn column_at(columns: view List<Column>, name: view String) -> Int {
+  for i in 0..columns.len() {
+    if columns.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+fn require_model(models: view List<Model>, name: view String) -> Result<Int, String> {
+  let at = model_at(models, name)
+  if at < 0 { return Err("no model {name} (run migrate first)") }
+  return Ok(at)
+}
+
+fn require_column(model: view Model, name: view String) -> Result<Int, String> {
+  let at = column_at(model.columns, name)
+  if at < 0 { return Err("{model.name} has no column {name}") }
+  return Ok(at)
+}
+
+// ---- schema changes ----
+
+fn index_name(model: view String, name: view String) -> String { return "ix_{model}__{name}" }
+
+fn create_index(db: mut sql.Database, model: view String, spec: view Column) -> Result<Int, String> {
+  if !spec.unique && !spec.index { return Ok(0) }
+  var kind = String.from("INDEX")
+  if spec.unique { kind = String.from("UNIQUE INDEX") }
+  return command(db, "CREATE {kind} {index_name(model, spec.name)} ON {model} ({spec.name})")
+}
+
+fn drop_index(db: mut sql.Database, model: view String, name: view String) -> Result<Int, String> {
+  return command(db, "DROP INDEX IF EXISTS {index_name(model, name)}")
+}
+
+fn check_spec(models: view List<Model>, model: view String, spec: view Column) -> Result<Int, String> {
+  if !valid_name(spec.name) || spec.name.eq("id") { return Err("{model}: invalid column name {spec.name}") }
+  if !spec.target.is_empty() && !spec.target.eq(model) && model_at(models, spec.target) < 0 {
+    return Err("{model}.{spec.name}: no model {spec.target}")
+  }
+  if !spec.initial.is_empty() {
+    match convert(spec, spec.initial) {
+      Ok(_) => {}
+      Err(problem) => { return Err("{model}: bad default, {problem}") }
+    }
+  }
+  return Ok(0)
+}
+
+fn row_count(db: mut sql.Database, model: view String) -> Result<Int, String> {
+  let none = sql.args()
+  let rows = read(db, "SELECT count(*) FROM {model}", none)?
+  return Ok(rows.get_int(0, 0))
+}
+
+// Fill the column just added to the rows that already exist.
+fn backfill(db: mut sql.Database, model: view String, spec: view Column) -> Result<Int, String> {
+  if spec.initial.is_empty() {
+    if spec.required && row_count(db, model)? > 0 { return Err("{model}.{spec.name}: a required column needs a default for the existing rows") }
+    return Ok(0)
+  }
+  var args = sql.args()
+  args.add(convert(spec, spec.initial)?)
+  return run(db, "UPDATE {model} SET {spec.name} = ?", args)
+}
+
+fn referrer(models: view List<Model>, name: view String) -> Option<String> {
+  for i in 0..models.len() {
+    let model = models.at(i)
+    if model.name.eq(name) { continue }
+    for k in 0..model.columns.len() {
+      if model.columns.at(k).target.eq(name) { return Some("{model.name}.{model.columns.at(k).name}") }
+    }
+  }
+  return None
+}
+
+fn alter_column(db: mut sql.Database, models: mut List<Model>, name: view String, spec: view Column) -> Result<Int, String> {
+  let at = require_model(models, name)?
+  var model = models.at(at).clone()
+  let k = require_column(model, spec.name)?
+  let _ = check_spec(models, name, spec)?
+  let old = model.columns.at(k).clone()
+  let temporary = String.from("yurt_new")
+  let _ = drop_index(db, name, old.name)?
+  let _ = command(db, "ALTER TABLE {name} ADD COLUMN {temporary} {sql_type(spec.kind)}")?
+  let none = sql.args()
+  let rows = read(db, "SELECT id, {old.name} FROM {name}", none)?
+  for i in 0..rows.len() {
+    var value = shown(old.kind, rows.value(i, 1))
+    if rows.is_null(i, 1) { value = spec.initial.clone() }
+    var args = sql.args()
+    args.add(convert(spec, value)?)
+    args.add(sql.int(rows.get_int(i, 0)))
+    if !spec.target.is_empty() && !value.is_empty() { let _ = referenced_row(db, spec.target, value)? }
+    let _ = run(db, "UPDATE {name} SET {temporary} = ? WHERE id = ?", args)?
+  }
+  let _ = command(db, "ALTER TABLE {name} DROP COLUMN {old.name}")?
+  let _ = command(db, "ALTER TABLE {name} RENAME COLUMN {temporary} TO {spec.name}")?
+  let _ = create_index(db, name, spec)?
+  model.columns.set(k, spec.clone())
+  models.set(at, move model)
+  return Ok(0)
+}
+
+fn referenced_row(db: mut sql.Database, target: view String, id: view String) -> Result<Int, String> {
+  var number = 0
+  if !id.parse_int(number) { return Err("no such {target}") }
+  var args = sql.args()
+  args.add(sql.int(number))
+  let rows = read(db, "SELECT id FROM {target} WHERE id = ?", args)?
+  if rows.len() == 0 { return Err("no {target} with id {number}") }
+  return Ok(number)
+}
+
+// Apply one operation to the schema held in memory and, unless `replay`, to the database.
+fn apply(db: mut sql.Database, models: mut List<Model>, op: view Op, replay: Bool) -> Result<Int, String> {
+  match op {
+    Op.CreateModel(name, columns) => {
+      if !valid_name(name) || name.starts_with("yurt_") { return Err("invalid model name {name}") }
+      if model_at(models, name) >= 0 { return Err("model {name} already exists") }
+      var definition = String.from("id INTEGER PRIMARY KEY")
+      for i in 0..columns.len() {
+        let spec = columns.at(i).clone()
+        let _ = check_spec(models, name, spec)?
+        for k in 0..i {
+          if columns.at(k).name.eq(spec.name) { return Err("{name}: column {spec.name} twice") }
+        }
+        definition.push_str(", {spec.name} {sql_type(spec.kind)}")
+      }
+      if !replay {
+        let _ = command(db, "CREATE TABLE {name} ({definition})")?
+        for i in 0..columns.len() { let _ = create_index(db, name, columns.at(i))? }
+      }
+      models.push(Model { name: name.clone(), columns: columns.clone() })
+    }
+    Op.DeleteModel(name) => {
+      let at = require_model(models, name)?
+      match referrer(models, name) {
+        Some(holder) => { return Err("{name} is referenced by {holder}") }
+        None => {}
+      }
+      if !replay { let _ = command(db, "DROP TABLE {name}")? }
+      let _ = models.remove(at)
+    }
+    Op.RenameModel(old, fresh) => {
+      let at = require_model(models, old)?
+      if !valid_name(fresh) || fresh.starts_with("yurt_") { return Err("invalid model name {fresh}") }
+      if model_at(models, fresh) >= 0 { return Err("model {fresh} already exists") }
+      var model = models.at(at).clone()
+      if !replay {
+        for i in 0..model.columns.len() { let _ = drop_index(db, old, model.columns.at(i).name)? }
+        let _ = command(db, "ALTER TABLE {old} RENAME TO {fresh}")?
+        for i in 0..model.columns.len() { let _ = create_index(db, fresh, model.columns.at(i))? }
+      }
+      model.name = fresh.clone()
+      models.set(at, move model)
+      for i in 0..models.len() {
+        var other = models.at(i).clone()
+        for k in 0..other.columns.len() {
+          if other.columns.at(k).target.eq(old) {
+            var spec = other.columns.at(k).clone()
+            spec.target = fresh.clone()
+            other.columns.set(k, move spec)
+          }
+        }
+        models.set(i, move other)
+      }
+    }
+    Op.AddColumn(name, spec) => {
+      let at = require_model(models, name)?
+      var model = models.at(at).clone()
+      let _ = check_spec(models, name, spec)?
+      if column_at(model.columns, spec.name) >= 0 { return Err("{name}: column {spec.name} already exists") }
+      if !replay {
+        let _ = command(db, "ALTER TABLE {name} ADD COLUMN {spec.name} {sql_type(spec.kind)}")?
+        let _ = backfill(db, name, spec)?
+        if !spec.target.is_empty() && !spec.initial.is_empty() && row_count(db, name)? > 0 {
+          let _ = referenced_row(db, spec.target, spec.initial)?
+        }
+        let _ = create_index(db, name, spec)?
+      }
+      model.columns.push(spec.clone())
+      models.set(at, move model)
+    }
+    Op.RemoveColumn(name, field) => {
+      let at = require_model(models, name)?
+      var model = models.at(at).clone()
+      let k = require_column(model, field)?
+      if !replay {
+        let _ = drop_index(db, name, field)?
+        let _ = command(db, "ALTER TABLE {name} DROP COLUMN {field}")?
+      }
+      let _ = model.columns.remove(k)
+      models.set(at, move model)
+    }
+    Op.RenameColumn(name, old, fresh) => {
+      let at = require_model(models, name)?
+      var model = models.at(at).clone()
+      let k = require_column(model, old)?
+      if !valid_name(fresh) || fresh.eq("id") || column_at(model.columns, fresh) >= 0 { return Err("{name}: invalid new column name {fresh}") }
+      var spec = model.columns.at(k).clone()
+      spec.name = fresh.clone()
+      if !replay {
+        let _ = drop_index(db, name, old)?
+        let _ = command(db, "ALTER TABLE {name} RENAME COLUMN {old} TO {fresh}")?
+        let _ = create_index(db, name, spec)?
+      }
+      model.columns.set(k, move spec)
+      models.set(at, move model)
+    }
+    Op.AlterColumn(name, spec) => {
+      if replay {
+        let at = require_model(models, name)?
+        var model = models.at(at).clone()
+        let k = require_column(model, spec.name)?
+        model.columns.set(k, spec.clone())
+        models.set(at, move model)
+      } else {
+        let _ = alter_column(db, models, name, spec)?
+      }
+    }
+  }
+  return Ok(0)
+}
+
+// ---- the store ----
+
+/// One open database. It is used by one thread at a time: to share it between requests, keep it in a `Locked`
+/// and do each unit of work inside one `with`.
+pub struct Store { db: sql.Database, models: List<Model> }
+
+pub fn open(path: view String) -> Result<Store, String> {
+  match sql.open(path) {
+    Ok(db) => { return Ok(Store { db: move db, models: List<Model>.new() }) }
+    Err(problem) => { return Err("{problem}") }
+  }
+}
+
+impl Store {
+  /// The names applied to this database, oldest first.
+  fn applied(mut self) -> Result<List<String>, String> {
+    let _ = command(self.db, "CREATE TABLE IF NOT EXISTS yurt_migrations (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+    let none = sql.args()
+    let rows = read(self.db, "SELECT name FROM yurt_migrations ORDER BY id", none)?
+    var names = List<String>.new()
+    for i in 0..rows.len() { names.push(rows.get_text(i, 0)) }
+    return Ok(move names)
+  }
+
+  /// Bring the database to the end of `plan` and learn its models: the number of migrations applied now. The
+  /// pending ones are applied all or none. The plan must begin with what the database already has.
+  fn migrate(mut self, plan: view List<Migration>) -> Result<Int, String> {
+    if self.db.in_transaction() { return Err("migrate cannot run inside a transaction") }
+    for i in 0..plan.len() {
+      for k in 0..i {
+        if plan.at(k).name.eq(plan.at(i).name) { return Err("duplicate migration {plan.at(i).name}") }
+      }
+    }
+    let done = self.applied()?
+    if done.len() > plan.len() { return Err("the database has migrations that the plan does not know") }
+    for i in 0..done.len() {
+      if !done.at(i).eq(plan.at(i).name) { return Err("migration history differs at {done.at(i)}") }
+    }
+    var models = List<Model>.new()
+    for i in 0..done.len() {
+      for k in 0..plan.at(i).ops.len() { let _ = apply(self.db, models, plan.at(i).ops.at(k), true)? }
+    }
+    if done.len() < plan.len() {
+      let _ = command(self.db, "BEGIN")?
+      match self.forward(models, plan, done.len()) {
+        Ok(_) => { let _ = command(self.db, "COMMIT")? }
+        Err(problem) => {
+          let _ = command(self.db, "ROLLBACK")?
+          return Err(move problem)
+        }
+      }
+    }
+    self.models = move models
+    return Ok(plan.len() - done.len())
+  }
+
+  fn forward(mut self, models: mut List<Model>, plan: view List<Migration>, from: Int) -> Result<Int, String> {
+    for i in from..plan.len() {
+      for k in 0..plan.at(i).ops.len() {
+        match apply(self.db, models, plan.at(i).ops.at(k), false) {
+          Ok(_) => {}
+          Err(problem) => { return Err("{plan.at(i).name}: {problem}") }
+        }
+      }
+      var args = sql.args()
+      args.add(sql.text(plan.at(i).name))
+      let _ = run(self.db, "INSERT INTO yurt_migrations (name) VALUES (?)", args)?
+    }
+    return Ok(0)
+  }
+
+  /// The model as the applied migrations left it.
+  fn model(view self, name: view String) -> Option<Model> {
+    let at = model_at(self.models, name)
+    if at < 0 { return None }
+    return Some(self.models.at(at).clone())
+  }
+
+  // ---- transactions ----
+
+  fn begin(mut self) -> Result<Int, String> { return command(self.db, "BEGIN") }
+
+  fn commit(mut self) -> Result<Int, String> { return command(self.db, "COMMIT") }
+
+  fn rollback(mut self) -> Result<Int, String> { return command(self.db, "ROLLBACK") }
+
+  fn in_transaction(view self) -> Bool { return self.db.in_transaction() }
+
+  /// Run `body` in one transaction: committed when it returns `Ok`, undone when it returns `Err`.
+  /// Transactions do not nest.
+  fn atomic(mut self, body: view fn(mut Store) -> Result<Bool, String>) -> Result<Bool, String> {
+    let _ = self.begin()?
+    match body(self) {
+      Ok(value) => {
+        let _ = self.commit()?
+        return Ok(value)
+      }
+      Err(problem) => {
+        let _ = self.rollback()?
+        return Err(move problem)
+      }
+    }
+  }
+
+  // ---- rows ----
+
+  // The values to bind for `pairs`, one per column of `model`: all of them for an insert (`id` 0), the given ones
+  // for an update.
+  fn prepare(mut self, model: view Model, pairs: view List<(String, String)>, inserting: Bool, names: mut List<String>, args: mut sql.Args) -> Result<Int, String> {
+    for i in 0..pairs.len() {
+      let _ = require_column(model, pairs.at(i).0)?
+      for k in 0..i {
+        if pairs.at(k).0.eq(pairs.at(i).0) { return Err("{pairs.at(i).0}: given twice") }
+      }
+    }
+    for i in 0..model.columns.len() {
+      let spec = model.columns.at(i).clone()
+      var value = String.new()
+      var given = false
+      for k in 0..pairs.len() {
+        if pairs.at(k).0.eq(spec.name) {
+          value = pairs.at(k).1.clone()
+          given = true
+        }
+      }
+      if !given {
+        if !inserting { continue }
+        value = spec.initial.clone()
+      }
+      let bound = convert(spec, value)?
+      if !spec.target.is_empty() && !value.is_empty() {
+        match referenced_row(self.db, spec.target, value) {
+          Ok(_) => {}
+          Err(problem) => { return Err("{spec.name}: {problem}") }
+        }
+      }
+      names.push(spec.name.clone())
+      args.add(move bound)
+    }
+    return Ok(names.len())
+  }
+
+  /// Add a row from (column, text) pairs; a column left out takes its default, or NULL when optional. Gives the id.
+  fn insert(mut self, name: view String, pairs: view List<(String, String)>) -> Result<Int, String> {
+    let at = require_model(self.models, name)?
+    let model = self.models.at(at).clone()
+    var names = List<String>.new()
+    var args = sql.args()
+    let _ = self.prepare(model, pairs, true, names, args)?
+    var columns = String.new()
+    var marks = String.new()
+    for i in 0..names.len() {
+      if i > 0 {
+        columns.push_str(", ")
+        marks.push_str(", ")
+      }
+      columns.push_str(names.at(i))
+      marks.push_str("?")
+    }
+    let owned = !self.db.in_transaction()
+    if owned { let _ = self.begin()? }
+    var done: Result<Int, String> = Err("{name}: a model needs a column to be inserted into")
+    if names.len() > 0 {
+      done = run(self.db, "INSERT INTO {name} ({columns}) VALUES ({marks})", args)
+    }
+    let none = sql.args()
+    var id = 0
+    var problem = String.new()
+    match move done {
+      Ok(_) => {
+        let outcome1 = read(self.db, "SELECT max(id) FROM {name}", none)
+        match move outcome1 {
+          Ok(rows) => { id = rows.get_int(0, 0) }
+          Err(failed) => { problem = move failed }
+        }
+      }
+      Err(failed) => { problem = move failed }
+    }
+    if owned {
+      if problem.is_empty() { let _ = self.commit()? } else { let _ = self.rollback()? }
+    }
+    if !problem.is_empty() { return Err(move problem) }
+    return Ok(id)
+  }
+
+  /// Change the given columns of one row; `false` when there is no such row.
+  fn update(mut self, name: view String, id: Int, pairs: view List<(String, String)>) -> Result<Bool, String> {
+    let at = require_model(self.models, name)?
+    let model = self.models.at(at).clone()
+    var names = List<String>.new()
+    var args = sql.args()
+    let _ = self.prepare(model, pairs, false, names, args)?
+    if names.len() == 0 {
+      let found = self.get(name, id)?
+      return Ok(found.is_some())
+    }
+    var changes = String.new()
+    for i in 0..names.len() {
+      if i > 0 { changes.push_str(", ") }
+      changes.push_str("{names.at(i)} = ?")
+    }
+    args.add(sql.int(id))
+    let changed = run(self.db, "UPDATE {name} SET {changes} WHERE id = ?", args)?
+    return Ok(changed > 0)
+  }
+
+  /// Delete one row; `false` when there is no such row, an error while another row refers to it.
+  fn delete(mut self, name: view String, id: Int) -> Result<Bool, String> {
+    let _ = require_model(self.models, name)?
+    for i in 0..self.models.len() {
+      let other = self.models.at(i).clone()
+      for k in 0..other.columns.len() {
+        if !other.columns.at(k).target.eq(name) { continue }
+        var held = sql.args()
+        held.add(sql.int(id))
+        var skip = String.new()
+        // a row that refers to itself does not keep itself
+        if other.name.eq(name) {
+          held.add(sql.int(id))
+          skip = String.from(" AND id <> ?")
+        }
+        let rows = read(self.db, "SELECT count(*) FROM {other.name} WHERE {other.columns.at(k).name} = ?{skip}", held)?
+        if rows.get_int(0, 0) > 0 { return Err("{name} {id} is referenced by {other.name}.{other.columns.at(k).name}") }
+      }
+    }
+    var args = sql.args()
+    args.add(sql.int(id))
+    let changed = run(self.db, "DELETE FROM {name} WHERE id = ?", args)?
+    return Ok(changed > 0)
+  }
+
+  fn get(mut self, name: view String, id: Int) -> Result<Option<Record>, String> {
+    let wanted = query(name).filter("id", "{id}")
+    return self.first(wanted)
+  }
+
+  fn first(mut self, wanted: view Query) -> Result<Option<Record>, String> {
+    var most = 1
+    if wanted.most == 0 { most = 0 }
+    let one = wanted.limit(most)
+    let rows = self.all(one)?
+    if rows.len() == 0 { return Ok(None) }
+    let found = rows.at(0)
+    return Ok(Some(Record { id: found.id, names: found.names.clone(), values: found.values.clone(), nulls: found.nulls.clone() }))
+  }
+
+  fn count(mut self, wanted: view Query) -> Result<Int, String> {
+    let rows = self.all(wanted)?
+    return Ok(rows.len())
+  }
+
+  /// Delete every row the query selects, all or none; gives how many.
+  fn delete_all(mut self, wanted: view Query) -> Result<Int, String> {
+    let rows = self.all(wanted)?
+    let owned = !self.db.in_transaction()
+    if owned { let _ = self.begin()? }
+    var problem = String.new()
+    for i in 0..rows.len() {
+      let outcome2 = self.delete(wanted.model, rows.at(i).id)
+      match move outcome2 {
+        Ok(_) => {}
+        Err(failed) => {
+          problem = move failed
+          break
+        }
+      }
+    }
+    if owned {
+      if problem.is_empty() { let _ = self.commit()? } else { let _ = self.rollback()? }
+    }
+    if !problem.is_empty() { return Err(move problem) }
+    return Ok(rows.len())
+  }
+
+  /// The rows of a query.
+  fn all(mut self, wanted: view Query) -> Result<List<Record>, String> {
+    let at = require_model(self.models, wanted.model)?
+    let model = self.models.at(at).clone()
+    var args = sql.args()
+    var where = String.new()
+    var later = List<Clause>.new()
+    for i in 0..wanted.clauses.len() {
+      let clause = wanted.clauses.at(i).clone()
+      let condition = translate(model, clause, args, later)?
+      if condition.is_empty() { continue }
+      if where.is_empty() { where.push_str(" WHERE ({condition})") } else { where.push_str(" AND ({condition})") }
+    }
+    var order = String.new()
+    if !wanted.order.is_empty() {
+      for part in wanted.order.split(",") {
+        var field = String.from(part.trim())
+        var way = String.from("ASC")
+        if field.starts_with("-") {
+          field = String.from(field.slice(1, field.len()))
+          way = String.from("DESC")
+        }
+        if !field.eq("id") { let _ = require_column(model, field)? }
+        order.push_str("{field} {way}, ")
+      }
+    }
+    order.push_str("id ASC")
+    var names = List<String>.new()
+    var listed = String.from("id")
+    for i in 0..model.columns.len() {
+      names.push(model.columns.at(i).name.clone())
+      listed.push_str(", {model.columns.at(i).name}")
+    }
+    // conditions that SQL cannot express are applied here, and then the slice as well
+    var slice = String.new()
+    if later.len() == 0 && (wanted.most >= 0 || wanted.skip > 0) {
+      var most = wanted.most
+      if most < 0 { most = 1000000 }
+      args.add(sql.int(most))
+      args.add(sql.int(wanted.skip))
+      slice = String.from(" LIMIT ? OFFSET ?")
+    }
+    let rows = read(self.db, "SELECT {listed} FROM {model.name}{where} ORDER BY {order}{slice}", args)?
+    var out = List<Record>.new()
+    var skipped = 0
+    for r in 0..rows.len() {
+      var values = List<String>.new()
+      var nulls = List<Bool>.new()
+      for k in 0..model.columns.len() {
+        values.push(shown(model.columns.at(k).kind, rows.value(r, k + 1)))
+        nulls.push(rows.is_null(r, k + 1))
+      }
+      let record = Record { id: rows.get_int(r, 0), names: names.clone(), values: move values, nulls: move nulls }
+      if later.len() > 0 {
+        if !passes(record, later) { continue }
+        if skipped < wanted.skip {
+          skipped = skipped + 1
+          continue
+        }
+        if wanted.most >= 0 && out.len() >= wanted.most { break }
+      }
+      out.push(move record)
+    }
+    return Ok(move out)
+  }
+}
+
+// The SQL condition of one clause, its values added to `args`; "" when the clause is left in `later`.
+fn translate(model: view Model, clause: view Clause, args: mut sql.Args, later: mut List<Clause>) -> Result<String, String> {
+  var field = clause.lookup.clone()
+  var lookup = String.from("exact")
+  let cut = clause.lookup.find("__")
+  if cut >= 0 {
+    field = String.from(clause.lookup.slice(0, cut))
+    lookup = String.from(clause.lookup.slice(cut + 2, clause.lookup.len()))
+  }
+  var spec = integer(String.from("id"))
+  if !field.eq("id") {
+    let k = require_column(model, field)?
+    spec = model.columns.at(k).clone()
+  }
+  // a value to compare with is never "missing": `isnull` asks for NULL
+  spec.required = true
+  var condition = String.new()
+  if lookup.eq("isnull") {
+    if !clause.value.eq("true") && !clause.value.eq("false") { return Err("{field}__isnull takes true or false") }
+    if clause.value.eq("true") != clause.negated { return Ok("{field} IS NULL") }
+    return Ok("{field} IS NOT NULL")
+  } else if lookup.eq("icontains") || lookup.eq("istartswith") {
+    match spec.kind {
+      Kind.Text => {}
+      _ => { return Err("{field}__{lookup} needs a text column") }
+    }
+    // LIKE has no escape, so a needle with its wildcards is compared here
+    if clause.value.contains("%") || clause.value.contains("_") {
+      later.push(clause.clone())
+      return Ok(String.new())
+    }
+    var pattern = "{clause.value}%"
+    if lookup.eq("icontains") { pattern = "%{clause.value}%" }
+    args.add(sql.text(pattern))
+    condition = "{field} LIKE ?"
+  } else if lookup.eq("in") {
+    var marks = String.new()
+    if !clause.value.is_empty() {
+      for part in clause.value.split(",") {
+        let item = String.from(part)
+        args.add(convert(spec, item)?)
+        if !marks.is_empty() { marks.push_str(", ") }
+        marks.push_str("?")
+      }
+    }
+    if marks.is_empty() {
+      if clause.negated { return Ok(String.new()) }
+      return Ok(String.from("id IS NULL"))
+    }
+    condition = "{field} IN ({marks})"
+  } else {
+    var operator = String.new()
+    if lookup.eq("exact") { operator = String.from("=") }
+    else if lookup.eq("ne") { operator = String.from("<>") }
+    else if lookup.eq("lt") { operator = String.from("<") }
+    else if lookup.eq("lte") { operator = String.from("<=") }
+    else if lookup.eq("gt") { operator = String.from(">") }
+    else if lookup.eq("gte") { operator = String.from(">=") }
+    else { return Err("unknown lookup {lookup}") }
+    args.add(convert(spec, clause.value)?)
+    condition = "{field} {operator} ?"
+  }
+  // as in Django, excluding a value keeps the rows that have none
+  if clause.negated { return Ok("NOT ({condition}) OR {field} IS NULL") }
+  return Ok(move condition)
+}
+
+fn fold(text: view String) -> String {
+  var out = String.new()
+  for i in 0..text.len() {
+    var b = text.byte(i)
+    if b >= 65 && b <= 90 { b = b + 32 }
+    out.push_byte(b)
+  }
+  return move out
+}
+
+fn passes(record: view Record, clauses: view List<Clause>) -> Bool {
+  for i in 0..clauses.len() {
+    let clause = clauses.at(i)
+    let cut = clause.lookup.find("__")
+    let field = String.from(clause.lookup.slice(0, cut))
+    let lookup = String.from(clause.lookup.slice(cut + 2, clause.lookup.len()))
+    let value = fold(record.text(field))
+    let needle = fold(clause.value)
+    var matched = value.starts_with(needle)
+    if lookup.eq("icontains") { matched = value.contains(needle) }
+    if record.is_null(field) { matched = false }
+    if matched == clause.negated { return false }
+  }
+  return true
+}

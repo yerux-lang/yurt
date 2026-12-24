@@ -400,6 +400,66 @@ sitemaps: Sitemap.fn response(view self) -> server.Response
 sitemaps: Sitemap.fn xml(view self) -> String
 sitemaps: fn sitemap(base: view String) -> Sitemap
 sitemaps: struct Sitemap
+sqladmin: Site.fn register(mut self, model: view String, columns: List<String>)
+sqladmin: fn handle(site: view Site, data: view Locked<orm.Store>, sessions: view auth.Auth, user: view Option<auth.User>, request: view server.Request) -> server.Response
+sqladmin: fn site(prefix: view String) -> Site
+sqladmin: struct Site
+sqlorm: Column.fn distinct(view self) -> Column
+sqlorm: Column.fn indexed(view self) -> Column
+sqlorm: Column.fn limit(view self, most: Int) -> Column
+sqlorm: Column.fn optional(view self) -> Column
+sqlorm: Column.fn with_default(view self, value: view String) -> Column
+sqlorm: Kind = Integer, Float, Text, Boolean
+sqlorm: Op.AddColumn(String, Column)
+sqlorm: Op.AlterColumn(String, Column)
+sqlorm: Op.CreateModel(String, List<Column>)
+sqlorm: Op.DeleteModel(String)
+sqlorm: Op.RemoveColumn(String, String)
+sqlorm: Op.RenameColumn(String, String, String)
+sqlorm: Op.RenameModel(String, String)
+sqlorm: Query.fn exclude(view self, lookup: view String, value: view String) -> Query
+sqlorm: Query.fn filter(view self, lookup: view String, value: view String) -> Query
+sqlorm: Query.fn limit(view self, most: Int) -> Query
+sqlorm: Query.fn offset(view self, skip: Int) -> Query
+sqlorm: Query.fn order_by(view self, spec: view String) -> Query
+sqlorm: Record.fn flag(view self, name: view String) -> Bool
+sqlorm: Record.fn int(view self, name: view String) -> Int
+sqlorm: Record.fn is_null(view self, name: view String) -> Bool
+sqlorm: Record.fn text(view self, name: view String) -> String
+sqlorm: Store.fn all(mut self, wanted: view Query) -> Result<List<Record>, String>
+sqlorm: Store.fn applied(mut self) -> Result<List<String>, String>
+sqlorm: Store.fn atomic(mut self, body: view fn(mut Store) -> Result<Bool, String>) -> Result<Bool, String>
+sqlorm: Store.fn begin(mut self) -> Result<Int, String>
+sqlorm: Store.fn commit(mut self) -> Result<Int, String>
+sqlorm: Store.fn count(mut self, wanted: view Query) -> Result<Int, String>
+sqlorm: Store.fn delete(mut self, name: view String, id: Int) -> Result<Bool, String>
+sqlorm: Store.fn delete_all(mut self, wanted: view Query) -> Result<Int, String>
+sqlorm: Store.fn first(mut self, wanted: view Query) -> Result<Option<Record>, String>
+sqlorm: Store.fn get(mut self, name: view String, id: Int) -> Result<Option<Record>, String>
+sqlorm: Store.fn in_transaction(view self) -> Bool
+sqlorm: Store.fn insert(mut self, name: view String, pairs: view List<(String, String)>) -> Result<Int, String>
+sqlorm: Store.fn migrate(mut self, plan: view List<Migration>) -> Result<Int, String>
+sqlorm: Store.fn model(view self, name: view String) -> Option<Model>
+sqlorm: Store.fn rollback(mut self) -> Result<Int, String>
+sqlorm: Store.fn update(mut self, name: view String, id: Int, pairs: view List<(String, String)>) -> Result<Bool, String>
+sqlorm: enum Kind
+sqlorm: enum Op
+sqlorm: fn boolean(name: view String) -> Column
+sqlorm: fn float(name: view String) -> Column
+sqlorm: fn integer(name: view String) -> Column
+sqlorm: fn long_text(name: view String) -> Column
+sqlorm: fn migration(name: view String, ops: List<Op>) -> Migration
+sqlorm: fn open(path: view String) -> Result<Store, String>
+sqlorm: fn query(model: view String) -> Query
+sqlorm: fn reference(name: view String, target: view String) -> Column
+sqlorm: fn text(name: view String) -> Column
+sqlorm: fn valid_name(name: view String) -> Bool
+sqlorm: struct Column
+sqlorm: struct Migration
+sqlorm: struct Model
+sqlorm: struct Query
+sqlorm: struct Record
+sqlorm: struct Store
 staticfiles: Static.fn serve(view self, request: view server.Request) -> Option<server.Response>
 staticfiles: Static.fn url(view self, name: view String) -> String
 staticfiles: fn collect(sources: view List<String>, target: view String) -> Result<Int, String>

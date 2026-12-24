@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-Tested with Yerux 3.2.7.
+Tested with Yerux 3.4.0, which is now required.
 
+- `sqlorm` (experimental): models over `std.sql`, versioned migrations, querysets and transactions; `sqladmin`
+  (experimental): a minimal admin for them. See `docs/SQL.md`.
 - Templates: filters in `{{ }}`, `{% if %}` and `{% for %}` (`upper`, `lower`, `title`, `capitalize`, `trim`,
   `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`). Output is
   still escaped unless `|safe` is the last filter.

@@ -7,3 +7,4 @@
 : Templates\.fn find\(
 ^channels: fn run\(
 ^rest: fn handle\(
+^sqlorm: Store\.fn (forward|prepare)\(

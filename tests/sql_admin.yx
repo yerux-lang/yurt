@@ -1,0 +1,109 @@
+// The admin of yurt.sqlorm through HTTP: permissions, CSRF, escaping and the four operations.
+import auth
+import sqladmin
+import sqlorm as orm
+import testing
+import yurt
+import templates
+import std.http.server
+import std.fs
+
+struct Data { store: Shared<Locked<orm.Store>> }
+
+fn ensure(ok: Bool, what: Text) {
+  if !ok { panic(what) }
+}
+
+fn plan() -> List<orm.Migration> {
+  var note = List<orm.Column>.new()
+  note.push(orm.text("title"))
+  note.push(orm.integer("stars").with_default("1"))
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("note"), move note))
+  var out = List<orm.Migration>.new()
+  out.push(orm.migration("0001", move ops))
+  return move out
+}
+
+fn data() -> Data {
+  let path = "/tmp/yurt-sqladmin.db"
+  let _ = fs.remove_file(path)
+  match orm.open(path) {
+    Ok(opened) => {
+      var store = move opened
+      ensure(store.migrate(plan()).is_ok(), "migrate")
+      return Data { store: Shared.new(Locked.new(move store)) }
+    }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+fn admin(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  var site = sqladmin.site("/data/")
+  site.register("note", List<String>.new())
+  return sqladmin.handle(site, state.store.get(), services.accounts, context.user, request)
+}
+
+fn sign_in(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  var permissions = List<String>.new()
+  if server.query_param(request, "as").unwrap_or(String.new()).eq("editor") { permissions.push(String.from("note.*")) }
+  else { permissions.push(String.from("note.view")) }
+  var answer = server.text(200, "in")
+  let _ = services.accounts.sign_in(request, answer, auth.User { name: String.from("sam"), permissions: move permissions })
+  return move answer
+}
+
+fn client() -> testing.Client<Data> {
+  var routes = yurt.router<Data>()
+  ensure(routes.on("GET", "/login/", "login", sign_in).is_ok(), "route")
+  ensure(routes.on("GET", "/data/", "data", admin).is_ok(), "route")
+  var methods = List<yurt.Endpoint<Data>>.new()
+  methods.push(yurt.endpoint < Data > ("GET", admin))
+  methods.push(yurt.endpoint < Data > ("POST", admin))
+  ensure(routes.route("/data/<path:rest>", "data_rest", move methods).is_ok(), "route")
+  let sessions = auth.configure("a test key of at least thirty-two bytes", server.session_config()).unwrap()
+  return testing.client(yurt.app(data(), move sessions, templates.registry(), move routes))
+}
+
+fn pairs(title: view String, stars: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from("title"), title.clone()))
+  out.push((String.from("stars"), stars.clone()))
+  return move out
+}
+
+fn get(browser: mut testing.Client<Data>, path: Text) -> server.Response {
+  return browser.get(String.from(path)).unwrap()
+}
+
+test "the admin lists, adds, changes and deletes" {
+  var browser = client()
+  ensure(get(browser, "/data/").status == 401, "anonymous")
+  ensure(get(browser, "/login/?as=editor").status == 200, "sign in")
+  ensure(get(browser, "/data/").body.contains("/data/note/"), "index")
+  let added = browser.submit("/data/note/add/", pairs("<b>one</b>", "3")).unwrap()
+  if added.status != 303 { panic("added: {added.status}") }
+  let listed = get(browser, "/data/note/")
+  ensure(listed.body.contains("&lt;b&gt;one&lt;/b&gt;") && !listed.body.contains("<b>one"), "escaped")
+  let changed = browser.submit("/data/note/1/", pairs("two", "4")).unwrap()
+  ensure(changed.status == 303, "changed")
+  ensure(get(browser, "/data/note/").body.contains("<td>two</td><td>4</td>"), "shown")
+  let bad = browser.submit("/data/note/1/", pairs("kept", "many")).unwrap()
+  ensure(bad.status == 422 && bad.body.contains("whole number") && bad.body.contains("value=\"kept\""), "refused")
+  ensure(browser.post("/data/note/1/", "_action=delete").unwrap().status == 403, "no token")
+  var removal = List<(String, String)>.new()
+  removal.push((String.from("_action"), String.from("delete")))
+  ensure(browser.submit("/data/note/1/", removal).unwrap().status == 303, "deleted")
+  ensure(get(browser, "/data/note/1/").status == 404, "gone")
+  ensure(get(browser, "/data/other/").status == 404, "unregistered")
+}
+
+test "a viewer only reads" {
+  var browser = client()
+  ensure(get(browser, "/login/?as=viewer").status == 200, "sign in")
+  let listed = get(browser, "/data/note/")
+  ensure(listed.status == 200 && !listed.body.contains("add/"), "no add link")
+  ensure(get(browser, "/data/note/add/").status == 403, "add")
+  ensure(get(browser, "/data/note/1/").status == 403, "change")
+  ensure(browser.post("/data/note/add/", "title=x").unwrap().status == 403, "post")
+}

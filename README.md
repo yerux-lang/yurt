@@ -6,7 +6,7 @@ A small Django-style web toolkit over `std.http.server`: models with versioned m
 
 ## Install and take the tour
 
-Install Yerux 3.2.7 or newer. Add the pinned release to your manifest and run `yerux lock`.
+Install Yerux 3.4.0 or newer. Add the pinned release to your manifest and run `yerux lock`.
 
 ```toml
 [dependencies]
@@ -485,6 +485,11 @@ scope {
 A failed task is retried after 1 s, 2 s, 4 s, ... up to 5 attempts and then kept with its reason (`failed()`,
 `retry(id)`). A task whose process died runs again when its lease (5 minutes) ends, so make the work safe to
 repeat. With `db.open_shared`, workers in several processes can take from one queue.
+
+## Models on `std.sql` (experimental)
+
+`sqlorm` adds models with versioned migrations, querysets and transactions over a `std.sql` database file, and
+`sqladmin` a minimal admin for them. See [models on std.sql](docs/SQL.md), with its coverage against Django.
 
 ## Coverage against Django
 

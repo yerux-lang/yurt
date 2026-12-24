@@ -1,0 +1,299 @@
+// The models of yurt.sqlorm over std.sql: migrations, rows, querysets and transactions.
+import sqlorm as orm
+import std.fs
+
+fn ensure(ok: Bool, what: Text) {
+  if !ok { panic(what) }
+}
+
+fn database(name: view String) -> String {
+  let path = "/tmp/yurt-sqlorm-{name}.db"
+  let _ = fs.remove_file(path)
+  return move path
+}
+
+fn opened(path: view String) -> orm.Store {
+  match orm.open(path) {
+    Ok(store) => { return move store }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+fn pairs(first: Text, one: view String, second: Text, two: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from(first), one.clone()))
+  if !String.from(second).is_empty() { out.push((String.from(second), two.clone())) }
+  return move out
+}
+
+fn initial() -> orm.Migration {
+  var author = List<orm.Column>.new()
+  author.push(orm.text("name").distinct())
+  var book = List<orm.Column>.new()
+  book.push(orm.text("title"))
+  book.push(orm.reference("author", "author"))
+  book.push(orm.integer("pages").with_default("100"))
+  book.push(orm.boolean("lent"))
+  book.push(orm.float("price").optional())
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("author"), move author))
+  ops.push(orm.Op.CreateModel(String.from("book"), move book))
+  return orm.migration("0001_initial", move ops)
+}
+
+fn plan() -> List<orm.Migration> {
+  var out = List<orm.Migration>.new()
+  out.push(initial())
+  return move out
+}
+
+fn must(result: Result<Int, String>) -> Int {
+  match result {
+    Ok(value) => { return value }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+fn refused(result: Result<Int, String>, part: Text) {
+  match result {
+    Ok(value) => { panic("accepted: {value}") }
+    Err(problem) => { if !problem.contains(String.from(part)) { panic(problem) } }
+  }
+}
+
+fn filled(path: view String) -> orm.Store {
+  var store = opened(path)
+  let _ = must(store.migrate(plan()))
+  let ana = must(store.insert("author", pairs("name", "Ana", "", "")))
+  let bo = must(store.insert("author", pairs("name", "Bo", "", "")))
+  var one = pairs("title", "Rivers", "author", "{ana}")
+  one.push((String.from("pages"), String.from("250")))
+  one.push((String.from("price"), String.from("9.5")))
+  let _ = must(store.insert("book", one))
+  let _ = must(store.insert("book", pairs("title", "Stones 100%", "author", "{bo}")))
+  var three = pairs("title", "river_bed", "author", "{ana}")
+  three.push((String.from("lent"), String.from("true")))
+  let _ = must(store.insert("book", three))
+  return move store
+}
+
+fn titles(store: mut orm.Store, wanted: view orm.Query) -> String {
+  match store.all(wanted) {
+    Ok(rows) => {
+      var out = String.new()
+      for i in 0..rows.len() {
+        if i > 0 { out.push_str("|") }
+        out.push_str(rows.at(i).text("title"))
+      }
+      return move out
+    }
+    Err(problem) => { return "error: {problem}" }
+  }
+}
+
+fn check(store: mut orm.Store, wanted: view orm.Query, expected: Text) {
+  let got = titles(store, wanted)
+  if !got.eq(String.from(expected)) { panic("got {got}, expected {expected}") }
+}
+
+test "rows take defaults and are read back by type" {
+  let path = database("rows")
+  var store = filled(path)
+  match store.get("book", 3) {
+    Ok(found) => {
+      match found {
+        Some(row) => {
+          ensure(row.text("title").eq("river_bed"), "title")
+          ensure(row.int("pages") == 100, "default")
+          ensure(row.flag("lent"), "flag")
+          ensure(row.is_null("price"), "optional")
+        }
+        None => { panic("no row") }
+      }
+    }
+    Err(problem) => { panic(problem) }
+  }
+  ensure(must(store.count(orm.query("book"))) == 3, "count")
+}
+
+test "bad values, unknown columns and missing references are refused" {
+  let path = database("refused")
+  var store = filled(path)
+  refused(store.insert("book", pairs("title", "", "author", "1")), "required")
+  refused(store.insert("book", pairs("title", "x", "author", "99")), "no author with id 99")
+  refused(store.insert("book", pairs("title", "x", "isbn", "1")), "no column isbn")
+  var bad = pairs("title", "x", "author", "1")
+  bad.push((String.from("pages"), String.from("many")))
+  refused(store.insert("book", bad), "whole number")
+  refused(store.insert("author", pairs("name", "Ana", "", "")), "duplicate")
+  refused(store.insert("magazine", pairs("title", "x", "", "")), "no model")
+  ensure(must(store.count(orm.query("book"))) == 3, "nothing was added")
+}
+
+test "filter, exclude, order and slice" {
+  let path = database("query")
+  var store = filled(path)
+  check(store, orm.query("book").filter("author", "1"), "Rivers|river_bed")
+  check(store, orm.query("book").exclude("author", "1"), "Stones 100%")
+  check(store, orm.query("book").filter("pages__gt", "100"), "Rivers")
+  check(store, orm.query("book").filter("title__icontains", "RIVER"), "Rivers|river_bed")
+  check(store, orm.query("book").filter("title__istartswith", "sto"), "Stones 100%")
+  check(store, orm.query("book").filter("title__in", "Rivers,river_bed").order_by("-title"), "river_bed|Rivers")
+  check(store, orm.query("book").filter("id__in", ""), "")
+  check(store, orm.query("book").filter("price__isnull", "true"), "Stones 100%|river_bed")
+  check(store, orm.query("book").exclude("price", "9.5"), "Stones 100%|river_bed")
+  check(store, orm.query("book").order_by("-pages,title").limit(2), "Rivers|Stones 100%")
+  check(store, orm.query("book").order_by("title").limit(1).offset(1), "Stones 100%")
+  check(store, orm.query("book").offset(2), "river_bed")
+}
+
+test "wildcards in a needle are ordinary characters" {
+  let path = database("wildcard")
+  var store = filled(path)
+  check(store, orm.query("book").filter("title__icontains", "%"), "Stones 100%")
+  check(store, orm.query("book").filter("title__icontains", "r_b"), "river_bed")
+  check(store, orm.query("book").exclude("title__icontains", "_"), "Rivers|Stones 100%")
+  check(store, orm.query("book").filter("title__icontains", "%").limit(0), "")
+}
+
+test "hostile text stays data and names are checked" {
+  let path = database("hostile")
+  var store = filled(path)
+  let evil = String.from("x'); DROP TABLE book; --")
+  let id = must(store.insert("book", pairs("title", evil, "author", "1")))
+  check(store, orm.query("book").filter("title", evil), "x'); DROP TABLE book; --")
+  check(store, orm.query("book").filter("title", "' OR 'a' = 'a"), "")
+  ensure(titles(store, orm.query("book").filter("title = title OR id", "1")).starts_with("error:"), "column")
+  ensure(titles(store, orm.query("book").order_by("title; DROP TABLE book")).starts_with("error:"), "order")
+  ensure(titles(store, orm.query("book; DROP TABLE book")).starts_with("error:"), "model")
+  ensure(titles(store, orm.query("book").filter("id__regex", "1")).starts_with("error:"), "lookup")
+  ensure(must(store.count(orm.query("book"))) == 4, "all there")
+  ensure(id == 4, "id")
+  ensure(!orm.valid_name("Book") && !orm.valid_name("a__b") && !orm.valid_name("select") && !orm.valid_name("a b"), "names")
+}
+
+test "update and delete keep references whole" {
+  let path = database("delete")
+  var store = filled(path)
+  match store.update("book", 1, pairs("title", "Deltas", "", "")) {
+    Ok(changed) => { ensure(changed, "updated") }
+    Err(problem) => { panic(problem) }
+  }
+  check(store, orm.query("book").filter("id", "1"), "Deltas")
+  match store.delete("author", 1) {
+    Ok(_) => { panic("deleted a referenced row") }
+    Err(problem) => { if !problem.contains("referenced by book.author") { panic(problem) } }
+  }
+  refused(store.delete_all(orm.query("author")), "referenced")
+  ensure(must(store.count(orm.query("author"))) == 2, "all or none")
+  ensure(must(store.delete_all(orm.query("book").filter("author", "1"))) == 2, "two books")
+  match store.delete("author", 1) {
+    Ok(gone) => { ensure(gone, "gone") }
+    Err(problem) => { panic(problem) }
+  }
+  match store.delete("author", 1) {
+    Ok(gone) => { ensure(!gone, "twice") }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+fn two_authors(store: mut orm.Store) -> Result<Bool, String> {
+  let _ = store.insert("author", pairs("name", "Cy", "", ""))?
+  let _ = store.insert("author", pairs("name", "Di", "", ""))?
+  return Ok(true)
+}
+
+fn half(store: mut orm.Store) -> Result<Bool, String> {
+  let _ = store.insert("author", pairs("name", "Eve", "", ""))?
+  let _ = store.insert("author", pairs("name", "Ana", "", ""))?
+  return Ok(true)
+}
+
+// the handle is closed (and the file unlocked) when this returns
+fn write_two(path: view String) {
+  var store = filled(path)
+  if store.atomic(two_authors).is_err() { panic("not committed") }
+  if store.atomic(half).is_ok() { panic("not rolled back") }
+  if store.in_transaction() { panic("left open") }
+  if must(store.count(orm.query("author"))) != 4 { panic("not four") }
+}
+
+test "a transaction commits all or nothing, and survives reopening" {
+  let path = database("atomic")
+  write_two(path)
+  var again = opened(path)
+  ensure(must(again.migrate(plan())) == 0, "already applied")
+  ensure(must(again.count(orm.query("author"))) == 4, "kept")
+  ensure(must(again.count(orm.query("author").filter("name", "Eve"))) == 0, "no half")
+}
+
+fn later() -> orm.Migration {
+  var tag = List<orm.Column>.new()
+  tag.push(orm.text("label"))
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(orm.Op.AddColumn(String.from("book"), orm.text("isbn").with_default("none")))
+  ops.push(orm.Op.AlterColumn(String.from("book"), orm.text("pages").indexed()))
+  ops.push(orm.Op.RenameColumn(String.from("book"), String.from("title"), String.from("name")))
+  ops.push(orm.Op.RemoveColumn(String.from("book"), String.from("price")))
+  ops.push(orm.Op.RenameModel(String.from("author"), String.from("writer")))
+  return orm.migration("0002_changes", move ops)
+}
+
+fn breaking() -> orm.Migration {
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.AddColumn(String.from("book"), orm.text("shelf").optional()))
+  ops.push(orm.Op.AlterColumn(String.from("book"), orm.integer("name")))
+  return orm.migration("0003_breaks", move ops)
+}
+
+test "later migrations change tables and keep rows, ids and references" {
+  let path = database("migrate")
+  var store = filled(path)
+  var next = plan()
+  next.push(later())
+  ensure(must(store.migrate(next)) == 1, "one pending")
+  match store.get("book", 1) {
+    Ok(found) => {
+      match found {
+        Some(row) => {
+          ensure(row.text("name").eq("Rivers"), "renamed")
+          ensure(row.text("pages").eq("250"), "converted")
+          ensure(row.text("isbn").eq("none"), "default")
+          ensure(row.text("author").eq("1"), "reference")
+        }
+        None => { panic("lost") }
+      }
+    }
+    Err(problem) => { panic(problem) }
+  }
+  refused(store.insert("book", pairs("name", "x", "author", "9")), "no writer with id 9")
+  match store.delete("writer", 1) {
+    Ok(_) => { panic("deleted a referenced row") }
+    Err(_) => {}
+  }
+  var more = plan()
+  more.push(later())
+  more.push(breaking())
+  refused(store.migrate(more), "0003_breaks")
+  refused(store.count(orm.query("book").filter("shelf", "a")), "no column shelf")
+  ensure(must(store.count(orm.query("book").filter("name", "Rivers"))) == 1, "unchanged")
+  ensure(must(store.migrate(next)) == 0, "still at two")
+}
+
+test "a plan that differs from the history is refused" {
+  let path = database("history")
+  var store = filled(path)
+  var other = List<orm.Migration>.new()
+  other.push(orm.migration("0001_other", List<orm.Op>.new()))
+  refused(store.migrate(other), "history differs")
+  refused(store.migrate(List<orm.Migration>.new()), "does not know")
+  var twice = plan()
+  twice.push(initial())
+  refused(store.migrate(twice), "duplicate migration")
+  var missing = plan()
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.DeleteModel(String.from("author")))
+  missing.push(orm.migration("0002_drop", move ops))
+  refused(store.migrate(missing), "referenced by book.author")
+}
