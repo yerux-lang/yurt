@@ -1,0 +1,438 @@
+// A small JSON API over the models of `yurt.sqlorm` (experimental): list, read, create, change and delete, with
+// the permissions of `yurt.rest`. `yurt.rest` stays the API over `yurt.db`, with everything this one lacks.
+import std.http.server
+import std.json
+import std.text as strings
+import auth
+import rest
+import sqlorm as orm
+
+pub struct Resource {
+  model: String,
+  permission: rest.Permission,
+  /// the columns shown and written, empty for all; secret columns never are
+  shown: List<String>,
+  fixed: List<String>,
+  filters: List<String>,
+  sorting: List<String>,
+  size: Int,
+}
+
+fn names(list: view String) -> List<String> {
+  var out = List<String>.new()
+  for part in list.split(",") {
+    let name = String.from(part.trim())
+    if !name.is_empty() { out.push(move name) }
+  }
+  return move out
+}
+
+/// Serve `model`; until `allow` says otherwise, each method asks for the permission of the model.
+pub fn resource(model: view String) -> Resource {
+  return Resource {
+    model: model.clone(), permission: rest.Permission.ModelPermissions, shown: List<String>.new(),
+    fixed: List<String>.new(), filters: List<String>.new(), sorting: List<String>.new(), size: 25,
+  }
+}
+
+impl Resource {
+  fn allow(mut self, permission: rest.Permission) { self.permission = move permission }
+  fn only(mut self, list: view String) { self.shown = names(list) }
+  fn read_only(mut self, list: view String) { self.fixed = names(list) }
+  /// The columns a query string may filter on, as `column` or `column__lookup`.
+  fn filter_by(mut self, list: view String) { self.filters = names(list) }
+  fn ordering(mut self, list: view String) { self.sorting = names(list) }
+  fn page_size(mut self, rows: Int) { self.size = max(rows, 1) }
+}
+
+pub struct Api { prefix: String, resources: List<Resource> }
+
+/// An API served under `prefix`, which begins and ends with "/".
+pub fn api(prefix: view String) -> Api { return Api { prefix: prefix.clone(), resources: List<Resource>.new() } }
+
+impl Api {
+  fn register(mut self, added: Resource) { self.resources.push(move added) }
+}
+
+fn answer(status: Int, value: view json.Value) -> server.Response {
+  return server.json(status, json.to_string(value))
+}
+
+fn detail(status: Int, message: view String) -> server.Response {
+  var body = json.record()
+  body.put_str("detail", message)
+  return answer(status, body.value())
+}
+
+fn method_not_allowed(allow: view String) -> server.Response {
+  var refusal = detail(405, "method not allowed")
+  server.add_header(refusal, "Allow", allow)
+  return move refusal
+}
+
+fn safe(method: view String) -> Bool { return method.eq("GET") || method.eq("HEAD") }
+
+fn verb(method: view String) -> Text {
+  if method.eq("POST") { return "add" }
+  if method.eq("PUT") || method.eq("PATCH") { return "change" }
+  if method.eq("DELETE") { return "delete" }
+  return "view"
+}
+
+fn permitted(served: view Resource, user: view Option<auth.User>, method: view String) -> Bool {
+  // writing accounts changes what people may do: only a global administrator reaches them
+  if served.model.eq("users") {
+    match user {
+      Some(account) => { if !auth.allows(account.permissions, "*") { return false } }
+      None => { return false }
+    }
+  }
+  match served.permission {
+    rest.Permission.AllowAny => { return true }
+    rest.Permission.IsAuthenticatedOrReadOnly => { return safe(method) || user.is_some() }
+    rest.Permission.IsAuthenticated => { return user.is_some() }
+    rest.Permission.ModelPermissions => {
+      match user {
+        Some(account) => { return auth.allows(account.permissions, "{served.model}.{verb(method)}") }
+        None => { return false }
+      }
+    }
+    rest.Permission.Has(wanted) => {
+      match user {
+        Some(account) => { return auth.allows(account.permissions, wanted) }
+        None => { return false }
+      }
+    }
+  }
+}
+
+fn exposed(served: view Resource, spec: view orm.Column) -> Bool {
+  return !spec.hidden && (served.shown.is_empty() || served.shown.contains(spec.name))
+}
+
+fn column_of(model: view orm.Model, name: view String) -> Int {
+  for i in 0..model.columns.len() {
+    if model.columns.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+// ---- reading ----
+
+fn typed(spec: view orm.Column, row: view orm.Record) -> json.Value {
+  if row.is_null(spec.name) { return json.Value.Null }
+  match spec.kind {
+    orm.Kind.Boolean => { return json.Value.Bool(row.flag(spec.name)) }
+    orm.Kind.Integer => { return json.Value.Int(row.int(spec.name)) }
+    orm.Kind.Float => {
+      match strings.parse_float(row.text(spec.name)) {
+        Ok(number) => { return json.Value.Float(number) }
+        Err(_) => { return json.Value.Null }
+      }
+    }
+    _ => { return json.Value.Str(row.text(spec.name)) }
+  }
+}
+
+fn serialize(served: view Resource, model: view orm.Model, row: view orm.Record) -> json.Value {
+  var out = json.record()
+  out.put_int("id", row.id)
+  for i in 0..model.columns.len() {
+    let spec = model.columns.at(i)
+    if exposed(served, spec) { out.put(spec.name, typed(spec, row)) }
+  }
+  return out.value()
+}
+
+// whether a query string may name this column in a filter or an ordering
+fn listed(served: view Resource, model: view orm.Model, list: view List<String>, name: view String) -> Bool {
+  if !list.contains(name) { return false }
+  let at = column_of(model, name)
+  return at < 0 || !model.columns.at(at).hidden
+}
+
+struct Page { total: Int, rows: List<orm.Record> }
+
+fn page_of(store: mut orm.Store, wanted: view orm.Query, size: Int, number: Int) -> Result<Page, String> {
+  let total = store.count(wanted)?
+  let part = wanted.limit(size).offset((number - 1) * size)
+  let rows = store.all(part)?
+  return Ok(Page { total: total, rows: move rows })
+}
+
+fn listing(served: view Resource, model: view orm.Model, data: view Locked<orm.Store>, request: view server.Request) -> server.Response {
+  let parsed = server.query_pairs(request)
+  let params = match move parsed {
+    Ok(found) => { move found }
+    Err(_) => { return detail(400, "bad query string") }
+  }
+  var wanted = orm.query(served.model)
+  var number = 1
+  for i in 0..params.len() {
+    let key = params.at(i).0.clone()
+    let value = params.at(i).1.clone()
+    if key.eq("page") {
+      if !value.parse_int(number) || number < 1 || number > 1000000 { return detail(404, "invalid page") }
+      continue
+    }
+    if key.eq("ordering") {
+      for part in value.split(",") {
+        var field = String.from(part.trim())
+        if field.starts_with("-") { field = String.from(field.slice(1, field.len())) }
+        if !field.eq("id") && !listed(served, model, served.sorting, field) { return detail(400, "cannot order by {field}") }
+      }
+      wanted = wanted.order_by(value)
+      continue
+    }
+    var field = key.clone()
+    let cut = key.find("__")
+    if cut >= 0 { field = String.from(key.slice(0, cut)) }
+    if !listed(served, model, served.filters, field) { return detail(400, "cannot filter by {field}") }
+    wanted = wanted.filter(key, value)
+  }
+  let outcome = data.with(|store| page_of(store, wanted, served.size, number))
+  let page = match move outcome {
+    Ok(found) => { move found }
+    Err(problem) => { return detail(400, problem) }
+  }
+  var results = List<json.Value>.new()
+  for i in 0..page.rows.len() { results.push(serialize(served, model, page.rows.at(i))) }
+  var body = json.record()
+  body.put_int("count", page.total)
+  body.put_int("page", number)
+  body.put("results", json.Value.Arr(move results))
+  return answer(200, body.value())
+}
+
+// ---- writing ----
+
+// the text to store for a JSON value, None when its type does not fit the column
+fn written(spec: view orm.Column, value: view json.Value) -> Option<String> {
+  match value {
+    json.Value.Str(text) => { return Some(String.from(text)) }
+    json.Value.Null => { return Some(String.new()) }
+    json.Value.Int(number) => {
+      match spec.kind {
+        orm.Kind.Integer => { return Some("{number}") }
+        orm.Kind.Float => { return Some("{number}") }
+        _ => { return None }
+      }
+    }
+    json.Value.Float(number) => {
+      match spec.kind {
+        orm.Kind.Float => { return Some("{number}") }
+        _ => { return None }
+      }
+    }
+    json.Value.Bool(flag) => {
+      match spec.kind {
+        orm.Kind.Boolean => { return Some("{flag}") }
+        _ => { return None }
+      }
+    }
+    _ => { return None }
+  }
+}
+
+fn incoming(request: view server.Request) -> Result<List<json.Member>, server.Response> {
+  let declared = server.header(request, "content-type").unwrap_or(String.new()).to_lower()
+  if declared.starts_with("application/json") {
+    match json.parse(request.body) {
+      Ok(value) => {
+        match value {
+          json.Value.Obj(members) => { return Ok(members.clone()) }
+          _ => { return Err(detail(400, "the body must be a JSON object")) }
+        }
+      }
+      Err(problem) => { return Err(detail(400, "invalid JSON: {problem.message}")) }
+    }
+  }
+  if !declared.starts_with("application/x-www-form-urlencoded") { return Err(detail(415, "send JSON or a form")) }
+  match server.form_urlencoded(request) {
+    Ok(pairs) => {
+      var members = List<json.Member>.new()
+      for i in 0..pairs.len() {
+        if pairs.at(i).0.eq("csrf_token") { continue }
+        members.push(json.member(pairs.at(i).0, json.Value.Str(pairs.at(i).1.clone())))
+      }
+      return Ok(move members)
+    }
+    Err(_) => { return Err(detail(400, "bad form")) }
+  }
+}
+
+// {"column": ["message"]}, or {"detail": "message"}
+fn rejected(model: view orm.Model, problem: view String) -> server.Response {
+  let cut = problem.find(": ")
+  if cut > 0 {
+    let field = String.from(problem.slice(0, cut))
+    if column_of(model, field) >= 0 {
+      var messages = List<json.Value>.new()
+      messages.push(json.Value.Str(String.from(problem.slice(cut + 2, problem.len()))))
+      var body = json.record()
+      body.put(field, json.Value.Arr(move messages))
+      return answer(400, body.value())
+    }
+  }
+  return detail(400, problem)
+}
+
+fn found(served: view Resource, model: view orm.Model, data: view Locked<orm.Store>, id: Int, status: Int) -> server.Response {
+  let outcome = data.with(|store| store.get(served.model, id))
+  match outcome {
+    Ok(row) => {
+      match row {
+        Some(record) => { return answer(status, serialize(served, model, record)) }
+        None => { return detail(404, "not found") }
+      }
+    }
+    Err(_) => { return detail(500, "the row cannot be read") }
+  }
+}
+
+// `id` 0 creates; unless `partial`, the writable columns that are missing get their default
+fn save(served: view Resource, model: view orm.Model, data: view Locked<orm.Store>, id: Int, partial: Bool, request: view server.Request) -> server.Response {
+  let parsed = incoming(request)
+  let members = match move parsed {
+    Ok(value) => { move value }
+    Err(refusal) => { return move refusal }
+  }
+  var pairs = List<(String, String)>.new()
+  var given = List<String>.new()
+  for i in 0..members.len() {
+    let key = members.at(i).key.clone()
+    if key.eq("id") { continue }
+    let at = column_of(model, key)
+    if at < 0 || !exposed(served, model.columns.at(at)) { return rejected(model, "unknown field {key}") }
+    if served.fixed.contains(key) { continue }
+    if given.contains(key) { return rejected(model, "{key}: given twice") }
+    given.push(key.clone())
+    match written(model.columns.at(at), members.at(i).value) {
+      Some(text) => { pairs.push((move key, move text)) }
+      None => { return rejected(model, "{key}: wrong type of value") }
+    }
+  }
+  if !partial && id > 0 {
+    for i in 0..model.columns.len() {
+      let spec = model.columns.at(i)
+      if exposed(served, spec) && !served.fixed.contains(spec.name) && !given.contains(spec.name) {
+        pairs.push((spec.name.clone(), spec.initial.clone()))
+      }
+    }
+  }
+  if id == 0 {
+    let added = data.with(|store| store.insert(served.model, pairs))
+    match added {
+      Ok(at) => {
+        var done = found(served, model, data, at, 201)
+        var base = request.raw_path.clone()
+        if !base.ends_with("/") { base.push_str("/") }
+        server.add_header(done, "Location", "{base}{at}/")
+        return move done
+      }
+      Err(problem) => { return rejected(model, problem) }
+    }
+  }
+  let changed = data.with(|store| store.update(served.model, id, pairs))
+  match changed {
+    Ok(there) => {
+      if !there { return detail(404, "not found") }
+      return found(served, model, data, id, 200)
+    }
+    Err(problem) => { return rejected(model, problem) }
+  }
+}
+
+fn remove(served: view Resource, data: view Locked<orm.Store>, id: Int) -> server.Response {
+  let outcome = data.with(|store| store.delete(served.model, id))
+  match outcome {
+    Ok(gone) => {
+      if !gone { return detail(404, "not found") }
+      return server.empty(204)
+    }
+    Err(problem) => { return detail(409, problem) }
+  }
+}
+
+fn known_model(store: mut orm.Store, name: view String) -> Option<orm.Model> {
+  match store.model(name) {
+    Some(model) => { return Some(model.clone()) }
+    None => { return None }
+  }
+}
+
+fn served_by(served: view Resource, model: view orm.Model, data: view Locked<orm.Store>, id: Int, method: view String, request: view server.Request) -> server.Response {
+  if id == 0 {
+    if method.eq("POST") { return save(served, model, data, 0, false, request) }
+    return listing(served, model, data, request)
+  }
+  if method.eq("PUT") { return save(served, model, data, id, false, request) }
+  if method.eq("PATCH") { return save(served, model, data, id, true, request) }
+  if method.eq("DELETE") { return remove(served, data, id) }
+  return found(served, model, data, id, 200)
+}
+
+/// Answer a request under the prefix of the API. `user` is the signed-in user of the session, if any: requests
+/// that change something with it need the CSRF token, in the X-CSRFToken header (sent with every answer to a
+/// read) or the csrf_token field of a form. The session and CSRF checks run outside the lock of the store.
+pub fn handle(api: view Api, data: view Locked<orm.Store>, sessions: view auth.Auth, user: view Option<auth.User>, request: view server.Request) -> server.Response {
+  if !request.path.starts_with(api.prefix) { return detail(404, "not found") }
+  var parts = List<String>.new()
+  for part in request.path.slice(api.prefix.len(), request.path.len()).split("/") {
+    if part.len() > 0 { parts.push(String.from(part)) }
+  }
+  if parts.len() == 0 || parts.len() > 2 { return detail(404, "not found") }
+  var at = -1
+  for i in 0..api.resources.len() {
+    if api.resources.at(i).model.eq(parts.at(0)) { at = i }
+  }
+  if at < 0 { return detail(404, "not found") }
+  var id = 0
+  if parts.len() == 2 {
+    if !parts.at(1).parse_int(id) || id <= 0 { return detail(404, "not found") }
+  }
+  let method = request.method.clone()
+  let reading = safe(method)
+  if id == 0 {
+    if !reading && !method.eq("POST") { return method_not_allowed("GET, HEAD, POST") }
+  } else if !reading && !method.eq("PUT") && !method.eq("PATCH") && !method.eq("DELETE") {
+    return method_not_allowed("GET, HEAD, PUT, PATCH, DELETE")
+  }
+  let served = api.resources.at(at)
+  if !permitted(served, user, method) {
+    if user.is_none() { return detail(401, "authentication credentials were not provided") }
+    return detail(403, "you do not have permission to do this")
+  }
+  if user.is_some() && !reading {
+    var supplied = server.header(request, "x-csrftoken").unwrap_or(String.new())
+    if supplied.is_empty() {
+      let form = server.form_urlencoded(request)
+      match form {
+        Ok(pairs) => {
+          for i in 0..pairs.len() {
+            if pairs.at(i).0.eq("csrf_token") { supplied = pairs.at(i).1.clone() }
+          }
+        }
+        Err(_) => {}
+      }
+    }
+    if !sessions.csrf_valid(request, supplied) { return detail(403, "CSRF token missing or wrong") }
+  }
+  let known = data.with(|store| known_model(store, served.model))
+  let model = match move known {
+    Some(value) => { move value }
+    None => { return detail(500, "the model is not migrated") }
+  }
+  var done = served_by(served, model, data, id, method, request)
+  if user.is_some() {
+    // what one user was shown is not for a shared cache
+    server.add_header(done, "Cache-Control", "no-store")
+    if reading {
+      match sessions.csrf(request, done) {
+        Some(token) => { server.add_header(done, "X-CSRFToken", token) }
+        None => {}
+      }
+    }
+  }
+  return move done
+}

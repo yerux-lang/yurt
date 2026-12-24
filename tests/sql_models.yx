@@ -297,3 +297,91 @@ test "a plan that differs from the history is refused" {
   missing.push(orm.migration("0002_drop", move ops))
   refused(store.migrate(missing), "referenced by book.author")
 }
+
+fn options(list: Text) -> List<String> {
+  var out = List<String>.new()
+  for part in String.from(list).split(",") { out.push(String.from(part)) }
+  return move out
+}
+
+fn tasks() -> List<orm.Migration> {
+  var columns = List<orm.Column>.new()
+  columns.push(orm.text("title"))
+  columns.push(orm.text("state").choices(options("open,done")).with_default("open"))
+  columns.push(orm.date("due").optional())
+  columns.push(orm.integer("rank").with_default("1"))
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("task"), move columns))
+  ops.push(orm.Op.AddIndex(String.from("task"), String.from("title,due"), true))
+  var out = List<orm.Migration>.new()
+  out.push(orm.migration("0001_task", move ops))
+  return move out
+}
+
+fn task(title: view String, state: view String, due: view String) -> List<(String, String)> {
+  var out = pairs("title", title, "due", due)
+  out.push((String.from("state"), state.clone()))
+  return move out
+}
+
+fn planned(path: view String) -> orm.Store {
+  var store = opened(path)
+  let _ = must(store.migrate(tasks()))
+  let _ = must(store.insert("task", task("a", "open", "2026-03-01")))
+  let _ = must(store.insert("task", task("b", "open", "2028-02-29")))
+  let _ = must(store.insert("task", task("c", "done", "")))
+  return move store
+}
+
+test "choices and days are checked, and days compare in order" {
+  var store = planned(database("choices"))
+  refused(store.insert("task", task("x", "lost", "")), "not one of the choices")
+  refused(store.insert("task", task("x", "open", "2026-02-29")), "YYYY-MM-DD")
+  refused(store.insert("task", task("x", "open", "2026-13-01")), "YYYY-MM-DD")
+  refused(store.insert("task", task("x", "open", "26-01-01")), "YYYY-MM-DD")
+  check(store, orm.query("task").filter("due__lt", "2027-01-01"), "a")
+  check(store, orm.query("task").order_by("-due"), "b|a|c")
+  // a filter may ask for a value that is not a choice: it just matches nothing
+  check(store, orm.query("task").filter("state", "lost"), "")
+}
+
+// the plan of `tasks` with the first `steps` of its later migrations
+fn grown(steps: Int) -> List<orm.Migration> {
+  var out = tasks()
+  if steps > 0 {
+    var ops = List<orm.Op>.new()
+    ops.push(orm.Op.RenameColumn(String.from("task"), String.from("due"), String.from("day")))
+    ops.push(orm.Op.AlterColumn(String.from("task"), orm.text("title").limit(50)))
+    ops.push(orm.Op.RenameModel(String.from("task"), String.from("job")))
+    out.push(orm.migration("0002_rename", move ops))
+  }
+  return move out
+}
+
+test "a composite index is unique and follows renames" {
+  var store = planned(database("composite"))
+  refused(store.insert("task", task("a", "open", "2026-03-01")), "duplicate")
+  ensure(must(store.migrate(grown(1))) == 1, "migrated")
+  refused(store.insert("job", pairs("title", "a", "day", "2026-03-01")), "duplicate")
+  var blocked = grown(1)
+  var removal = List<orm.Op>.new()
+  removal.push(orm.Op.RemoveColumn(String.from("job"), String.from("day")))
+  blocked.push(orm.migration("0003_drop", move removal))
+  refused(store.migrate(blocked), "remove the index")
+  var freed = grown(1)
+  var both = List<orm.Op>.new()
+  both.push(orm.Op.RemoveIndex(String.from("job"), String.from("title,day")))
+  both.push(orm.Op.RemoveColumn(String.from("job"), String.from("day")))
+  freed.push(orm.migration("0003_free", move both))
+  ensure(must(store.migrate(freed)) == 1, "freed")
+  let _ = must(store.insert("job", pairs("title", "a", "", "")))
+}
+
+test "update_all changes every selected row or none" {
+  var store = planned(database("bulk"))
+  ensure(must(store.update_all(orm.query("task").filter("state", "open"), pairs("rank", "5", "", ""))) == 2, "two")
+  ensure(must(store.count(orm.query("task").filter("rank", "5"))) == 2, "changed")
+  refused(store.update_all(orm.query("task").filter("state", "gone"), pairs("state", "lost", "", "")), "choices")
+  refused(store.update_all(orm.query("task"), pairs("title", "same", "due", "2026-03-01")), "duplicate")
+  check(store, orm.query("task").order_by("title"), "a|b|c")
+}

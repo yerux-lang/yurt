@@ -1,0 +1,229 @@
+// Accounts, forms and the JSON API over the models of yurt.sqlorm.
+import accounts
+import auth
+import sqladmin
+import sqlaccounts
+import sqlforms
+import sqlrest
+import sqlorm as orm
+import testing
+import yurt
+import templates
+import std.http.server
+import std.validation
+import std.fs
+
+struct Data { store: Shared<Locked<orm.Store>> }
+
+fn ensure(ok: Bool, what: Text) {
+  if !ok { panic(what) }
+}
+
+fn plan() -> List<orm.Migration> {
+  var kinds = List<String>.new()
+  kinds.push(String.from("fiction"))
+  kinds.push(String.from("essay"))
+  var author = List<orm.Column>.new()
+  author.push(orm.text("name"))
+  var book = List<orm.Column>.new()
+  book.push(orm.text("title").distinct())
+  book.push(orm.reference("author", "author"))
+  book.push(orm.text("kind").choices(move kinds).with_default("fiction"))
+  book.push(orm.boolean("lent"))
+  book.push(orm.float("price").optional())
+  book.push(orm.text("note").optional().secret())
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("author"), move author))
+  ops.push(orm.Op.CreateModel(String.from("book"), move book))
+  var out = List<orm.Migration>.new()
+  out.push(sqlaccounts.migration())
+  out.push(orm.migration("0001_books", move ops))
+  return move out
+}
+
+fn pairs(first: Text, one: view String, second: Text, two: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from(first), one.clone()))
+  if !String.from(second).is_empty() { out.push((String.from(second), two.clone())) }
+  return move out
+}
+
+fn filled(name: view String) -> orm.Store {
+  let path = "/tmp/yurt-sqlapp-{name}.db"
+  let _ = fs.remove_file(path)
+  match orm.open(path) {
+    Ok(opened) => {
+      var store = move opened
+      ensure(store.migrate(plan()).is_ok(), "migrate")
+      ensure(store.insert("author", pairs("name", "<Ana>", "", "")).is_ok(), "author")
+      ensure(sqlaccounts.create_user(store, "root", "correct horse battery", "superuser").is_ok(), "root")
+      ensure(sqlaccounts.create_user(store, "reader", "correct horse battery", "reader").is_ok(), "reader")
+      return move store
+    }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+fn roles() -> accounts.Roles {
+  var granted = accounts.roles()
+  var reading = List<String>.new()
+  reading.push(String.from("book.view"))
+  granted.define("reader", move reading)
+  return move granted
+}
+
+fn api() -> sqlrest.Api {
+  var books = sqlrest.resource("book")
+  books.filter_by("title,kind,note")
+  books.ordering("title,price,note")
+  books.page_size(2)
+  var people = sqlrest.resource("users")
+  people.filter_by("username,password")
+  var out = sqlrest.api("/api/")
+  out.register(move books)
+  out.register(move people)
+  return move out
+}
+
+fn login(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let name = server.query_param(request, "as").unwrap_or(String.new())
+  let secret = server.query_param(request, "with").unwrap_or(String.new())
+  match sqlaccounts.authenticate(state.store.get(), roles(), name, secret) {
+    Some(account) => {
+      var answer = server.text(200, "in")
+      let _ = sqlaccounts.sign_in(state.store.get(), services.accounts, request, answer, account)
+      return move answer
+    }
+    None => { return server.text(401, "no") }
+  }
+}
+
+fn rename_password(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let done = state.store.get().with(|store| sqlaccounts.set_password(store, "reader", "another long password"))
+  ensure(done.is_ok(), "password")
+  return server.text(200, "changed")
+}
+
+fn serve_api(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let user = sqlaccounts.current(state.store.get(), roles(), services.accounts, request)
+  return sqlrest.handle(api(), state.store.get(), services.accounts, user, request)
+}
+
+fn admin(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  var site = sqladmin.site("/data/")
+  site.register("book", List<String>.new())
+  let user = sqlaccounts.current(state.store.get(), roles(), services.accounts, request)
+  return sqladmin.handle(site, state.store.get(), services.accounts, user, request)
+}
+
+fn client(name: view String) -> testing.Client<Data> {
+  var routes = yurt.router<Data>()
+  ensure(routes.on("GET", "/login/", "login", login).is_ok(), "route")
+  ensure(routes.on("GET", "/change/", "change", rename_password).is_ok(), "route")
+  let methods = String.from("GET,POST,PUT,PATCH,DELETE")
+  for method in methods.split(",") {
+    ensure(routes.on(String.from(method), "/api/<path:rest>", "api_{method}", serve_api).is_ok(), "route")
+  }
+  ensure(routes.on("GET", "/data/<path:rest>", "data", admin).is_ok(), "route")
+  ensure(routes.on("POST", "/data/<path:rest>", "data_post", admin).is_ok(), "route")
+  let sessions = auth.configure("a test key of at least thirty-two bytes", server.session_config()).unwrap()
+  let data = Data { store: Shared.new(Locked.new(filled(name))) }
+  return testing.client(yurt.app(move data, move sessions, templates.registry(), move routes))
+}
+
+fn get(browser: mut testing.Client<Data>, path: Text) -> server.Response {
+  return browser.get(String.from(path)).unwrap()
+}
+
+fn token_of(browser: mut testing.Client<Data>) -> String {
+  let listed = get(browser, "/api/book/")
+  return testing.header(listed, "X-CSRFToken").unwrap_or(String.new())
+}
+
+fn send(browser: mut testing.Client<Data>, method: Text, path: Text, body: Text) -> server.Response {
+  return browser.send(String.from(method), String.from(path), "application/json", String.from(body)).unwrap()
+}
+
+test "accounts in a sqlorm store sign in, and a new password ends the session" {
+  var browser = client("accounts")
+  assert_eq(get(browser, "/login/?as=reader&with=wrong+password").status, 401)
+  assert_eq(get(browser, "/login/?as=nobody&with=correct+horse+battery").status, 401)
+  assert_eq(get(browser, "/api/book/").status, 401)
+  assert_eq(get(browser, "/login/?as=reader&with=correct+horse+battery").status, 200)
+  assert_eq(get(browser, "/api/book/").status, 200)
+  assert_eq(get(browser, "/api/users/").status, 403)
+  assert_eq(get(browser, "/change/").status, 200)
+  assert_eq(get(browser, "/api/book/").status, 401)
+}
+
+test "the API writes with a CSRF token, filters, pages and keeps secrets" {
+  var browser = client("rest")
+  assert_eq(get(browser, "/login/?as=root&with=correct+horse+battery").status, 200)
+  let one = "{{\"title\":\"Rivers\",\"author\":1,\"price\":9.5,\"lent\":true}}"
+  assert_eq(browser.send("POST", "/api/book/", "application/json", one).unwrap().status, 403)
+  browser.set_header("X-CSRFToken", token_of(browser))
+  let made = browser.send("POST", "/api/book/", "application/json", one).unwrap()
+  if made.status != 201 { panic("{made.status} {made.body}") }
+  ensure(made.body.contains("\"price\":9.5") && made.body.contains("\"lent\":true") && !made.body.contains("note"), "typed")
+  assert_eq(send(browser, "POST", "/api/book/", "{{\"title\":\"Stones\",\"author\":1,\"kind\":\"essay\"}}").status, 201)
+  assert_eq(send(browser, "POST", "/api/book/", "{{\"title\":\"Deltas\",\"author\":1}}").status, 201)
+  let poem = send(browser, "POST", "/api/book/", "{{\"title\":\"Odes\",\"author\":1,\"kind\":\"poem\"}}")
+  ensure(poem.status == 400 && poem.body.contains("\"kind\""), "choice")
+  assert_eq(send(browser, "POST", "/api/book/", "{{\"title\":\"x\",\"author\":1,\"note\":\"n\"}}").status, 400)
+  assert_eq(send(browser, "POST", "/api/book/", "{{\"title\":\"x\",\"author\":\"9\"}}").status, 400)
+  let page = get(browser, "/api/book/?ordering=-title")
+  ensure(page.body.contains("\"count\":3") && page.body.contains("Stones") && page.body.contains("Rivers") && !page.body.contains("Deltas"), "page")
+  ensure(get(browser, "/api/book/?ordering=-title&page=2").body.contains("Deltas"), "second page")
+  ensure(get(browser, "/api/book/?kind=essay").body.contains("\"count\":1"), "filter")
+  assert_eq(get(browser, "/api/book/?title__icontains=%27+OR+1%3D1").status, 200)
+  assert_eq(get(browser, "/api/book/?author=1").status, 400)
+  assert_eq(get(browser, "/api/book/?note=n").status, 400)
+  assert_eq(get(browser, "/api/book/?ordering=note").status, 400)
+  assert_eq(get(browser, "/api/users/?password=x").status, 400)
+  ensure(!get(browser, "/api/users/").body.contains("pbkdf2"), "no hashes")
+  ensure(send(browser, "PATCH", "/api/book/1/", "{{\"title\":\"Lakes\"}}").body.contains("\"price\":9.5"), "patch")
+  ensure(send(browser, "PUT", "/api/book/1/", "{{\"title\":\"Lakes\",\"author\":1}}").body.contains("\"price\":null"), "put")
+  assert_eq(send(browser, "DELETE", "/api/book/1/", "").status, 204)
+  assert_eq(get(browser, "/api/book/1/").status, 404)
+}
+
+test "forms render the model and save what is allowed" {
+  var store = filled("forms")
+  let none = validation.new()
+  let blank = sqlforms.model_form(store, "book", List<String>.new(), List<(String, String)>.new(), none, "tok\"en", "/add/")
+  ensure(blank.contains("value=\"tok&#34;en\"") && blank.contains("&lt;Ana&gt;") && !blank.contains("<Ana>"), "escaped")
+  ensure(blank.contains("<select name=\"kind\">") && blank.contains("type=\"checkbox\"") && !blank.contains("name=\"note\""), "widgets")
+  let sent = pairs("title", "Rivers", "author", "1")
+  let saved = sqlforms.save_model(store, "book", 0, List<String>.new(), sent)
+  match saved {
+    Ok(id) => { assert_eq(id, 1) }
+    Err(problems) => { panic(validation.display(problems)) }
+  }
+  match sqlforms.save_model(store, "book", 0, List<String>.new(), sent) {
+    Ok(_) => { panic("saved twice") }
+    Err(problems) => { ensure(validation.display(problems).contains("duplicate"), "duplicate") }
+  }
+  let hidden = pairs("title", "x", "note", "n")
+  match sqlforms.save_model(store, "book", 1, List<String>.new(), hidden) {
+    Ok(_) => { panic("took a secret column") }
+    Err(problems) => { ensure(validation.display(problems).contains("unknown field"), "secret") }
+  }
+  var narrow = List<String>.new()
+  narrow.push(String.from("title"))
+  match sqlforms.save_model(store, "book", 1, narrow, sent) {
+    Ok(_) => { panic("took a left out column") }
+    Err(problems) => { ensure(validation.len(problems) == 1, "left out") }
+  }
+}
+
+test "the admin offers the choices and neither shows nor takes a secret column" {
+  var browser = client("admin")
+  assert_eq(get(browser, "/login/?as=root&with=correct+horse+battery").status, 200)
+  let form = get(browser, "/data/book/add/")
+  ensure(form.body.contains("<select name=\"kind\">") && form.body.contains("<option value=\"essay\">") && !form.body.contains("note"), "form")
+  let taken = browser.submit("/data/book/add/", pairs("title", "x", "note", "n")).unwrap()
+  assert_eq(taken.status, 400)
+  let added = browser.submit("/data/book/add/", pairs("title", "Rivers", "author", "1")).unwrap()
+  assert_eq(added.status, 303)
+  ensure(!get(browser, "/data/book/").body.contains("<th>note</th>"), "listing")
+}

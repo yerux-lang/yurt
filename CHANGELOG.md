@@ -6,6 +6,11 @@ Tested with Yerux 3.4.0, which is now required.
 
 - `sqlorm` (experimental): models over `std.sql`, versioned migrations, querysets and transactions; `sqladmin`
   (experimental): a minimal admin for them. See `docs/SQL.md`.
+- Routing: registering a path again (`router.on("GET", ..)` then `router.on("POST", ..)`) adds the method instead
+  of answering 405; registering the same method twice for a path is now an error.
+- `sqlorm`: `date`, `choices` and `secret` columns, `AddIndex` and `RemoveIndex`, `Store.update_all`. The new
+  `Kind.Date`, `Op.AddIndex` and `Op.RemoveIndex` need an arm in a `match` over those enums.
+- `sqlaccounts`, `sqlforms` and `sqlrest` (experimental): accounts, model forms and a JSON API over `sqlorm`.
 - Templates: filters in `{{ }}`, `{% if %}` and `{% for %}` (`upper`, `lower`, `title`, `capitalize`, `trim`,
   `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`). Output is
   still escaped unless `|safe` is the last filter.

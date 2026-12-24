@@ -1,0 +1,106 @@
+// Accounts kept in a `yurt.sqlorm` store (experimental): the model "users", sign-in and roles. The sessions are
+// those of `yurt.auth`; `yurt.accounts` stays the way to keep accounts in `yurt.db`.
+import std.crypto
+import std.hash
+import std.http.server
+import accounts
+import auth
+import sqlorm as orm
+
+const NOBODY: Text = "pbkdf2-sha256$600000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000"
+
+/// The model "users": a name, a password hash that is never shown, and role names separated by spaces.
+pub fn migration() -> orm.Migration {
+  var columns = List<orm.Column>.new()
+  columns.push(orm.text("username").distinct().limit(64))
+  columns.push(orm.text("password").secret())
+  columns.push(orm.text("roles").optional())
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("users"), move columns))
+  return orm.migration("accounts_0001_users", move ops)
+}
+
+fn derive_hash(password: view String) -> Result<String, String> {
+  if password.len() < 8 { return Err("password: at least 8 characters") }
+  match crypto.hash_password(password) {
+    Ok(hashed) => { return Ok(move hashed) }
+    Err(_) => { return Err("password: could not be hashed") }
+  }
+}
+
+fn row_of(store: mut orm.Store, username: view String) -> Option<orm.Record> {
+  let wanted = orm.query("users").filter("username", username)
+  match store.first(wanted) {
+    Ok(found) => { return move found }
+    Err(_) => { return None }
+  }
+}
+
+/// Add a user; gives its id.
+pub fn create_user(store: mut orm.Store, username: view String, password: view String, roles: view String) -> Result<Int, String> {
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("username"), username.clone()))
+  pairs.push((String.from("password"), derive_hash(password)?))
+  pairs.push((String.from("roles"), roles.clone()))
+  return store.insert("users", pairs)
+}
+
+/// Give a user a new password, which ends their sessions; `false` when there is no such user.
+pub fn set_password(store: mut orm.Store, username: view String, password: view String) -> Result<Bool, String> {
+  let id = match row_of(store, username) {
+    Some(row) => { row.id }
+    None => { return Ok(false) }
+  }
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("password"), derive_hash(password)?))
+  return store.update("users", id, pairs)
+}
+
+fn account(granted: view accounts.Roles, row: view orm.Record) -> auth.User {
+  return auth.User { name: row.text("username"), permissions: granted.permissions(row.text("roles")) }
+}
+
+/// The user with these credentials. Unknown names take as long as wrong passwords. The password is checked
+/// outside the lock of the store.
+pub fn authenticate(data: view Locked<orm.Store>, granted: view accounts.Roles, username: view String, password: view String) -> Option<auth.User> {
+  let found = data.with(|store| row_of(store, username))
+  match found {
+    Some(row) => {
+      if !crypto.verify_password(password, row.text("password")) { return None }
+      return Some(account(granted, row))
+    }
+    None => {
+      let _ = crypto.verify_password(password, String.from(NOBODY))
+      return None
+    }
+  }
+}
+
+// changes when the password does, without revealing its hash
+fn mark(row: view orm.Record) -> String {
+  return hash.hmac_sha256(row.text("password"), "yerux-yurt-session")
+}
+
+/// Sign the user in, tied to their current password: changing it ends the session.
+pub fn sign_in(data: view Locked<orm.Store>, sessions: view auth.Auth, request: view server.Request, answer: mut server.Response, user: view auth.User) -> Bool {
+  let found = data.with(|store| row_of(store, user.name))
+  match found {
+    Some(row) => { return sessions.sign_in_keeping(request, answer, user, mark(row)) }
+    None => { return false }
+  }
+}
+
+/// The user of a request as the store has them now. None for a removed user and for a session started with a
+/// password that has since changed; roles are read afresh.
+pub fn current(data: view Locked<orm.Store>, granted: view accounts.Roles, sessions: view auth.Auth, request: view server.Request) -> Option<auth.User> {
+  let signed = sessions.user(request)?
+  let kept = sessions.peek(request, "auth_mark")
+  let found = data.with(|store| row_of(store, signed.name))
+  match found {
+    Some(row) => {
+      if !kept.is_empty() && !crypto.constant_time_eq(kept, mark(row)) { return None }
+      return Some(account(granted, row))
+    }
+    None => { return None }
+  }
+}

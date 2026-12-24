@@ -56,6 +56,10 @@ pub fn as_view<S: View>() -> List<Endpoint<S>> {
 pub struct Router<S> {
   paths: urls.Urls,
   handlers: List<List<Endpoint<S>>>,
+  // for each group of handlers: the path it was registered with, the name it was given and its URL pattern
+  rules: List<String>,
+  names: List<String>,
+  patterns: List<Int>,
   before: List<shared fn(view S, view server.Request, view Option<auth.User>) -> Option<Response>>,
   after: List<shared fn(view S, view server.Request, mut Response)>,
 }
@@ -63,12 +67,15 @@ pub struct Router<S> {
 pub fn router<S>() -> Router<S> {
   return Router<S> {
     paths: urls.conf(), handlers: List<List<Endpoint<S>>>.new(),
+    rules: List<String>.new(), names: List<String>.new(), patterns: List<Int>.new(),
     before: List<shared fn(view S, view server.Request, view Option<auth.User>) -> Option<Response>>.new(),
     after: List<shared fn(view S, view server.Request, mut Response)>.new(),
   }
 }
 
 impl < S > Router<S> {
+  /// Add the methods of `path`. A path registered again (written the same way) gets the new methods too, under its
+  /// first name or a new one; a method it already has is refused.
   fn route(mut self, path: view String, name: view String, methods: List<Endpoint<S>>) -> Result<Int, String> {
     if methods.is_empty() { return Err("route needs at least one method") }
     var seen = List<String>.new()
@@ -81,8 +88,26 @@ impl < S > Router<S> {
       }
       seen.push(item.method.clone())
     }
-    let index = self.paths.add(path, name)?
+    var first = -1
+    var same_name = false
+    for g in 0..self.rules.len() {
+      if !self.rules.at(g).eq(path) { continue }
+      if first < 0 { first = self.patterns.at(g) }
+      if self.names.at(g).eq(name) { same_name = true }
+      let group = self.handlers.at(g)
+      for i in 0..group.len() {
+        if seen.contains(group.at(i).method) { return Err("{path} already answers {group.at(i).method}") }
+      }
+    }
+    // a new name for a known path is a URL pattern that is only used to build URLs
+    var pattern = first
+    if !same_name { pattern = self.paths.add(path, name)? }
+    var index = first
+    if index < 0 { index = pattern }
     self.handlers.push(move methods)
+    self.rules.push(path.clone())
+    self.names.push(name.clone())
+    self.patterns.push(pattern)
     return Ok(index)
   }
 
@@ -160,24 +185,42 @@ fn dispatch<S>(app: view App<S>, req: view server.Request, user: Option<auth.Use
     Some(found) => { move found }
     None => { return server.text(404, "no such route") }
   }
-  let context = Context { route: move hit, user: move user }
-  let methods = app.routes.handlers.at(context.route.index)
+  var rule = String.new()
+  for g in 0..app.routes.rules.len() {
+    if app.routes.patterns.at(g) == hit.index {
+      rule = app.routes.rules.at(g).clone()
+      break
+    }
+  }
+  var context = Context { route: move hit, user: move user }
+  let asked = req.method.clone()
+  var found = -1
   var fallback = -1
   var allow = List<String>.new()
-  for i in 0..methods.len() {
-    let item = methods.at(i)
-    if req.method.eq(item.method) {
-      return call(item, app, context, req)
+  for g in 0..app.routes.rules.len() {
+    if !app.routes.rules.at(g).eq(rule) { continue }
+    let methods = app.routes.handlers.at(g)
+    for i in 0..methods.len() {
+      let method = methods.at(i).method.clone()
+      if asked.eq(method) { found = g }
+      if method.eq("GET") { fallback = g }
+      allow.push(move method)
     }
-    allow.push(item.method.clone())
-    if item.method.eq("GET") { fallback = i }
+    if found >= 0 { break }
   }
-  if fallback >= 0 {
-    if req.method.eq("HEAD") {
-      let item = methods.at(fallback)
-      return call(item, app, context, req)
+  var wanted = asked.clone()
+  if found < 0 && fallback >= 0 {
+    if asked.eq("HEAD") {
+      found = fallback
+      wanted = String.from("GET")
+    } else if !allow.contains("HEAD") { allow.push("HEAD") }
+  }
+  if found >= 0 {
+    context.route.name = app.routes.names.at(found).clone()
+    let methods = app.routes.handlers.at(found)
+    for i in 0..methods.len() {
+      if methods.at(i).method.eq(wanted) { return call(methods.at(i), app, context, req) }
     }
-    if !allow.contains("HEAD") { allow.push("HEAD") }
   }
   var answer = server.empty(405)
   server.add_header(answer, "Allow", allow.join(", "))

@@ -400,21 +400,34 @@ sitemaps: Sitemap.fn response(view self) -> server.Response
 sitemaps: Sitemap.fn xml(view self) -> String
 sitemaps: fn sitemap(base: view String) -> Sitemap
 sitemaps: struct Sitemap
+sqlaccounts: fn authenticate(data: view Locked<orm.Store>, granted: view accounts.Roles, username: view String, password: view String) -> Option<auth.User>
+sqlaccounts: fn create_user(store: mut orm.Store, username: view String, password: view String, roles: view String) -> Result<Int, String>
+sqlaccounts: fn current(data: view Locked<orm.Store>, granted: view accounts.Roles, sessions: view auth.Auth, request: view server.Request) -> Option<auth.User>
+sqlaccounts: fn migration() -> orm.Migration
+sqlaccounts: fn set_password(store: mut orm.Store, username: view String, password: view String) -> Result<Bool, String>
+sqlaccounts: fn sign_in(data: view Locked<orm.Store>, sessions: view auth.Auth, request: view server.Request, answer: mut server.Response, user: view auth.User) -> Bool
 sqladmin: Site.fn register(mut self, model: view String, columns: List<String>)
 sqladmin: fn handle(site: view Site, data: view Locked<orm.Store>, sessions: view auth.Auth, user: view Option<auth.User>, request: view server.Request) -> server.Response
 sqladmin: fn site(prefix: view String) -> Site
 sqladmin: struct Site
+sqlforms: fn model_data(model: view orm.Model, include: view List<String>, pairs: view List<(String, String)>) -> Result<List<(String, String)>, validation.Errors>
+sqlforms: fn model_form(store: mut orm.Store, model: view String, include: view List<String>, current: view List<(String, String)>, errors: view validation.Errors, token: view String, action: view String) -> String
+sqlforms: fn save_model(store: mut orm.Store, model: view String, id: Int, include: view List<String>, pairs: view List<(String, String)>) -> Result<Int, validation.Errors>
+sqlorm: Column.fn choices(view self, values: List<String>) -> Column
 sqlorm: Column.fn distinct(view self) -> Column
 sqlorm: Column.fn indexed(view self) -> Column
 sqlorm: Column.fn limit(view self, most: Int) -> Column
 sqlorm: Column.fn optional(view self) -> Column
+sqlorm: Column.fn secret(view self) -> Column
 sqlorm: Column.fn with_default(view self, value: view String) -> Column
-sqlorm: Kind = Integer, Float, Text, Boolean
+sqlorm: Kind = Integer, Float, Text, Boolean, Date
 sqlorm: Op.AddColumn(String, Column)
+sqlorm: Op.AddIndex(String, String, Bool)
 sqlorm: Op.AlterColumn(String, Column)
 sqlorm: Op.CreateModel(String, List<Column>)
 sqlorm: Op.DeleteModel(String)
 sqlorm: Op.RemoveColumn(String, String)
+sqlorm: Op.RemoveIndex(String, String)
 sqlorm: Op.RenameColumn(String, String, String)
 sqlorm: Op.RenameModel(String, String)
 sqlorm: Query.fn exclude(view self, lookup: view String, value: view String) -> Query
@@ -442,9 +455,11 @@ sqlorm: Store.fn migrate(mut self, plan: view List<Migration>) -> Result<Int, St
 sqlorm: Store.fn model(view self, name: view String) -> Option<Model>
 sqlorm: Store.fn rollback(mut self) -> Result<Int, String>
 sqlorm: Store.fn update(mut self, name: view String, id: Int, pairs: view List<(String, String)>) -> Result<Bool, String>
+sqlorm: Store.fn update_all(mut self, wanted: view Query, pairs: view List<(String, String)>) -> Result<Int, String>
 sqlorm: enum Kind
 sqlorm: enum Op
 sqlorm: fn boolean(name: view String) -> Column
+sqlorm: fn date(name: view String) -> Column
 sqlorm: fn float(name: view String) -> Column
 sqlorm: fn integer(name: view String) -> Column
 sqlorm: fn long_text(name: view String) -> Column
@@ -460,6 +475,18 @@ sqlorm: struct Model
 sqlorm: struct Query
 sqlorm: struct Record
 sqlorm: struct Store
+sqlrest: Api.fn register(mut self, added: Resource)
+sqlrest: Resource.fn allow(mut self, permission: rest.Permission)
+sqlrest: Resource.fn filter_by(mut self, list: view String)
+sqlrest: Resource.fn only(mut self, list: view String)
+sqlrest: Resource.fn ordering(mut self, list: view String)
+sqlrest: Resource.fn page_size(mut self, rows: Int)
+sqlrest: Resource.fn read_only(mut self, list: view String)
+sqlrest: fn api(prefix: view String) -> Api
+sqlrest: fn handle(api: view Api, data: view Locked<orm.Store>, sessions: view auth.Auth, user: view Option<auth.User>, request: view server.Request) -> server.Response
+sqlrest: fn resource(model: view String) -> Resource
+sqlrest: struct Api
+sqlrest: struct Resource
 staticfiles: Static.fn serve(view self, request: view server.Request) -> Option<server.Response>
 staticfiles: Static.fn url(view self, name: view String) -> String
 staticfiles: fn collect(sources: view List<String>, target: view String) -> Result<Int, String>

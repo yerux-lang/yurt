@@ -1,0 +1,41 @@
+// Routes registered more than once: the methods of one path are answered together.
+import auth
+import testing
+import yurt
+import templates
+import std.http.server
+
+struct Data {}
+
+fn read(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  return server.text(200, "read {context.route.name} {context.route.param("id").unwrap_or(String.new())}")
+}
+
+fn write(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  return server.text(200, "write {context.route.name} {context.route.param("id").unwrap_or(String.new())}")
+}
+
+fn client(routes: yurt.Router<Data>) -> testing.Client<Data> {
+  let sessions = auth.configure("a test key of at least thirty-two bytes", server.session_config()).unwrap()
+  return testing.client(yurt.app(Data {}, move sessions, templates.registry(), move routes))
+}
+
+test "a path registered twice answers both methods, each under its name" {
+  var routes = yurt.router<Data>()
+  assert(routes.on("GET", "/notes/<int:id>/", "notes:show", read).is_ok())
+  assert(routes.on("POST", "/notes/<int:id>/", "notes:save", write).is_ok())
+  assert(routes.on("DELETE", "/notes/<int:id>/", "notes:show", write).is_ok())
+  var browser = client(move routes)
+  assert_eq(browser.get(String.from("/notes/7/")).unwrap().body, "read notes:show 7")
+  assert_eq(browser.post("/notes/7/", "").unwrap().body, "write notes:save 7")
+  assert_eq(browser.send("DELETE", "/notes/7/", "", "").unwrap().body, "write notes:show 7")
+  assert_eq(browser.send("PUT", "/notes/7/", "", "").unwrap().status, 405)
+}
+
+test "a method is registered once for a path, and both names build its address" {
+  var routes = yurt.router<Data>()
+  assert(routes.on("GET", "/a/", "a", read).is_ok())
+  assert(routes.on("GET", "/a/", "again", write).is_err())
+  assert(routes.on("GET", "/b/", "a", write).is_err())
+  assert(routes.on("POST", "/a/", "send", write).is_ok())
+}

@@ -43,6 +43,13 @@ fn moved(location: view String) -> server.Response {
   return move answer
 }
 
+fn hides(model: view orm.Model, name: view String) -> Bool {
+  for i in 0..model.columns.len() {
+    if model.columns.at(i).name.eq(name) { return model.columns.at(i).hidden }
+  }
+  return false
+}
+
 fn model_of(store: mut orm.Store, name: view String) -> Option<orm.Model> {
   match store.model(name) {
     Some(found) => { return Some(found.clone()) }
@@ -97,6 +104,7 @@ pub fn handle(site: view Site, data: view Locked<orm.Store>, sessions: view auth
           let pair = fields.at(i)
           if pair.0.eq("csrf_token") { token = pair.1.clone() }
           else if pair.0.eq("_action") { wanted = pair.1.clone() }
+          else if hides(model, pair.0) { return server.text(400, "bad form") }
           else { pairs.push((pair.0.clone(), pair.1.clone())) }
         }
       }
@@ -153,9 +161,10 @@ fn index(site: view Site, user: view Option<auth.User>) -> server.Response {
 }
 
 fn listing(site: view Site, data: view Locked<orm.Store>, user: view Option<auth.User>, entry: view Entry, model: view orm.Model, request: view server.Request) -> server.Response {
-  var columns = entry.columns.clone()
-  if columns.len() == 0 {
-    for i in 0..model.columns.len() { columns.push(model.columns.at(i).name.clone()) }
+  var columns = List<String>.new()
+  for i in 0..model.columns.len() {
+    let spec = model.columns.at(i)
+    if !spec.hidden && (entry.columns.len() == 0 || entry.columns.contains(spec.name)) { columns.push(spec.name.clone()) }
   }
   var number = 1
   let asked = server.query_param(request, "p").unwrap_or(String.new())
@@ -226,8 +235,23 @@ fn form(sessions: view auth.Auth, user: view Option<auth.User>, entry: view Entr
   if !problem.is_empty() { body.push_str("<p role=\"alert\">{template.escape(problem)}</p>") }
   body.push_str("<form method=\"post\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">")
   for i in 0..model.columns.len() {
-    let name = template.escape(model.columns.at(i).name)
-    body.push_str("<p><label>{name} <input name=\"{name}\" value=\"{template.escape(values.at(i))}\"></label></p>")
+    let spec = model.columns.at(i)
+    if spec.hidden { continue }
+    let name = template.escape(spec.name)
+    let current = values.at(i).clone()
+    if spec.allowed.is_empty() {
+      body.push_str("<p><label>{name} <input name=\"{name}\" value=\"{template.escape(current)}\"></label></p>")
+      continue
+    }
+    body.push_str("<p><label>{name} <select name=\"{name}\">")
+    if !spec.required { body.push_str("<option value=\"\"></option>") }
+    for k in 0..spec.allowed.len() {
+      let choice = template.escape(spec.allowed.at(k))
+      var mark = String.new()
+      if current.eq(spec.allowed.at(k)) { mark = String.from(" selected") }
+      body.push_str("<option value=\"{choice}\"{mark}>{choice}</option>")
+    }
+    body.push_str("</select></label></p>")
   }
   body.push_str("<button>Save</button></form>")
   if id > 0 && allowed(user, entry.model, "delete") {

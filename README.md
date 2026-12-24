@@ -489,7 +489,8 @@ repeat. With `db.open_shared`, workers in several processes can take from one qu
 ## Models on `std.sql` (experimental)
 
 `sqlorm` adds models with versioned migrations, querysets and transactions over a `std.sql` database file, and
-`sqladmin` a minimal admin for them. See [models on std.sql](docs/SQL.md), with its coverage against Django.
+`sqladmin` a minimal admin for them; `sqlaccounts`, `sqlforms` and
+`sqlrest` bring accounts, model forms and a JSON API to them. See [models on std.sql](docs/SQL.md), with its coverage against Django.
 
 ## Coverage against Django
 

@@ -1,0 +1,186 @@
+// HTML forms for the models of `yurt.sqlorm` (experimental). `yurt.forms` stays the way to build forms for
+// `yurt.db`; its `secure`, `value`, `label` and `messages` serve these forms too.
+import std.validation
+import forms
+import sqlorm as orm
+import template_engine as template
+
+// the column when it may be on a form: not secret, and named by `include` unless that is empty
+fn offered(spec: view orm.Column, include: view List<String>) -> Bool {
+  return !spec.hidden && (include.is_empty() || include.contains(spec.name))
+}
+
+/// The pairs to save from a submission: unknown, secret and left out columns are refused, and an unchecked box
+/// is "false".
+pub fn model_data(model: view orm.Model, include: view List<String>, pairs: view List<(String, String)>) -> Result<List<(String, String)>, validation.Errors> {
+  var errors = validation.new()
+  var out = List<(String, String)>.new()
+  for i in 0..pairs.len() {
+    let name = pairs.at(i).0.clone()
+    var known = false
+    for k in 0..model.columns.len() {
+      if model.columns.at(k).name.eq(name) && offered(model.columns.at(k), include) { known = true }
+    }
+    if !known {
+      validation.add(errors, name, "unknown field")
+      continue
+    }
+    out.push((move name, pairs.at(i).1.clone()))
+  }
+  for k in 0..model.columns.len() {
+    let spec = model.columns.at(k)
+    if !offered(spec, include) { continue }
+    match spec.kind {
+      orm.Kind.Boolean => {
+        var present = false
+        for i in 0..pairs.len() {
+          if pairs.at(i).0.eq(spec.name) { present = true }
+        }
+        if !present { out.push((spec.name.clone(), String.from("false"))) }
+      }
+      _ => {}
+    }
+  }
+  if !validation.is_empty(errors) { return Err(move errors) }
+  return Ok(move out)
+}
+
+// "column: message" goes to the column, anything else to "__all__"
+fn refused(model: view orm.Model, problem: view String) -> validation.Errors {
+  var errors = validation.new()
+  let cut = problem.find(": ")
+  if cut > 0 {
+    let field = String.from(problem.slice(0, cut))
+    for k in 0..model.columns.len() {
+      if model.columns.at(k).name.eq(field) {
+        validation.add(errors, field, String.from(problem.slice(cut + 2, problem.len())))
+        return move errors
+      }
+    }
+  }
+  validation.add(errors, "__all__", problem)
+  return move errors
+}
+
+/// Insert (`id` 0) or change a row from a submission; gives its id.
+pub fn save_model(store: mut orm.Store, model: view String, id: Int, include: view List<String>, pairs: view List<(String, String)>) -> Result<Int, validation.Errors> {
+  let known = store.model(model)
+  let schema = match move known {
+    Some(found) => { move found }
+    None => {
+      var errors = validation.new()
+      validation.add(errors, "__all__", "no such model")
+      return Err(move errors)
+    }
+  }
+  let data = model_data(schema, include, pairs)?
+  if id == 0 {
+    let added = store.insert(model, data)
+    match added {
+      Ok(at) => { return Ok(at) }
+      Err(problem) => { return Err(refused(schema, problem)) }
+    }
+  }
+  let changed = store.update(model, id, data)
+  match changed {
+    Ok(found) => {
+      if found { return Ok(id) }
+      return Err(refused(schema, "no such row"))
+    }
+    Err(problem) => { return Err(refused(schema, problem)) }
+  }
+}
+
+fn option(value: view String, shown: view String, current: view String) -> String {
+  var mark = String.new()
+  if value.eq(current) { mark = String.from(" selected") }
+  return "<option value=\"{template.escape(value)}\"{mark}>{template.escape(shown)}</option>"
+}
+
+// the rows a reference may point at, each shown by its first text column (the first 1000 rows)
+fn targets(store: mut orm.Store, target: view String, current: view String) -> String {
+  var label = String.new()
+  let known = store.model(target)
+  match known {
+    Some(schema) => {
+      for k in 0..schema.columns.len() {
+        if !label.is_empty() || schema.columns.at(k).hidden { continue }
+        match schema.columns.at(k).kind {
+          orm.Kind.Text => { label = schema.columns.at(k).name.clone() }
+          _ => {}
+        }
+      }
+    }
+    None => {}
+  }
+  var out = String.new()
+  let wanted = orm.query(target).limit(1000)
+  let found = store.all(wanted)
+  match found {
+    Ok(rows) => {
+      for i in 0..rows.len() {
+        let row = rows.at(i)
+        var shown = "{row.id}"
+        if !label.is_empty() { shown = row.text(label) }
+        out.push_str(option("{row.id}", shown, current))
+      }
+    }
+    Err(_) => {}
+  }
+  return move out
+}
+
+fn control(store: mut orm.Store, spec: view orm.Column, current: view String) -> String {
+  let name = template.escape(spec.name)
+  if !spec.allowed.is_empty() || !spec.target.is_empty() {
+    var out = "<select name=\"{name}\">"
+    if !spec.required { out.push_str("<option value=\"\"></option>") }
+    if !spec.target.is_empty() {
+      out.push_str(targets(store, spec.target, current))
+    } else {
+      for k in 0..spec.allowed.len() { out.push_str(option(spec.allowed.at(k), spec.allowed.at(k), current)) }
+    }
+    out.push_str("</select>")
+    return move out
+  }
+  var kind = String.from("text")
+  match spec.kind {
+    orm.Kind.Boolean => {
+      var mark = String.new()
+      if current.eq("true") { mark = String.from(" checked") }
+      return "<input type=\"checkbox\" name=\"{name}\" value=\"true\"{mark}>"
+    }
+    orm.Kind.Integer => { kind = String.from("number") }
+    orm.Kind.Date => { kind = String.from("date") }
+    orm.Kind.Text => {
+      if spec.max_length > 500 { return "<textarea name=\"{name}\" rows=\"6\" cols=\"60\">{template.escape(current)}</textarea>" }
+    }
+    _ => {}
+  }
+  return "<input type=\"{kind}\" name=\"{name}\" value=\"{template.escape(current)}\">"
+}
+
+/// The form of a model: `current` holds the values to show (a column without one shows its default), `errors`
+/// what was refused, `token` the CSRF token of the session.
+pub fn model_form(store: mut orm.Store, model: view String, include: view List<String>, current: view List<(String, String)>, errors: view validation.Errors, token: view String, action: view String) -> String {
+  let known = store.model(model)
+  let schema = match move known {
+    Some(found) => { move found }
+    None => { return String.new() }
+  }
+  var out = "<form method=\"post\" action=\"{template.escape(action)}\"><input type=\"hidden\" name=\"csrf_token\" value=\"{template.escape(token)}\">"
+  out.push_str(forms.messages(errors, "__all__"))
+  for k in 0..schema.columns.len() {
+    let spec = schema.columns.at(k).clone()
+    if !offered(spec, include) { continue }
+    var value = spec.initial.clone()
+    for i in 0..current.len() {
+      if current.at(i).0.eq(spec.name) { value = current.at(i).1.clone() }
+    }
+    let widget = control(store, spec, value)
+    let label = template.escape(forms.label(spec.name))
+    out.push_str("<p><label>{label} {widget}</label>{forms.messages(errors, spec.name)}</p>")
+  }
+  out.push_str("<button>Save</button></form>")
+  return move out
+}

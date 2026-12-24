@@ -1,9 +1,9 @@
 # Models on `std.sql` (experimental)
 
 `sqlorm` keeps models in a `std.sql` database file, and `sqladmin` is a small admin for them. Both are
-**experimental**: they are not covered by the [stability promise](STABILITY.md) and need Yerux 3.4.0 or newer
-on Linux x86-64. They are separate from `db`, the in-memory store the rest of Yurt uses: the accounts, the
-generated admin, forms and REST API work with `db`, not with these models. The file format is that of
+**experimental**, like the optional `sqlaccounts`, `sqlforms` and `sqlrest` below: they are not covered by the [stability promise](STABILITY.md) and need Yerux 3.4.0 or newer
+on Linux x86-64. They are separate from `db`, the in-memory store the rest of Yurt uses: `accounts`, the
+generated admin, `forms` and `rest` work with `db` and are unchanged. The file format is that of
 `std.sql`; it is not SQLite.
 
 ## Migrations
@@ -47,15 +47,19 @@ fn later() -> orm.Migration {
 
 Operations: `CreateModel`, `DeleteModel`, `RenameModel`, `AddColumn`, `RemoveColumn`, `RenameColumn` and
 `AlterColumn`. Every model has an `id` that is never reused. Columns are `text`, `long_text`, `integer`, `float`,
-`boolean` and `reference`, refined with `optional`, `distinct`, `indexed`, `limit` and `with_default`.
+`boolean`, `date` (`YYYY-MM-DD`) and `reference`, refined with `optional`, `distinct`, `indexed`, `limit`,
+`with_default`, `choices` and `secret` (never shown or taken by the admin, the forms and the API).
+`AddIndex("task", "title,due", true)` adds a unique index over several columns, `RemoveIndex` drops it; a column
+in such an index cannot be removed before the index is.
 Names are lower case letters, digits and single underscores; reserved words and the `yurt_` prefix for models
 are refused. `AlterColumn` converts the stored values row by row and fails whole when one does not fit.
 
 ## Rows and querysets
 
-`insert`, `update`, `get`, `delete` and `delete_all` take and give rows as text. A referenced row cannot be
+`insert`, `update`, `get`, `delete`, `update_all` and `delete_all` take and give rows as text; the last two
+change every row a query selects, all or none. A referenced row cannot be
 deleted. A query is built from `sqlorm.query(model)` with `filter`, `exclude`, `order_by` (`"-pages,title"`),
-`limit` and `offset`, and run by `all`, `first`, `count` or `delete_all`. Lookups are written `column__lookup`:
+`limit` and `offset`, and run by `all`, `first`, `count`, `update_all` or `delete_all`. Lookups are written `column__lookup`:
 `ne`, `lt`, `lte`, `gt`, `gte`, `icontains`, `istartswith`, `in` and `isnull`.
 
 Values are always bound as parameters; only names that passed the schema checks become part of a statement.
@@ -93,14 +97,76 @@ fn admin(state: view Data, services: view yurt.Services, context: view yurt.Cont
 Route `GET` of the prefix to that handler, and `<prefix><path:rest>` with both `GET` and `POST` in one
 `router.route` call. It serves the list
 (50 rows a page), add, change and delete, asks for the permissions `<model>.view`, `.add`, `.change` and
-`.delete`, checks CSRF on every post and escapes all output. Every field is a plain text input.
+`.delete`, checks CSRF on every post and escapes all output. A column with choices is a list; every other field
+is a plain text input. A `secret` column is left out, so a model with a required one and no default (such as
+the users below) cannot be added to from the admin.
+
+## Accounts
+
+`sqlaccounts.migration()` adds the model `users` to your plan. `create_user` and `set_password` store a password
+hash; `authenticate`, `sign_in` and `current` take the locked store and use the sessions of `yurt.auth`. A new
+password ends the older sessions. Permissions come from `accounts.Roles`.
+
+<!-- tests/sql_app.yx -->
+```yerux
+fn login(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let name = server.query_param(request, "as").unwrap_or(String.new())
+  let secret = server.query_param(request, "with").unwrap_or(String.new())
+  match sqlaccounts.authenticate(state.store.get(), roles(), name, secret) {
+    Some(account) => {
+      var answer = server.text(200, "in")
+      let _ = sqlaccounts.sign_in(state.store.get(), services.accounts, request, answer, account)
+      return move answer
+    }
+    None => { return server.text(401, "no") }
+  }
+}
+```
+
+There are no groups, password reset pages or login limit here.
+
+## Forms
+
+`sqlforms.model_form` renders the form of a model and `sqlforms.save_model` validates and saves a submission;
+`forms.secure` checks the CSRF token as for any other form. A save reports the first problem found.
+
+## REST API
+
+<!-- tests/sql_app.yx -->
+```yerux
+fn api() -> sqlrest.Api {
+  var books = sqlrest.resource("book")
+  books.filter_by("title,kind,note")
+  books.ordering("title,price,note")
+  books.page_size(2)
+  var people = sqlrest.resource("users")
+  people.filter_by("username,password")
+  var out = sqlrest.api("/api/")
+  out.register(move books)
+  out.register(move people)
+  return move out
+}
+```
+
+<!-- tests/sql_app.yx -->
+```yerux
+fn serve_api(state: view Data, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  let user = sqlaccounts.current(state.store.get(), roles(), services.accounts, request)
+  return sqlrest.handle(api(), state.store.get(), services.accounts, user, request)
+}
+```
+
+`GET` and `POST` on `<prefix><model>/`; `GET`, `PUT`, `PATCH` and `DELETE` on `<prefix><model>/<id>/`. Bodies are
+JSON objects or forms. A resource asks for the model permissions unless `allow` says otherwise, only accepts the
+filters and orderings it lists, and `users` is reserved to global administrators. There are no tokens, throttling,
+search, nested objects, schema or browsable pages.
 
 ## Against the Django ORM
 
 | Area | Covered | Pending |
 |---|---|---|
-| Models | text, integer, float, boolean, foreign key; required, unique, index, maximum length, default | dates and times, decimal, files, choices, many-to-many, one-to-one, custom validators, composite indexes |
+| Models | text, integer, float, boolean, date, foreign key; required, unique, index, composite index, maximum length, default, choices | times, decimal, files, many-to-many, one-to-one, custom validators |
 | Migrations | ordered and atomic; create, delete, rename model; add, remove, rename, alter column; history check | `makemigrations`, data migrations, backwards migrations, dependencies between apps |
-| Querysets | filter, exclude, order, limit, offset, first, count, bulk delete; nine lookups besides equality | queries across relations, `OR` groups, aggregates, annotations, bulk update, lazy chaining of related objects |
+| Querysets | filter, exclude, order, limit, offset, first, count, bulk update and delete; nine lookups besides equality | queries across relations, `OR` groups, aggregates, annotations, lazy chaining of related objects |
 | Transactions | commit, rollback, `atomic` | nested transactions and savepoints |
 | Admin | list, pages, add, change, delete, per-model permissions, CSRF | search, sorting, filters, actions, typed widgets, history, import and export |

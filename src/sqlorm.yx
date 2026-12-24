@@ -5,7 +5,7 @@
 import std.sql
 import std.text as strings
 
-pub enum Kind { Integer, Float, Text, Boolean }
+pub enum Kind { Integer, Float, Text, Boolean, Date }
 
 derive Clone for Kind
 
@@ -21,6 +21,10 @@ pub struct Column {
   initial: String,
   /// the model a reference points at
   target: String,
+  /// the only values accepted, empty for any
+  allowed: List<String>,
+  /// never shown or taken by `sqladmin` and `sqlrest` (password hashes and the like)
+  hidden: Bool,
 }
 
 derive Clone for Column
@@ -28,7 +32,7 @@ derive Clone for Column
 fn column(name: view String, kind: Kind, limit: Int) -> Column {
   return Column {
     name: name.clone(), kind: kind, required: true, unique: false, index: false, max_length: limit,
-    initial: String.new(), target: String.new(),
+    initial: String.new(), target: String.new(), allowed: List<String>.new(), hidden: false,
   }
 }
 
@@ -45,6 +49,9 @@ pub fn boolean(name: view String) -> Column {
   result.initial = String.from("false")
   return move result
 }
+
+/// A calendar day, written "YYYY-MM-DD"; days compare and sort in order.
+pub fn date(name: view String) -> Column { return column(name, Kind.Date, 10) }
 
 /// The id of a row of `target`. The row must exist, and it cannot be deleted while it is referenced.
 pub fn reference(name: view String, target: view String) -> Column {
@@ -79,6 +86,19 @@ impl Column {
     return move next
   }
 
+  /// Accept only these values.
+  fn choices(view self, values: List<String>) -> Column {
+    var next = self.clone()
+    next.allowed = move values
+    return move next
+  }
+
+  fn secret(view self) -> Column {
+    var next = self.clone()
+    next.hidden = true
+    return move next
+  }
+
   fn with_default(view self, value: view String) -> Column {
     var next = self.clone()
     next.initial = value.clone()
@@ -86,7 +106,11 @@ impl Column {
   }
 }
 
-pub struct Model { name: String, columns: List<Column> }
+struct Index { columns: String, unique: Bool }
+
+derive Clone for Index
+
+pub struct Model { name: String, columns: List<Column>, indexes: List<Index> }
 
 derive Clone for Model
 
@@ -102,6 +126,10 @@ pub enum Op {
   RenameColumn(String, String, String),
   /// Change the type, the rules or the indexes of a column; the values are converted or the migration fails.
   AlterColumn(String, Column),
+  /// (model, columns separated by commas, unique): an index over those columns, in that order.
+  AddIndex(String, String, Bool),
+  /// (model, columns) as given to `AddIndex`.
+  RemoveIndex(String, String),
 }
 
 /// Migrations are applied in order, once, and remembered by name.
@@ -146,7 +174,7 @@ struct Clause { lookup: String, value: String, negated: Bool }
 
 derive Clone for Clause
 
-/// A description of the rows wanted; `Store.all`, `first`, `count` and `delete_all` run it.
+/// A description of the rows wanted; `Store.all`, `first`, `count`, `update_all` and `delete_all` run it.
 pub struct Query { model: String, clauses: List<Clause>, order: String, most: Int, skip: Int }
 
 pub fn query(model: view String) -> Query {
@@ -211,7 +239,34 @@ fn sql_type(kind: view Kind) -> Text {
     Kind.Float => { return "FLOAT" }
     Kind.Text => { return "TEXT" }
     Kind.Boolean => { return "INTEGER" }
+    Kind.Date => { return "TEXT" }
   }
+}
+
+fn is_day(value: view String) -> Bool {
+  if value.len() != 10 { return false }
+  var year = 0
+  var month = 0
+  var day = 0
+  for i in 0..10 {
+    let b = value.byte(i)
+    if i == 4 || i == 7 {
+      if b != 45 { return false }
+      continue
+    }
+    if b < 48 || b > 57 { return false }
+    if i < 4 { year = year * 10 + b - 48 }
+    else if i < 7 { month = month * 10 + b - 48 }
+    else { day = day * 10 + b - 48 }
+  }
+  if month < 1 || month > 12 || day < 1 { return false }
+  var last = 31
+  if month == 4 || month == 6 || month == 9 || month == 11 { last = 30 }
+  if month == 2 {
+    last = 28
+    if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { last = 29 }
+  }
+  return day <= last
 }
 
 // The value to bind for the text `input`, NULL when it is empty and the column allows it.
@@ -226,6 +281,7 @@ fn convert(spec: view Column, input: view String) -> Result<sql.Value, String> {
     return Ok(sql.null())
   }
   if value.len() > spec.max_length { return Err("{spec.name}: at most {spec.max_length} bytes") }
+  if !spec.allowed.is_empty() && !spec.allowed.contains(value) { return Err("{spec.name}: not one of the choices") }
   match spec.kind {
     Kind.Text => { return Ok(sql.text(value)) }
     Kind.Integer => {
@@ -243,6 +299,10 @@ fn convert(spec: view Column, input: view String) -> Result<sql.Value, String> {
       if value.eq("true") || value.eq("1") || value.eq("on") { return Ok(sql.int(1)) }
       if value.eq("false") || value.eq("0") { return Ok(sql.int(0)) }
       return Err("{spec.name}: enter true or false")
+    }
+    Kind.Date => {
+      if !is_day(value) { return Err("{spec.name}: enter a day as YYYY-MM-DD") }
+      return Ok(sql.text(value))
     }
   }
 }
@@ -327,6 +387,46 @@ fn drop_index(db: mut sql.Database, model: view String, name: view String) -> Re
   return command(db, "DROP INDEX IF EXISTS {index_name(model, name)}")
 }
 
+fn composite_name(model: view String, index: view Index) -> String {
+  return "cx_{model}__{index.columns.replace(",", "__")}"
+}
+
+fn uses(index: view Index, field: view String) -> Bool {
+  let parts = index.columns.split(",")
+  for i in 0..parts.len() {
+    if String.from(parts.at(i)).eq(field) { return true }
+  }
+  return false
+}
+
+fn create_composite(db: mut sql.Database, model: view String, index: view Index) -> Result<Int, String> {
+  var kind = String.from("INDEX")
+  if index.unique { kind = String.from("UNIQUE INDEX") }
+  return command(db, "CREATE {kind} {composite_name(model, index)} ON {model} ({index.columns})")
+}
+
+fn drop_composite(db: mut sql.Database, model: view String, index: view Index) -> Result<Int, String> {
+  return command(db, "DROP INDEX IF EXISTS {composite_name(model, index)}")
+}
+
+fn renamed(index: view Index, old: view String, fresh: view String) -> Index {
+  var columns = String.new()
+  let parts = index.columns.split(",")
+  for i in 0..parts.len() {
+    let part = String.from(parts.at(i))
+    if i > 0 { columns.push_str(",") }
+    if part.eq(old) { columns.push_str(fresh) } else { columns.push_str(part) }
+  }
+  return Index { columns: move columns, unique: index.unique }
+}
+
+fn index_at(indexes: view List<Index>, columns: view String) -> Int {
+  for i in 0..indexes.len() {
+    if indexes.at(i).columns.eq(columns) { return i }
+  }
+  return -1
+}
+
 fn check_spec(models: view List<Model>, model: view String, spec: view Column) -> Result<Int, String> {
   if !valid_name(spec.name) || spec.name.eq("id") { return Err("{model}: invalid column name {spec.name}") }
   if !spec.target.is_empty() && !spec.target.eq(model) && model_at(models, spec.target) < 0 {
@@ -377,6 +477,9 @@ fn alter_column(db: mut sql.Database, models: mut List<Model>, name: view String
   let old = model.columns.at(k).clone()
   let temporary = String.from("yurt_new")
   let _ = drop_index(db, name, old.name)?
+  for i in 0..model.indexes.len() {
+    if uses(model.indexes.at(i), old.name) { let _ = drop_composite(db, name, model.indexes.at(i))? }
+  }
   let _ = command(db, "ALTER TABLE {name} ADD COLUMN {temporary} {sql_type(spec.kind)}")?
   let none = sql.args()
   let rows = read(db, "SELECT id, {old.name} FROM {name}", none)?
@@ -392,6 +495,9 @@ fn alter_column(db: mut sql.Database, models: mut List<Model>, name: view String
   let _ = command(db, "ALTER TABLE {name} DROP COLUMN {old.name}")?
   let _ = command(db, "ALTER TABLE {name} RENAME COLUMN {temporary} TO {spec.name}")?
   let _ = create_index(db, name, spec)?
+  for i in 0..model.indexes.len() {
+    if uses(model.indexes.at(i), spec.name) { let _ = create_composite(db, name, model.indexes.at(i))? }
+  }
   model.columns.set(k, spec.clone())
   models.set(at, move model)
   return Ok(0)
@@ -426,7 +532,7 @@ fn apply(db: mut sql.Database, models: mut List<Model>, op: view Op, replay: Boo
         let _ = command(db, "CREATE TABLE {name} ({definition})")?
         for i in 0..columns.len() { let _ = create_index(db, name, columns.at(i))? }
       }
-      models.push(Model { name: name.clone(), columns: columns.clone() })
+      models.push(Model { name: name.clone(), columns: columns.clone(), indexes: List<Index>.new() })
     }
     Op.DeleteModel(name) => {
       let at = require_model(models, name)?
@@ -444,8 +550,10 @@ fn apply(db: mut sql.Database, models: mut List<Model>, op: view Op, replay: Boo
       var model = models.at(at).clone()
       if !replay {
         for i in 0..model.columns.len() { let _ = drop_index(db, old, model.columns.at(i).name)? }
+        for i in 0..model.indexes.len() { let _ = drop_composite(db, old, model.indexes.at(i))? }
         let _ = command(db, "ALTER TABLE {old} RENAME TO {fresh}")?
         for i in 0..model.columns.len() { let _ = create_index(db, fresh, model.columns.at(i))? }
+        for i in 0..model.indexes.len() { let _ = create_composite(db, fresh, model.indexes.at(i))? }
       }
       model.name = fresh.clone()
       models.set(at, move model)
@@ -481,6 +589,9 @@ fn apply(db: mut sql.Database, models: mut List<Model>, op: view Op, replay: Boo
       let at = require_model(models, name)?
       var model = models.at(at).clone()
       let k = require_column(model, field)?
+      for i in 0..model.indexes.len() {
+        if uses(model.indexes.at(i), field) { return Err("{name}: remove the index on {model.indexes.at(i).columns} first") }
+      }
       if !replay {
         let _ = drop_index(db, name, field)?
         let _ = command(db, "ALTER TABLE {name} DROP COLUMN {field}")?
@@ -497,8 +608,17 @@ fn apply(db: mut sql.Database, models: mut List<Model>, op: view Op, replay: Boo
       spec.name = fresh.clone()
       if !replay {
         let _ = drop_index(db, name, old)?
+        for i in 0..model.indexes.len() {
+          if uses(model.indexes.at(i), old) { let _ = drop_composite(db, name, model.indexes.at(i))? }
+        }
         let _ = command(db, "ALTER TABLE {name} RENAME COLUMN {old} TO {fresh}")?
         let _ = create_index(db, name, spec)?
+      }
+      for i in 0..model.indexes.len() {
+        if !uses(model.indexes.at(i), old) { continue }
+        let moved = renamed(model.indexes.at(i), old, fresh)
+        if !replay { let _ = create_composite(db, name, moved)? }
+        model.indexes.set(i, move moved)
       }
       model.columns.set(k, move spec)
       models.set(at, move model)
@@ -513,6 +633,32 @@ fn apply(db: mut sql.Database, models: mut List<Model>, op: view Op, replay: Boo
       } else {
         let _ = alter_column(db, models, name, spec)?
       }
+    }
+    Op.AddIndex(name, columns, unique) => {
+      let at = require_model(models, name)?
+      var model = models.at(at).clone()
+      let parts = columns.split(",")
+      for i in 0..parts.len() {
+        let part = String.from(parts.at(i))
+        let _ = require_column(model, part)?
+        for k in 0..i {
+          if String.from(parts.at(k)).eq(part) { return Err("{name}: column {part} twice in an index") }
+        }
+      }
+      if index_at(model.indexes, columns) >= 0 { return Err("{name}: the index on {columns} already exists") }
+      let index = Index { columns: columns.clone(), unique: unique }
+      if !replay { let _ = create_composite(db, name, index)? }
+      model.indexes.push(move index)
+      models.set(at, move model)
+    }
+    Op.RemoveIndex(name, columns) => {
+      let at = require_model(models, name)?
+      var model = models.at(at).clone()
+      let k = index_at(model.indexes, columns)
+      if k < 0 { return Err("{name}: no index on {columns}") }
+      if !replay { let _ = drop_composite(db, name, model.indexes.at(k))? }
+      let _ = model.indexes.remove(k)
+      models.set(at, move model)
     }
   }
   return Ok(0)
@@ -769,6 +915,35 @@ impl Store {
     return Ok(rows.len())
   }
 
+  /// Change the given columns of every row the query selects, all or none; gives how many.
+  fn update_all(mut self, wanted: view Query, pairs: view List<(String, String)>) -> Result<Int, String> {
+    let at = require_model(self.models, wanted.model)?
+    let model = self.models.at(at).clone()
+    // a bad value is refused even when the query selects nothing
+    var names = List<String>.new()
+    var args = sql.args()
+    let _ = self.prepare(model, pairs, false, names, args)?
+    let rows = self.all(wanted)?
+    let owned = !self.db.in_transaction()
+    if owned { let _ = self.begin()? }
+    var problem = String.new()
+    for i in 0..rows.len() {
+      let outcome = self.update(wanted.model, rows.at(i).id, pairs)
+      match move outcome {
+        Ok(_) => {}
+        Err(failed) => {
+          problem = move failed
+          break
+        }
+      }
+    }
+    if owned {
+      if problem.is_empty() { let _ = self.commit()? } else { let _ = self.rollback()? }
+    }
+    if !problem.is_empty() { return Err(move problem) }
+    return Ok(rows.len())
+  }
+
   /// Delete every row the query selects, all or none; gives how many.
   fn delete_all(mut self, wanted: view Query) -> Result<Int, String> {
     let rows = self.all(wanted)?
@@ -873,8 +1048,9 @@ fn translate(model: view Model, clause: view Clause, args: mut sql.Args, later: 
     let k = require_column(model, field)?
     spec = model.columns.at(k).clone()
   }
-  // a value to compare with is never "missing": `isnull` asks for NULL
+  // a value to compare with is never "missing": `isnull` asks for NULL, and it need not be a choice
   spec.required = true
+  spec.allowed = List<String>.new()
   var condition = String.new()
   if lookup.eq("isnull") {
     if !clause.value.eq("true") && !clause.value.eq("false") { return Err("{field}__isnull takes true or false") }
