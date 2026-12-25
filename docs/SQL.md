@@ -1,7 +1,7 @@
 # Models on `std.sql` (experimental)
 
 `sqlorm` keeps models in a `std.sql` database file, and `sqladmin` is a small admin for them. Both are
-**experimental**, like the optional `sqlaccounts`, `sqlforms` and `sqlrest` below: they are not covered by the [stability promise](STABILITY.md) and need Yerux 3.4.0 or newer
+**experimental**, like the optional `sqlaccounts`, `sqlforms` and `sqlrest` below: they are not covered by the [stability promise](STABILITY.md) and need Yerux 3.5.0 or newer
 on Linux x86-64. They are separate from `db`, the in-memory store the rest of Yurt uses: `accounts`, the
 generated admin, `forms` and `rest` work with `db` and are unchanged. The file format is that of
 `std.sql`; it is not SQLite.
