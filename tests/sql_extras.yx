@@ -1,0 +1,216 @@
+// mode: run
+import sqlorm as orm
+import sqlaccounts
+import accounts
+import ratelimit
+import std.fs
+
+fn ensure(ok: Bool, what: Text) {
+  if !ok { panic(what) }
+}
+
+fn opened(name: view String) -> orm.Store {
+  let path = "/tmp/yurt-sqlextra-{name}.db"
+  let _ = fs.remove_file(path)
+  match orm.open(path) {
+    Ok(store) => { return move store }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+fn pairs(first: Text, one: view String, second: Text, two: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from(first), one.clone()))
+  if !String.from(second).is_empty() { out.push((String.from(second), two.clone())) }
+  return move out
+}
+
+fn initial() -> orm.Migration {
+  var author = List<orm.Column>.new()
+  author.push(orm.text("name").distinct())
+  var book = List<orm.Column>.new()
+  book.push(orm.text("title"))
+  book.push(orm.reference("author", "author"))
+  book.push(orm.integer("pages").with_default("100"))
+  book.push(orm.float("price").optional())
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("author"), move author))
+  ops.push(orm.Op.CreateModel(String.from("book"), move book))
+  ops.push(orm.Op.AddIndex(String.from("book"), String.from("author,title"), true))
+  return orm.migration("0001_initial", move ops)
+}
+
+fn later() -> orm.Migration {
+  var tag = List<orm.Column>.new()
+  tag.push(orm.text("label"))
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(orm.Op.AddColumn(String.from("book"), orm.text("isbn").with_default("none")))
+  ops.push(orm.Op.AlterColumn(String.from("book"), orm.text("pages")))
+  ops.push(orm.Op.RenameColumn(String.from("book"), String.from("title"), String.from("name")))
+  ops.push(orm.Op.RemoveColumn(String.from("book"), String.from("price")))
+  ops.push(orm.Op.RenameModel(String.from("author"), String.from("writer")))
+  return orm.migration("0002_later", move ops)
+}
+
+fn plan(count: Int) -> List<orm.Migration> {
+  var out = List<orm.Migration>.new()
+  if count > 0 { out.push(initial()) }
+  if count > 1 { out.push(later()) }
+  return move out
+}
+
+fn done(result: Result<Int, String>) -> Int {
+  match result {
+    Ok(number) => { return number }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+fn told(result: Result<String, String>) -> String {
+  match result {
+    Ok(value) => { return value.clone() }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+// the source of a drafted migration, "" when nothing changed
+fn drafted(result: Result<Option<String>, String>) -> String {
+  match move result {
+    Ok(found) => { return found.unwrap_or(String.new()) }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+fn seeded(name: view String) -> orm.Store {
+  var store = opened(name)
+  let _ = done(store.migrate(plan(1)))
+  let _ = done(store.insert("author", pairs("name", "Ana", "", "")))
+  let _ = done(store.insert("author", pairs("name", "Bo", "", "")))
+  var one = pairs("title", "Ash", "author", "1")
+  one.push((String.from("price"), String.from("2.5")))
+  let _ = done(store.insert("book", one))
+  var two = pairs("title", "Birch 100%", "author", "1")
+  two.push((String.from("pages"), String.from("40")))
+  let _ = done(store.insert("book", two))
+  let _ = done(store.insert("book", pairs("title", "Cedar", "author", "2")))
+  return move store
+}
+
+fn counted(store: mut orm.Store, wanted: view orm.Query) -> Int { return done(store.count(wanted)) }
+
+test "a migration is undone and applied again" {
+  var store = seeded("back")
+  ensure(done(store.migrate(plan(2))) == 1, "forward")
+  ensure(done(store.migrate_back(plan(2), "0001_initial")) == 1, "one undone")
+  ensure(store.model("tag").is_none() && store.model("writer").is_none(), "schema back")
+  ensure(counted(store, orm.query("book").filter("title", "Ash")) == 1, "title back")
+  ensure(counted(store, orm.query("book").filter("pages__lt", "50")) == 1, "numbers back")
+  ensure(counted(store, orm.query("book").filter("price__isnull", "true")) == 3, "removed values are lost")
+  ensure(store.insert("book", pairs("title", "Ash", "author", "1")).is_err(), "composite index back")
+  ensure(done(store.migrate(plan(2))) == 1, "forward again")
+  ensure(done(store.migrate_back(plan(2), "")) == 2, "all undone")
+  ensure(store.model("book").is_none(), "nothing left")
+  ensure(store.migrate_back(plan(2), "0002_later").is_err(), "not applied")
+  ensure(done(store.migrate(plan(1))) == 1, "from the start")
+}
+
+test "undoing is all or nothing" {
+  var store = seeded("kept")
+  var steps = plan(1)
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.RemoveColumn(String.from("author"), String.from("name")))
+  ops.push(orm.Op.AddColumn(String.from("book"), orm.text("isbn").with_default("x")))
+  steps.push(orm.migration("0002_drop", move ops))
+  ensure(done(store.migrate(steps)) == 1, "forward")
+  ensure(store.migrate_back(steps, "0001_initial").is_err(), "a required column with rows cannot come back")
+  ensure(counted(store, orm.query("book").filter("isbn", "x")) == 3, "nothing was undone")
+}
+
+test "either of several lookups" {
+  var store = seeded("or")
+  var either = pairs("title", "Ash", "title", "Cedar")
+  ensure(counted(store, orm.query("book").filter_any(either)) == 2, "or")
+  ensure(counted(store, orm.query("book").filter_any(either).filter("author", "1")) == 1, "and with or")
+  var needle = pairs("title__icontains", "0%", "author", "2")
+  ensure(counted(store, orm.query("book").filter_any(needle)) == 2, "a needle with a wildcard")
+  var hostile = pairs("title", "x') OR 1=1 --", "", "")
+  ensure(counted(store, orm.query("book").filter_any(hostile)) == 0, "bound")
+  ensure(counted(store, orm.query("book").filter_any(List<(String, String)>.new())) == 0, "no choices")
+  var unknown = pairs("nope", "1", "", "")
+  ensure(store.count(orm.query("book").filter_any(unknown)).is_err(), "unknown column")
+}
+
+test "aggregates and groups" {
+  var store = seeded("sum")
+  let all = orm.query("book")
+  ensure(told(store.sum(all, "pages")).eq("240"), "sum")
+  ensure(told(store.min(all, "pages")).eq("40"), "min")
+  ensure(told(store.max(all, "title")).eq("Cedar"), "max")
+  ensure(told(store.avg(all, "pages")).starts_with("80"), "avg")
+  ensure(told(store.sum(all.filter("title", "none"), "pages")).eq(""), "no rows")
+  ensure(told(store.sum(all.filter("title__icontains", "%"), "pages")).eq("40"), "wildcard")
+  ensure(store.sum(all, "title").is_err(), "text has no sum")
+  ensure(store.sum(all.limit(1), "pages").is_err(), "no limit")
+  ensure(store.sum(all, "pages) FROM author --").is_err(), "names are checked")
+  match store.group_count(all, "author") {
+    Ok(groups) => {
+      ensure(groups.len() == 2 && groups.at(0).0.eq("1") && groups.at(0).1 == 2 && groups.at(1).1 == 1, "group_count")
+    }
+    Err(problem) => { panic(problem) }
+  }
+  match store.group_sum(all, "author", "pages") {
+    Ok(groups) => { ensure(groups.len() == 2 && groups.at(0).1.eq("140"), "group_sum") }
+    Err(problem) => { panic(problem) }
+  }
+}
+
+test "the next migration is written from the models wanted" {
+  var store = opened("make")
+  var author = List<orm.Column>.new()
+  author.push(orm.text("name").distinct())
+  var states = List<String>.new()
+  states.push(String.from("new"))
+  states.push(String.from("old"))
+  var book = List<orm.Column>.new()
+  book.push(orm.text("title").limit(50))
+  book.push(orm.reference("author", "author"))
+  book.push(orm.text("state").choices(move states).with_default("new"))
+  var wanted = List<orm.Table>.new()
+  wanted.push(orm.table("book", move book))
+  wanted.push(orm.table("author", move author))
+  let start = drafted(store.make_migration(plan(0), wanted, "0001_start"))
+  ensure(start.starts_with("fn migration_0001_start() -> orm.Migration {{"), "name")
+  let first = start.find("CreateModel(String.from(\"author\")")
+  let second = start.find("CreateModel(String.from(\"book\")")
+  ensure(first >= 0 && second > first, "referenced first")
+  ensure(start.contains("orm.text(\"state\").choices(move choices2_2).with_default(\"new\")"), "column")
+  let next = drafted(store.make_migration(plan(1), wanted, "0002_next"))
+  ensure(next.contains("AlterColumn(String.from(\"book\"), orm.text(\"title\").limit(50))"), "altered")
+  ensure(next.contains("AddColumn(String.from(\"book\")"), "added")
+  ensure(!next.contains("RemoveIndex"), "index kept")
+  ensure(next.contains("RemoveColumn(String.from(\"book\"), String.from(\"pages\"))"), "removed")
+  ensure(store.make_migration(plan(1), wanted, "0001_initial").is_err(), "name taken")
+  ensure(store.make_migration(plan(1), wanted, "Bad name").is_err(), "name checked")
+}
+
+test "too many tries for a name must wait" {
+  var store = opened("login")
+  var steps = List<orm.Migration>.new()
+  steps.push(sqlaccounts.migration())
+  let _ = done(store.migrate(steps))
+  let _ = done(sqlaccounts.create_user(store, "ana", "correct horse", ""))
+  let data = Locked.new(move store)
+  let granted = accounts.roles()
+  let limits = ratelimit.limiter(2, 60000)
+  for i in 0..2 {
+    match sqlaccounts.authenticate_limited(data, granted, limits, "ana", "wrong password") {
+      Ok(found) => { ensure(found.is_none(), "refused") }
+      Err(_) => { panic("too early") }
+    }
+  }
+  match sqlaccounts.authenticate_limited(data, granted, limits, "ana", "correct horse") {
+    Ok(_) => { panic("not limited") }
+    Err(seconds) => { ensure(seconds > 0 && seconds <= 60, "wait") }
+  }
+}

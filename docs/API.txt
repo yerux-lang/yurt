@@ -401,6 +401,7 @@ sitemaps: Sitemap.fn xml(view self) -> String
 sitemaps: fn sitemap(base: view String) -> Sitemap
 sitemaps: struct Sitemap
 sqlaccounts: fn authenticate(data: view Locked<orm.Store>, granted: view accounts.Roles, username: view String, password: view String) -> Option<auth.User>
+sqlaccounts: fn authenticate_limited(data: view Locked<orm.Store>, granted: view accounts.Roles, limits: view ratelimit.Limiter, username: view String, password: view String) -> Result<Option<auth.User>, Int>
 sqlaccounts: fn create_user(store: mut orm.Store, username: view String, password: view String, roles: view String) -> Result<Int, String>
 sqlaccounts: fn current(data: view Locked<orm.Store>, granted: view accounts.Roles, sessions: view auth.Auth, request: view server.Request) -> Option<auth.User>
 sqlaccounts: fn migration() -> orm.Migration
@@ -432,6 +433,7 @@ sqlorm: Op.RenameColumn(String, String, String)
 sqlorm: Op.RenameModel(String, String)
 sqlorm: Query.fn exclude(view self, lookup: view String, value: view String) -> Query
 sqlorm: Query.fn filter(view self, lookup: view String, value: view String) -> Query
+sqlorm: Query.fn filter_any(view self, choices: view List<(String, String)>) -> Query
 sqlorm: Query.fn limit(view self, most: Int) -> Query
 sqlorm: Query.fn offset(view self, skip: Int) -> Query
 sqlorm: Query.fn order_by(view self, spec: view String) -> Query
@@ -442,6 +444,7 @@ sqlorm: Record.fn text(view self, name: view String) -> String
 sqlorm: Store.fn all(mut self, wanted: view Query) -> Result<List<Record>, String>
 sqlorm: Store.fn applied(mut self) -> Result<List<String>, String>
 sqlorm: Store.fn atomic(mut self, body: view fn(mut Store) -> Result<Bool, String>) -> Result<Bool, String>
+sqlorm: Store.fn avg(mut self, wanted: view Query, column: view String) -> Result<String, String>
 sqlorm: Store.fn begin(mut self) -> Result<Int, String>
 sqlorm: Store.fn commit(mut self) -> Result<Int, String>
 sqlorm: Store.fn count(mut self, wanted: view Query) -> Result<Int, String>
@@ -449,11 +452,22 @@ sqlorm: Store.fn delete(mut self, name: view String, id: Int) -> Result<Bool, St
 sqlorm: Store.fn delete_all(mut self, wanted: view Query) -> Result<Int, String>
 sqlorm: Store.fn first(mut self, wanted: view Query) -> Result<Option<Record>, String>
 sqlorm: Store.fn get(mut self, name: view String, id: Int) -> Result<Option<Record>, String>
+sqlorm: Store.fn group_count(mut self, wanted: view Query, by: view String) -> Result<List<(String, Int)>, String>
+sqlorm: Store.fn group_sum(mut self, wanted: view Query, by: view String, column: view String) -> Result<List<(String, String)>, String>
 sqlorm: Store.fn in_transaction(view self) -> Bool
 sqlorm: Store.fn insert(mut self, name: view String, pairs: view List<(String, String)>) -> Result<Int, String>
+sqlorm: Store.fn make_migration(mut self, plan: view List<Migration>, wanted: view List<Table>, name: view String) -> Result<Option<String>, String>
+sqlorm: Store.fn max(mut self, wanted: view Query, column: view String) -> Result<String, String>
 sqlorm: Store.fn migrate(mut self, plan: view List<Migration>) -> Result<Int, String>
+sqlorm: Store.fn migrate_back(mut self, plan: view List<Migration>, target: view String) -> Result<Int, String>
+sqlorm: Store.fn min(mut self, wanted: view Query, column: view String) -> Result<String, String>
 sqlorm: Store.fn model(view self, name: view String) -> Option<Model>
+sqlorm: Store.fn reach(mut self, model: view Model, wanted: view Query, args: mut sql.Args) -> Result<String, String>
+sqlorm: Store.fn reduce(mut self, wanted: view Query, function: Text, column: view String) -> Result<String, String>
 sqlorm: Store.fn rollback(mut self) -> Result<Int, String>
+sqlorm: Store.fn selection(mut self, model: view Model, wanted: view Query, args: mut sql.Args, later: mut List<Clause>) -> Result<String, String>
+sqlorm: Store.fn sum(mut self, wanted: view Query, column: view String) -> Result<String, String>
+sqlorm: Store.fn unwind(mut self, models: mut List<Model>, undo: view List<Op>, done: view List<String>, keep: Int) -> Result<Int, String>
 sqlorm: Store.fn update(mut self, name: view String, id: Int, pairs: view List<(String, String)>) -> Result<Bool, String>
 sqlorm: Store.fn update_all(mut self, wanted: view Query, pairs: view List<(String, String)>) -> Result<Int, String>
 sqlorm: enum Kind
@@ -467,6 +481,7 @@ sqlorm: fn migration(name: view String, ops: List<Op>) -> Migration
 sqlorm: fn open(path: view String) -> Result<Store, String>
 sqlorm: fn query(model: view String) -> Query
 sqlorm: fn reference(name: view String, target: view String) -> Column
+sqlorm: fn table(name: view String, columns: List<Column>) -> Table
 sqlorm: fn text(name: view String) -> Column
 sqlorm: fn valid_name(name: view String) -> Bool
 sqlorm: struct Column
@@ -475,6 +490,7 @@ sqlorm: struct Model
 sqlorm: struct Query
 sqlorm: struct Record
 sqlorm: struct Store
+sqlorm: struct Table
 sqlrest: Api.fn register(mut self, added: Resource)
 sqlrest: Resource.fn allow(mut self, permission: rest.Permission)
 sqlrest: Resource.fn filter_by(mut self, list: view String)

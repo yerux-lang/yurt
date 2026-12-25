@@ -174,16 +174,20 @@ struct Clause { lookup: String, value: String, negated: Bool }
 
 derive Clone for Clause
 
+struct Group { clauses: List<Clause> }
+
+derive Clone for Group
+
 /// A description of the rows wanted; `Store.all`, `first`, `count`, `update_all` and `delete_all` run it.
-pub struct Query { model: String, clauses: List<Clause>, order: String, most: Int, skip: Int }
+pub struct Query { model: String, clauses: List<Clause>, groups: List<Group>, order: String, most: Int, skip: Int }
 
 pub fn query(model: view String) -> Query {
-  return Query { model: model.clone(), clauses: List<Clause>.new(), order: String.new(), most: -1, skip: 0 }
+  return Query { model: model.clone(), clauses: List<Clause>.new(), groups: List<Group>.new(), order: String.new(), most: -1, skip: 0 }
 }
 
 impl Query {
   fn copy(view self) -> Query {
-    return Query { model: self.model.clone(), clauses: self.clauses.clone(), order: self.order.clone(), most: self.most, skip: self.skip }
+    return Query { model: self.model.clone(), clauses: self.clauses.clone(), groups: self.groups.clone(), order: self.order.clone(), most: self.most, skip: self.skip }
   }
 
   fn clause(view self, lookup: view String, value: view String, negated: Bool) -> Query {
@@ -198,6 +202,16 @@ impl Query {
 
   /// Drop the rows that match.
   fn exclude(view self, lookup: view String, value: view String) -> Query { return self.clause(lookup, value, true) }
+
+  /// Keep the rows matching at least one of the (lookup, value) pairs. It adds to the other filters; no pairs
+  /// selects nothing.
+  fn filter_any(view self, choices: view List<(String, String)>) -> Query {
+    var next = self.copy()
+    var clauses = List<Clause>.new()
+    for i in 0..choices.len() { clauses.push(Clause { lookup: choices.at(i).0.clone(), value: choices.at(i).1.clone(), negated: false }) }
+    next.groups.push(Group { clauses: move clauses })
+    return move next
+  }
 
   /// Columns separated by commas, each descending when it starts with "-". Without it, rows come by id.
   fn order_by(view self, spec: view String) -> Query {
@@ -664,6 +678,253 @@ fn apply(db: mut sql.Database, models: mut List<Model>, op: view Op, replay: Boo
   return Ok(0)
 }
 
+// Add to `undo` the operations that reverse `op`, the last to run first; `models` is the schema before `op`.
+fn invert(models: view List<Model>, op: view Op, undo: mut List<Op>) -> Result<Bool, String> {
+  match op {
+    Op.CreateModel(name, _) => { undo.push(Op.DeleteModel(name.clone())) }
+    Op.DeleteModel(name) => {
+      let at = require_model(models, name)?
+      let model = models.at(at).clone()
+      var k = model.indexes.len()
+      while k > 0 {
+        k = k - 1
+        undo.push(Op.AddIndex(name.clone(), model.indexes.at(k).columns.clone(), model.indexes.at(k).unique))
+      }
+      undo.push(Op.CreateModel(name.clone(), model.columns.clone()))
+    }
+    Op.RenameModel(old, fresh) => { undo.push(Op.RenameModel(fresh.clone(), old.clone())) }
+    Op.AddColumn(name, spec) => { undo.push(Op.RemoveColumn(name.clone(), spec.name.clone())) }
+    Op.RemoveColumn(name, field) => {
+      let at = require_model(models, name)?
+      let model = models.at(at).clone()
+      let k = require_column(model, field)?
+      undo.push(Op.AddColumn(name.clone(), model.columns.at(k).clone()))
+    }
+    Op.RenameColumn(name, old, fresh) => { undo.push(Op.RenameColumn(name.clone(), fresh.clone(), old.clone())) }
+    Op.AlterColumn(name, spec) => {
+      let at = require_model(models, name)?
+      let model = models.at(at).clone()
+      let k = require_column(model, spec.name)?
+      undo.push(Op.AlterColumn(name.clone(), model.columns.at(k).clone()))
+    }
+    Op.AddIndex(name, columns, _) => { undo.push(Op.RemoveIndex(name.clone(), columns.clone())) }
+    Op.RemoveIndex(name, columns) => {
+      let at = require_model(models, name)?
+      let model = models.at(at).clone()
+      let k = index_at(model.indexes, columns)
+      if k < 0 { return Err("{name}: no index on {columns}") }
+      undo.push(Op.AddIndex(name.clone(), columns.clone(), model.indexes.at(k).unique))
+    }
+  }
+  return Ok(true)
+}
+
+// ---- writing migrations ----
+
+/// A model as it should be, for `Store.make_migration`.
+pub struct Table { name: String, columns: List<Column> }
+
+pub fn table(name: view String, columns: List<Column>) -> Table { return Table { name: name.clone(), columns: move columns } }
+
+fn literal(value: view String) -> String {
+  var out = String.from("\"")
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if b == 34 || b == 92 { out.push_byte(92); out.push_byte(b) } else if b == 10 { out.push_str("\\n") } else if b == 123 { out.push_str("{{{{") } else if b == 125 { out.push_str("}}}}") } else { out.push_byte(b) }
+  }
+  out.push_byte(34)
+  return move out
+}
+
+fn owned_source(value: view String) -> String { return "String.from({literal(value)})" }
+
+fn same_column(a: view Column, b: view Column) -> Bool {
+  var same = a.required == b.required && a.unique == b.unique && a.index == b.index && a.hidden == b.hidden
+  same = same && a.max_length == b.max_length && a.initial.eq(b.initial) && a.target.eq(b.target)
+  same = same && "{sql_type(a.kind)}".eq("{sql_type(b.kind)}") && a.allowed.len() == b.allowed.len()
+  match a.kind {
+    Kind.Date => { match b.kind { Kind.Date => {} _ => { return false } } }
+    Kind.Boolean => { match b.kind { Kind.Boolean => {} _ => { return false } } }
+    _ => { match b.kind { Kind.Date => { return false } Kind.Boolean => { return false } _ => {} } }
+  }
+  if !same { return false }
+  for i in 0..a.allowed.len() {
+    if !a.allowed.at(i).eq(b.allowed.at(i)) { return false }
+  }
+  return true
+}
+
+// The expression that builds `spec`; its list of choices, if any, is declared into `source` as `list`.
+fn column_source(spec: view Column, source: mut String, list: view String) -> String {
+  var out = String.new()
+  var plain = text(spec.name)
+  match spec.kind {
+    Kind.Text => { out = "orm.text({literal(spec.name)})" }
+    Kind.Integer => {
+      if spec.target.is_empty() {
+        out = "orm.integer({literal(spec.name)})"
+        plain = integer(spec.name)
+      } else {
+        out = "orm.reference({literal(spec.name)}, {literal(spec.target)})"
+        plain = reference(spec.name, spec.target)
+      }
+    }
+    Kind.Float => {
+      out = "orm.float({literal(spec.name)})"
+      plain = float(spec.name)
+    }
+    Kind.Boolean => {
+      out = "orm.boolean({literal(spec.name)})"
+      plain = boolean(spec.name)
+    }
+    Kind.Date => {
+      out = "orm.date({literal(spec.name)})"
+      plain = date(spec.name)
+    }
+  }
+  if !spec.required { out.push_str(".optional()") }
+  if spec.unique { out.push_str(".distinct()") }
+  if spec.index && !plain.index { out.push_str(".indexed()") }
+  if spec.max_length != plain.max_length { out.push_str(".limit({spec.max_length})") }
+  if !spec.allowed.is_empty() {
+    source.push_str("  var {list} = List<String>.new()\n")
+    for i in 0..spec.allowed.len() { source.push_str("  {list}.push({owned_source(spec.allowed.at(i))})\n") }
+    out.push_str(".choices(move {list})")
+  }
+  if spec.hidden { out.push_str(".secret()") }
+  if !spec.initial.eq(plain.initial) { out.push_str(".with_default({literal(spec.initial)})") }
+  return move out
+}
+
+fn table_at(wanted: view List<Table>, name: view String) -> Int {
+  for i in 0..wanted.len() {
+    if wanted.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+// positions of `wanted` that are new, each after the new models it refers to
+fn creation_order(models: view List<Model>, wanted: view List<Table>) -> Result<List<Int>, String> {
+  var order = List<Int>.new()
+  var missing = 0
+  for i in 0..wanted.len() {
+    if model_at(models, wanted.at(i).name) < 0 { missing = missing + 1 }
+  }
+  while order.len() < missing {
+    let before = order.len()
+    for i in 0..wanted.len() {
+      if model_at(models, wanted.at(i).name) >= 0 || order.contains(i) { continue }
+      var ready = true
+      for k in 0..wanted.at(i).columns.len() {
+        let target = wanted.at(i).columns.at(k).target.clone()
+        if target.is_empty() || target.eq(wanted.at(i).name) || model_at(models, target) >= 0 { continue }
+        let at = table_at(wanted, target)
+        if at < 0 { return Err("{wanted.at(i).name}: no model {target}") }
+        if !order.contains(at) { ready = false }
+      }
+      if ready { order.push(i) }
+    }
+    if order.len() == before { return Err("the new models refer to each other in a circle") }
+  }
+  return Ok(move order)
+}
+
+fn draft(models: view List<Model>, wanted: view List<Table>, name: view String) -> Result<Option<String>, String> {
+  if name.is_empty() { return Err("a migration needs a name") }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) { return Err("a migration name takes lower case letters, digits and underscores") }
+  }
+  for i in 0..wanted.len() {
+    if !valid_name(wanted.at(i).name) { return Err("invalid model name {wanted.at(i).name}") }
+    if table_at(wanted, wanted.at(i).name) != i { return Err("model {wanted.at(i).name} twice") }
+  }
+  var source = String.new()
+  var changes = 0
+  let order = creation_order(models, wanted)?
+  for n in 0..order.len() {
+    let added = wanted.at(order.at(n))
+    changes = changes + 1
+    source.push_str("  var columns{changes} = List<orm.Column>.new()\n")
+    for k in 0..added.columns.len() {
+      let made = column_source(added.columns.at(k), source, "choices{changes}_{k}")
+      source.push_str("  columns{changes}.push({made})\n")
+    }
+    source.push_str("  ops.push(orm.Op.CreateModel({owned_source(added.name)}, move columns{changes}))\n")
+  }
+  var removals = String.new()
+  for i in 0..wanted.len() {
+    let at = model_at(models, wanted.at(i).name)
+    if at < 0 { continue }
+    let model = models.at(at).clone()
+    let target = wanted.at(i)
+    for k in 0..target.columns.len() {
+      let spec = target.columns.at(k).clone()
+      let old = column_at(model.columns, spec.name)
+      var verb = "AddColumn"
+      if old >= 0 {
+        if same_column(model.columns.at(old), spec) { continue }
+        verb = "AlterColumn"
+      }
+      changes = changes + 1
+      let made = column_source(spec, source, "choices{changes}")
+      source.push_str("  ops.push(orm.Op.{verb}({owned_source(model.name)}, {made}))\n")
+    }
+    var dropped = List<String>.new()
+    for k in 0..model.columns.len() {
+      var kept = false
+      for j in 0..target.columns.len() {
+        if target.columns.at(j).name.eq(model.columns.at(k).name) { kept = true }
+      }
+      if !kept { dropped.push(model.columns.at(k).name.clone()) }
+    }
+    for k in 0..model.indexes.len() {
+      var broken = false
+      for j in 0..dropped.len() {
+        if uses(model.indexes.at(k), dropped.at(j)) { broken = true }
+      }
+      if broken {
+        changes = changes + 1
+        removals.push_str("  ops.push(orm.Op.RemoveIndex({owned_source(model.name)}, {owned_source(model.indexes.at(k).columns)}))\n")
+      }
+    }
+    for j in 0..dropped.len() {
+      changes = changes + 1
+      removals.push_str("  ops.push(orm.Op.RemoveColumn({owned_source(model.name)}, {owned_source(dropped.at(j))}))\n")
+    }
+  }
+  source.push_str(removals)
+  // a model goes only after the ones that refer to it
+  var left = models.clone()
+  var going = true
+  while going {
+    going = false
+    var at = left.len()
+    while at > 0 {
+      at = at - 1
+      let old = left.at(at).name.clone()
+      if table_at(wanted, old) >= 0 { continue }
+      var held = false
+      for i in 0..left.len() {
+        if left.at(i).name.eq(old) || table_at(wanted, left.at(i).name) >= 0 { continue }
+        for k in 0..left.at(i).columns.len() {
+          if left.at(i).columns.at(k).target.eq(old) { held = true }
+        }
+      }
+      if held { continue }
+      changes = changes + 1
+      source.push_str("  ops.push(orm.Op.DeleteModel({owned_source(old)}))\n")
+      let _ = left.remove(at)
+      going = true
+    }
+  }
+  for i in 0..left.len() {
+    if table_at(wanted, left.at(i).name) < 0 { return Err("the models to delete refer to each other in a circle") }
+  }
+  if changes == 0 { return Ok(None) }
+  return Ok(Some("fn migration_{name}() -> orm.Migration {{\n  var ops = List<orm.Op>.new()\n{source}  return orm.migration({literal(name)}, move ops)\n}}\n"))
+}
+
 // ---- the store ----
 
 /// One open database. It is used by one thread at a time: to share it between requests, keep it in a `Locked`
@@ -733,6 +994,71 @@ impl Store {
       let _ = run(self.db, "INSERT INTO yurt_migrations (name) VALUES (?)", args)?
     }
     return Ok(0)
+  }
+
+  /// Undo the applied migrations that come after `target` in the plan ("" undoes them all), newest first, all or
+  /// none: how many were undone. The inverse of each operation is worked out from the schema before it, so what
+  /// an operation dropped comes back empty: the rows of a deleted model and the values of a removed column are lost.
+  /// A removed column that is required and has no default cannot come back while the model has rows.
+  fn migrate_back(mut self, plan: view List<Migration>, target: view String) -> Result<Int, String> {
+    if self.db.in_transaction() { return Err("migrate_back cannot run inside a transaction") }
+    let done = self.applied()?
+    if done.len() > plan.len() { return Err("the database has migrations that the plan does not know") }
+    var keep = -1
+    if target.is_empty() { keep = 0 }
+    for i in 0..done.len() {
+      if !done.at(i).eq(plan.at(i).name) { return Err("migration history differs at {done.at(i)}") }
+      if done.at(i).eq(target) { keep = i + 1 }
+    }
+    if keep < 0 { return Err("{target} is not an applied migration") }
+    var models = List<Model>.new()
+    var undo = List<Op>.new()
+    for i in 0..done.len() {
+      for k in 0..plan.at(i).ops.len() {
+        if i >= keep { invert(models, plan.at(i).ops.at(k), undo)? }
+        let _ = apply(self.db, models, plan.at(i).ops.at(k), true)?
+      }
+    }
+    let _ = command(self.db, "BEGIN")?
+    match self.unwind(models, undo, done, keep) {
+      Ok(_) => { let _ = command(self.db, "COMMIT")? }
+      Err(problem) => {
+        let _ = command(self.db, "ROLLBACK")?
+        return Err(move problem)
+      }
+    }
+    self.models = move models
+    return Ok(done.len() - keep)
+  }
+
+  // `undo` holds the inverses oldest first; the operations of one inverse are stored last first
+  fn unwind(mut self, models: mut List<Model>, undo: view List<Op>, done: view List<String>, keep: Int) -> Result<Int, String> {
+    var at = undo.len()
+    while at > 0 {
+      at = at - 1
+      match apply(self.db, models, undo.at(at), false) {
+        Ok(_) => {}
+        Err(problem) => { return Err("cannot undo: {problem}") }
+      }
+    }
+    for i in keep..done.len() {
+      var args = sql.args()
+      args.add(sql.text(done.at(i)))
+      let _ = run(self.db, "DELETE FROM yurt_migrations WHERE name = ?", args)?
+    }
+    return Ok(0)
+  }
+
+  /// The source of a function returning the migration `name` that takes the models of `plan` to `wanted`, None when
+  /// they are the same. Renames are not guessed (a renamed column is removed and added, losing its values) and
+  /// indexes over several columns are only dropped when a column they use goes. Read it before adding it to the plan.
+  fn make_migration(mut self, plan: view List<Migration>, wanted: view List<Table>, name: view String) -> Result<Option<String>, String> {
+    var models = List<Model>.new()
+    for i in 0..plan.len() {
+      if plan.at(i).name.eq(name) { return Err("the plan already has a migration {name}") }
+      for k in 0..plan.at(i).ops.len() { let _ = apply(self.db, models, plan.at(i).ops.at(k), true)? }
+    }
+    return draft(models, wanted, name)
   }
 
   /// The model as the applied migrations left it.
@@ -967,19 +1293,109 @@ impl Store {
     return Ok(rows.len())
   }
 
-  /// The rows of a query.
-  fn all(mut self, wanted: view Query) -> Result<List<Record>, String> {
-    let at = require_model(self.models, wanted.model)?
-    let model = self.models.at(at).clone()
-    var args = sql.args()
+  // The WHERE part of a query, its values added to `args`; the clauses SQL cannot express are left in `later`.
+  fn selection(mut self, model: view Model, wanted: view Query, args: mut sql.Args, later: mut List<Clause>) -> Result<String, String> {
     var where = String.new()
-    var later = List<Clause>.new()
     for i in 0..wanted.clauses.len() {
       let clause = wanted.clauses.at(i).clone()
       let condition = translate(model, clause, args, later)?
       if condition.is_empty() { continue }
       if where.is_empty() { where.push_str(" WHERE ({condition})") } else { where.push_str(" AND ({condition})") }
     }
+    for g in 0..wanted.groups.len() {
+      let group = wanted.groups.at(g).clone()
+      var either = String.new()
+      for i in 0..group.clauses.len() {
+        let clause = group.clauses.at(i).clone()
+        var deferred = List<Clause>.new()
+        var condition = translate(model, clause, args, deferred)?
+        // a needle that LIKE cannot take is searched on its own, and its rows enter the group by id
+        if deferred.len() > 0 {
+          let alone = query(model.name).filter(clause.lookup, clause.value)
+          let found = self.all(alone)?
+          condition = among(found, args)
+        }
+        if !either.is_empty() { either.push_str(" OR ") }
+        either.push_str("({condition})")
+      }
+      if either.is_empty() { either = String.from("id IS NULL") }
+      if where.is_empty() { where.push_str(" WHERE ({either})") } else { where.push_str(" AND ({either})") }
+    }
+    return Ok(move where)
+  }
+
+  // The FROM and WHERE parts an aggregate runs over.
+  fn reach(mut self, model: view Model, wanted: view Query, args: mut sql.Args) -> Result<String, String> {
+    if wanted.most >= 0 || wanted.skip > 0 { return Err("an aggregate takes a query without limit or offset") }
+    var later = List<Clause>.new()
+    var where = self.selection(model, wanted, args, later)?
+    if later.len() > 0 {
+      let found = self.all(wanted)?
+      args = sql.args()
+      where = " WHERE {among(found, args)}"
+    }
+    return Ok("FROM {model.name}{where}")
+  }
+
+  // ---- aggregates ----
+
+  fn reduce(mut self, wanted: view Query, function: Text, column: view String) -> Result<String, String> {
+    let at = require_model(self.models, wanted.model)?
+    let model = self.models.at(at).clone()
+    let spec = summable(model, column, function)?
+    var args = sql.args()
+    let from = self.reach(model, wanted, args)?
+    let rows = read(self.db, "SELECT {function}({spec.name}) {from}", args)?
+    if String.from(function).eq("avg") { return Ok(sql.render(rows.value(0, 0))) }
+    return Ok(shown(spec.kind, rows.value(0, 0)))
+  }
+
+  /// The sum of a number column over the rows of the query, "" when none has a value. The query takes no limit.
+  fn sum(mut self, wanted: view Query, column: view String) -> Result<String, String> { return self.reduce(wanted, "sum", column) }
+
+  /// The mean of a number column, "" when no row has a value.
+  fn avg(mut self, wanted: view Query, column: view String) -> Result<String, String> { return self.reduce(wanted, "avg", column) }
+
+  /// The least value of a number, text or date column, "" when no row has one.
+  fn min(mut self, wanted: view Query, column: view String) -> Result<String, String> { return self.reduce(wanted, "min", column) }
+
+  /// The greatest value of a number, text or date column, "" when no row has one.
+  fn max(mut self, wanted: view Query, column: view String) -> Result<String, String> { return self.reduce(wanted, "max", column) }
+
+  /// The rows of the query counted by each value of `by`, ordered by it; NULL is "".
+  fn group_count(mut self, wanted: view Query, by: view String) -> Result<List<(String, Int)>, String> {
+    let at = require_model(self.models, wanted.model)?
+    let model = self.models.at(at).clone()
+    let key = named(model, by)?
+    var args = sql.args()
+    let from = self.reach(model, wanted, args)?
+    let rows = read(self.db, "SELECT {key.name}, count(*) {from} GROUP BY {key.name} ORDER BY {key.name}", args)?
+    var out = List<(String, Int)>.new()
+    for i in 0..rows.len() { out.push((shown(key.kind, rows.value(i, 0)), rows.get_int(i, 1))) }
+    return Ok(move out)
+  }
+
+  /// The sum of a number column for each value of `by`, ordered by it.
+  fn group_sum(mut self, wanted: view Query, by: view String, column: view String) -> Result<List<(String, String)>, String> {
+    let at = require_model(self.models, wanted.model)?
+    let model = self.models.at(at).clone()
+    let key = named(model, by)?
+    let spec = summable(model, column, "sum")?
+    var args = sql.args()
+    let from = self.reach(model, wanted, args)?
+    let rows = read(self.db, "SELECT {key.name}, sum({spec.name}) {from} GROUP BY {key.name} ORDER BY {key.name}", args)?
+    var out = List<(String, String)>.new()
+    for i in 0..rows.len() { out.push((shown(key.kind, rows.value(i, 0)), shown(spec.kind, rows.value(i, 1)))) }
+    return Ok(move out)
+  }
+
+  /// The rows of a query.
+  fn all(mut self, wanted: view Query) -> Result<List<Record>, String> {
+    let at = require_model(self.models, wanted.model)?
+    let model = self.models.at(at).clone()
+    var args = sql.args()
+    var later = List<Clause>.new()
+    let where = self.selection(model, wanted, args, later)?
     var order = String.new()
     if !wanted.order.is_empty() {
       for part in wanted.order.split(",") {
@@ -1032,6 +1448,37 @@ impl Store {
     }
     return Ok(move out)
   }
+}
+
+// "id is one of these rows", with the ids bound
+fn among(found: view List<Record>, args: mut sql.Args) -> String {
+  if found.len() == 0 { return String.from("id IS NULL") }
+  var marks = String.new()
+  for i in 0..found.len() {
+    if i > 0 { marks.push_str(", ") }
+    marks.push_str("?")
+    args.add(sql.int(found.at(i).id))
+  }
+  return "id IN ({marks})"
+}
+
+// the column called `name`, "id" included
+fn named(model: view Model, name: view String) -> Result<Column, String> {
+  if name.eq("id") { return Ok(integer(String.from("id"))) }
+  let k = require_column(model, name)?
+  return Ok(model.columns.at(k).clone())
+}
+
+fn summable(model: view Model, name: view String, function: Text) -> Result<Column, String> {
+  let spec = named(model, name)?
+  let ordered = String.from(function).eq("min") || String.from(function).eq("max")
+  match spec.kind {
+    Kind.Integer => {}
+    Kind.Float => {}
+    Kind.Boolean => { return Err("{name}: {function} does not take a boolean column") }
+    _ => { if !ordered { return Err("{name}: {function} needs a number column") } }
+  }
+  return Ok(move spec)
 }
 
 // The SQL condition of one clause, its values added to `args`; "" when the clause is left in `later`.

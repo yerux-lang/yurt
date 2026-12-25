@@ -5,6 +5,7 @@ import std.hash
 import std.http.server
 import accounts
 import auth
+import ratelimit
 import sqlorm as orm
 
 const NOBODY: Text = "pbkdf2-sha256$600000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000"
@@ -74,6 +75,16 @@ pub fn authenticate(data: view Locked<orm.Store>, granted: view accounts.Roles, 
       return None
     }
   }
+}
+
+/// `authenticate` with a limit on the tries for each name, so that a password cannot be guessed at speed. Err is
+/// the seconds to wait. Every try counts until one succeeds. The limit is per name and held in this process:
+/// somebody who knows a name can make its owner wait, so keep the window short.
+pub fn authenticate_limited(data: view Locked<orm.Store>, granted: view accounts.Roles, limits: view ratelimit.Limiter, username: view String, password: view String) -> Result<Option<auth.User>, Int> {
+  if !limits.allow(username) { return Err((limits.wait_ms(username) + 999) / 1000) }
+  let found = authenticate(data, granted, username, password)
+  if found.is_some() { limits.forget(username) }
+  return Ok(move found)
 }
 
 // changes when the password does, without revealing its hash

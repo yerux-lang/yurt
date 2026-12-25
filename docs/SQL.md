@@ -54,6 +54,18 @@ in such an index cannot be removed before the index is.
 Names are lower case letters, digits and single underscores; reserved words and the `yurt_` prefix for models
 are refused. `AlterColumn` converts the stored values row by row and fails whole when one does not fit.
 
+### Undoing and writing migrations
+
+`store.migrate_back(plan, target)` undoes the applied migrations after `target` (`""` for all), newest first, all
+or none. The inverse of each operation comes from the schema before it, so there is nothing to write by hand.
+What a migration dropped returns empty: the rows of a deleted model and the values of a removed column are lost,
+and a removed required column without a default cannot come back while the model has rows.
+
+`store.make_migration(plan, wanted, name)` compares the models of the plan with `wanted`, a list of
+`sqlorm.table(name, columns)`, and returns the source of a `migration_<name>()` function, or `None` when nothing
+changed. It does not guess renames (they come out as a removal and an addition) and it does not add indexes over
+several columns. Read the result before adding it to the plan.
+
 ## Rows and querysets
 
 `insert`, `update`, `get`, `delete`, `update_all` and `delete_all` take and give rows as text; the last two
@@ -61,6 +73,10 @@ change every row a query selects, all or none. A referenced row cannot be
 deleted. A query is built from `sqlorm.query(model)` with `filter`, `exclude`, `order_by` (`"-pages,title"`),
 `limit` and `offset`, and run by `all`, `first`, `count`, `update_all` or `delete_all`. Lookups are written `column__lookup`:
 `ne`, `lt`, `lte`, `gt`, `gte`, `icontains`, `istartswith`, `in` and `isnull`.
+
+`filter_any(pairs)` keeps the rows matching at least one (lookup, value) pair, on top of the other filters; with
+no pairs it selects nothing. `sum`, `avg`, `min`, `max`, `group_count` and `group_sum` are methods of the store
+that take a query without limit or offset.
 
 Values are always bound as parameters; only names that passed the schema checks become part of a statement.
 A needle of `icontains` or `istartswith` that contains `%` or `_` is compared in memory, over all the rows the
@@ -123,7 +139,11 @@ fn login(state: view Data, services: view yurt.Services, context: view yurt.Cont
 }
 ```
 
-There are no groups, password reset pages or login limit here.
+`authenticate_limited(data, granted, limits, name, password)` counts the tries for each name in a
+`ratelimit.limiter(tries, window_ms)` and returns `Err(seconds)` once they are used up; a success clears the count.
+The count is per name and per process, so somebody who knows a name can make its owner wait.
+
+There are no groups or password reset pages here.
 
 ## Forms
 
@@ -166,7 +186,7 @@ search, nested objects, schema or browsable pages.
 | Area | Covered | Pending |
 |---|---|---|
 | Models | text, integer, float, boolean, date, foreign key; required, unique, index, composite index, maximum length, default, choices | times, decimal, files, many-to-many, one-to-one, custom validators |
-| Migrations | ordered and atomic; create, delete, rename model; add, remove, rename, alter column; history check | `makemigrations`, data migrations, backwards migrations, dependencies between apps |
-| Querysets | filter, exclude, order, limit, offset, first, count, bulk update and delete; nine lookups besides equality | queries across relations, `OR` groups, aggregates, annotations, lazy chaining of related objects |
+| Migrations | ordered and atomic; create, delete, rename model; add, remove, rename, alter column; history check; backwards; drafting from the wanted models | a `makemigrations` command, rename detection, data migrations, dependencies between apps |
+| Querysets | filter, exclude, order, limit, offset, first, count, bulk update and delete; nine lookups besides equality; `OR` groups; `sum`, `avg`, `min`, `max`, counts and sums by group | queries across relations, nested boolean expressions, annotations, lazy chaining of related objects |
 | Transactions | commit, rollback, `atomic` | nested transactions and savepoints |
 | Admin | list, pages, add, change, delete, per-model permissions, CSRF | search, sorting, filters, actions, typed widgets, history, import and export |

@@ -4,6 +4,9 @@
 
 Tested with Yerux 3.4.0, which is now required.
 
+- `sqlorm`: `Store.migrate_back` (backwards migrations), `Store.make_migration` with `sqlorm.table` (drafts the next
+  migration), `Query.filter_any` (`OR`), `Store.sum`, `avg`, `min`, `max`, `group_count` and `group_sum`.
+- `sqlaccounts.authenticate_limited`: a limit on the tries for each name.
 - `sqlorm` (experimental): models over `std.sql`, versioned migrations, querysets and transactions; `sqladmin`
   (experimental): a minimal admin for them. See `docs/SQL.md`.
 - Routing: registering a path again (`router.on("GET", ..)` then `router.on("POST", ..)`) adds the method instead
