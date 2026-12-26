@@ -2,9 +2,43 @@
 
 `sqlorm` keeps models in a `std.sql` database file, and `sqladmin` is a small admin for them. Both are
 **experimental**, like the optional `sqlaccounts`, `sqlforms` and `sqlrest` below: they are not covered by the [stability promise](STABILITY.md) and need Yerux 3.5.0 or newer
-on Linux x86-64. They are separate from `db`, the in-memory store the rest of Yurt uses: `accounts`, the
-generated admin, `forms` and `rest` work with `db` and are unchanged. The file format is that of
-`std.sql`; it is not SQLite.
+on Linux x86-64. The file format is that of `std.sql`; it is not SQLite.
+
+## One database for `yurt.db` and `sqlorm`
+
+`db.open_sql(path)` gives the same `db.Database` as `db.open`, kept in the tables of a `sqlorm` store. `accounts`,
+`forms`, `rest` and the generated admin use it with no other change:
+
+<!-- tests/sql_backend.yx -->
+```yerux
+fn users_on_sql(file: view String) -> Result<Int, String> {
+  let database = db.open_sql(file)?
+  var plan = List<db.Migration>.new()
+  plan.push(accounts.migration())
+  let _ = database.migrate(plan)?
+  if database.count("users") == 0 {
+    match accounts.create_user(database, "ann", "ann's password", "") {
+      Ok(_) => {}
+      Err(_) => { return Err("refused") }
+    }
+  }
+  assert(accounts.authenticate(database, accounts.roles(), "ann", "ann's password").is_some())
+  return Ok(database.count("users"))
+}
+```
+
+- Each model is a table. A table or column named like a word of SQL gets `q_` in front.
+- Each commit is one SQL transaction with bound values. Checks (required, unique, references, cascades) are those
+  of `db`; the tables carry no such constraints. A migration, `flush` or `load_dump` rewrites every table.
+- Rows are also held in memory and read from there. `database.sql_query(orm.query("book"))` asks the tables
+  directly, for what `db` cannot express; it only reads. Do not write the file with `orm.open` behind the back of
+  a running `db`: it would not see the change.
+- One process opens the file. There is no `open_shared` form, so management commands cannot run beside the server.
+- To move a database kept by `db.open`: `open_sql` a new file, `migrate` it with the same plan, then
+  `target.load_dump(source.dump())`.
+- `db.open`, `db.open_shared` and `db.memory` work as before.
+
+`sqlaccounts`, `sqlforms`, `sqlrest` and `sqladmin`, below, are for models declared with `sqlorm` itself.
 
 ## Migrations
 

@@ -925,6 +925,87 @@ fn draft(models: view List<Model>, wanted: view List<Table>, name: view String) 
   return Ok(Some("fn migration_{name}() -> orm.Migration {{\n  var ops = List<orm.Op>.new()\n{source}  return orm.migration({literal(name)}, move ops)\n}}\n"))
 }
 
+// ---- storage for yurt.db ----
+//
+// `db.open_sql` keeps the models of `yurt.db` in the tables of a store. These functions are its side of that: they
+// write rows with the ids `db` gives them, and leave every rule (required, unique, references) to `db`. The caller
+// holds a transaction around the writes.
+
+/// A small text value kept beside the tables.
+pub fn note(store: mut Store, key: view String) -> Result<Option<String>, String> {
+  let _ = command(store.db, "CREATE TABLE IF NOT EXISTS yurtdb_notes (id INTEGER PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL)")?
+  var args = sql.args()
+  args.add(sql.text(key))
+  let rows = read(store.db, "SELECT data FROM yurtdb_notes WHERE name = ?", args)?
+  if rows.len() == 0 { return Ok(None) }
+  return Ok(Some(rows.get_text(0, 0)))
+}
+
+pub fn keep_note(store: mut Store, key: view String, value: view String) -> Result<Int, String> {
+  let _ = note(store, key)?
+  var args = sql.args()
+  args.add(sql.text(value))
+  args.add(sql.text(key))
+  if run(store.db, "UPDATE yurtdb_notes SET data = ? WHERE name = ?", args)? > 0 { return Ok(1) }
+  var fresh = sql.args()
+  fresh.add(sql.text(key))
+  fresh.add(sql.text(value))
+  return run(store.db, "INSERT INTO yurtdb_notes (name, data) VALUES (?, ?)", fresh)
+}
+
+/// The store knows `tables` as its models; the file is not touched.
+pub fn learn(store: mut Store, tables: view List<Table>) -> Result<Int, String> {
+  var models = List<Model>.new()
+  for i in 0..tables.len() {
+    let op = Op.CreateModel(tables.at(i).name.clone(), tables.at(i).columns.clone())
+    let _ = apply(store.db, models, op, true)?
+  }
+  store.models = move models
+  return Ok(store.models.len())
+}
+
+/// Drop the tables of every model the store knows, and the notes, and create `tables` empty.
+pub fn rebuild(store: mut Store, tables: view List<Table>) -> Result<Int, String> {
+  for i in 0..store.models.len() {
+    let name = store.models.at(i).name.clone()
+    let _ = command(store.db, "DROP TABLE {name}")?
+  }
+  let _ = command(store.db, "DROP TABLE IF EXISTS yurtdb_notes")?
+  var models = List<Model>.new()
+  for i in 0..tables.len() {
+    let op = Op.CreateModel(tables.at(i).name.clone(), tables.at(i).columns.clone())
+    let _ = apply(store.db, models, op, false)?
+  }
+  store.models = move models
+  return Ok(store.models.len())
+}
+
+/// Write row `id` of `model`, new or not; `values` are those of its columns, in order.
+pub fn put_row(store: mut Store, model: view String, id: Int, values: view List<String>) -> Result<Int, String> {
+  let at = require_model(store.models, model)?
+  let found = store.models.at(at).clone()
+  if values.len() != found.columns.len() { return Err("{model}: a row of the wrong size") }
+  var args = sql.args()
+  args.add(sql.int(id))
+  var names = String.from("id")
+  var marks = String.from("?")
+  for i in 0..found.columns.len() {
+    names.push_str(", {found.columns.at(i).name}")
+    marks.push_str(", ?")
+    args.add(convert(found.columns.at(i), values.at(i))?)
+  }
+  let _ = remove_row(store, model, id)?
+  return run(store.db, "INSERT INTO {found.name} ({names}) VALUES ({marks})", args)
+}
+
+pub fn remove_row(store: mut Store, model: view String, id: Int) -> Result<Int, String> {
+  let at = require_model(store.models, model)?
+  let name = store.models.at(at).name.clone()
+  var args = sql.args()
+  args.add(sql.int(id))
+  return run(store.db, "DELETE FROM {name} WHERE id = ?", args)
+}
+
 // ---- the store ----
 
 /// One open database. It is used by one thread at a time: to share it between requests, keep it in a `Locked`

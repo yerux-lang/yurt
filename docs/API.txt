@@ -126,6 +126,7 @@ db: Database.fn query(view self, model: view String) -> Query
 db: Database.fn related(view self, owner: view String, name: view String, id: Int) -> List<Row>
 db: Database.fn relations(view self) -> List<(String, String, String)>
 db: Database.fn set_related(view self, owner: view String, name: view String, id: Int, targets: view List<Int>) -> Result<Bool, String>
+db: Database.fn sql_query(view self, wanted: view orm.Query) -> Result<List<orm.Record>, String>
 db: Database.fn sync_commits(view self, on: Bool)
 db: Database.fn unlink(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String>
 db: Database.fn update(view self, model: view String, id: Int, pairs: view List < (String, String) >) -> Result<Int, validation.Errors>
@@ -199,6 +200,7 @@ db: fn migration(name: view String, ops: List<Op>) -> Migration
 db: fn one_to_one(name: view String, target: view String) -> Field
 db: fn open(path: view String) -> Result<Database, String>
 db: fn open_shared(path: view String) -> Result<Database, String>
+db: fn open_sql(file: view String) -> Result<Database, String>
 db: fn password(name: view String) -> Field
 db: fn reference(name: view String, target: view String) -> Field
 db: fn test_database() -> Database
@@ -476,11 +478,17 @@ sqlorm: fn boolean(name: view String) -> Column
 sqlorm: fn date(name: view String) -> Column
 sqlorm: fn float(name: view String) -> Column
 sqlorm: fn integer(name: view String) -> Column
+sqlorm: fn keep_note(store: mut Store, key: view String, value: view String) -> Result<Int, String>
+sqlorm: fn learn(store: mut Store, tables: view List<Table>) -> Result<Int, String>
 sqlorm: fn long_text(name: view String) -> Column
 sqlorm: fn migration(name: view String, ops: List<Op>) -> Migration
+sqlorm: fn note(store: mut Store, key: view String) -> Result<Option<String>, String>
 sqlorm: fn open(path: view String) -> Result<Store, String>
+sqlorm: fn put_row(store: mut Store, model: view String, id: Int, values: view List<String>) -> Result<Int, String>
 sqlorm: fn query(model: view String) -> Query
+sqlorm: fn rebuild(store: mut Store, tables: view List<Table>) -> Result<Int, String>
 sqlorm: fn reference(name: view String, target: view String) -> Column
+sqlorm: fn remove_row(store: mut Store, model: view String, id: Int) -> Result<Int, String>
 sqlorm: fn table(name: view String, columns: List<Column>) -> Table
 sqlorm: fn text(name: view String) -> Column
 sqlorm: fn valid_name(name: view String) -> Bool

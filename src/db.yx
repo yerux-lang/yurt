@@ -9,6 +9,8 @@ import std.base64
 import std.sort
 import filelock
 import wal
+import std.hash
+import sqlorm as orm
 
 pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password }
 
@@ -276,6 +278,8 @@ struct Core {
   seen_epoch: Atomic<Int>,
   /// bytes of the log that are in `state`
   seen_wal: Atomic<Int>,
+  /// of a database opened with `open_sql`: the store that holds it, instead of a snapshot and a log
+  mirror: Option<Shared<Locked<orm.Store>>>,
 }
 
 /// A handle to the database; `handle()` gives another one to the same data.
@@ -328,6 +332,7 @@ fn core_locked(state: State, path: view String, rounds: Int, owner: Option<filel
       gate: move gate,
       seen_epoch: Atomic<Int>.new(-1),
       seen_wal: Atomic<Int>.new(0),
+      mirror: None,
     })
   }
 }
@@ -351,6 +356,7 @@ fn draft_of(state: State, rounds: Int) -> Database {
       gate: None,
       seen_epoch: Atomic<Int>.new(-1),
       seen_wal: Atomic<Int>.new(0),
+      mirror: None,
     })
   }
 }
@@ -398,6 +404,189 @@ pub fn open_shared(path: view String) -> Result<Database, String> {
   // loads, and converts or repairs what needs it, under the lock
   let _ = database.compact_if_old()?
   return Ok(move database)
+}
+
+/// The database kept in the std.sql file at `file` (experimental, like `std.sql`): the same `Database`, so
+/// accounts, forms, REST and the generated admin work on it unchanged. Each model is a table of `yurt.sqlorm`,
+/// and each commit is one SQL transaction with bound values. The rows are also held in memory, which is where
+/// reads and checks happen. One process holds the file: there is no `open_shared` form. To move a database kept
+/// by `open`, call `migrate` and then `load_dump` with its `dump`.
+pub fn open_sql(file: view String) -> Result<Database, String> {
+  if file.is_empty() { return Err("the database needs a path") }
+  var store = orm.open(file)?
+  var state = empty_state()
+  match orm.note(store, "schema")? {
+    Some(found) => {
+      state = decode(found)?
+      let tables = tables_of(state)?
+      let _ = orm.learn(store, tables)?
+      for m in 0..state.models.len() {
+        let table = sql_name(state.models.at(m).name)
+        let fields = state.models.at(m).fields.clone()
+        let records = store.all(orm.query(table))?
+        for r in 0..records.len() {
+          var values = List<String>.new()
+          for f in 0..fields.len() {
+            let column = sql_name(fields.at(f).name)
+            values.push(records.at(r).text(column))
+          }
+          let id = records.at(r).id
+          state.models[m].rows.push(Stored { id: id, values: move values })
+          if state.models.at(m).next_id <= id { state.models[m].next_id = id + 1 }
+        }
+        let next = next_note(store, table)?
+        if state.models.at(m).next_id < next { state.models[m].next_id = next }
+      }
+      reindex(state)
+    }
+    None => {}
+  }
+  let database = core_locked(move state, "", 600000, None, None)
+  return Ok(Database { core: with_mirror(database, Shared.new(Locked.new(move store))) })
+}
+
+// ---- the std.sql side ----
+
+// the core of a database just made, with its store
+fn with_mirror(database: view Database, mirror: Shared<Locked<orm.Store>>) -> Shared<Core> {
+  let state = database.core.get().state.with(|state| state.clone())
+  return Shared.new(Core {
+    state: Locked.new(move state),
+    writing: Atomic<Bool>.new(false),
+    path: String.new(),
+    rounds: database.core.get().rounds,
+    hooks: Locked.new(List<Hook>.new()),
+    logged: Atomic<Int>.new(0),
+    compact_after: Atomic<Int>.new(1000),
+    torn: Atomic<Bool>.new(false),
+    durable: Atomic<Bool>.new(true),
+    recording: false,
+    journal: Locked.new(List<String>.new()),
+    owner: None,
+    gate: None,
+    seen_epoch: Atomic<Int>.new(-1),
+    seen_wal: Atomic<Int>.new(0),
+    mirror: Some(move mirror),
+  })
+}
+
+// a name of `db` as a table or column of `sqlorm`, which refuses words of SQL and very long names
+fn sql_name(name: view String) -> String {
+  if orm.valid_name(name) && !name.starts_with("yurt") { return name.clone() }
+  let prefixed = "q_{name}"
+  if orm.valid_name(prefixed) { return move prefixed }
+  return "q_{hash.sha256(name).slice(0, 32)}"
+}
+
+fn table_of(model: view Model) -> Result<orm.Table, String> {
+  var columns = List<orm.Column>.new()
+  var taken = List<String>.new()
+  for i in 0..model.fields.len() {
+    let spec = model.fields.at(i)
+    let name = sql_name(spec.name)
+    if taken.contains(name) { return Err("{model.name}: two fields would be the column {name}") }
+    taken.push(name.clone())
+    var column = orm.text(name)
+    match spec.kind {
+      Kind.Integer => { column = orm.integer(name) }
+      Kind.Reference => { column = orm.integer(name) }
+      Kind.Boolean => { column = orm.boolean(name) }
+      _ => {}
+    }
+    // `db` checks the values; SQL only keeps them
+    column = column.optional().limit(16777216).with_default("")
+    match spec.kind {
+      Kind.Password => { column = column.secret() }
+      _ => {}
+    }
+    // an indexed value has a size limit in std.sql, so only short ones are indexed
+    let keyed = spec.index || spec.ordered || spec.unique
+    match spec.kind {
+      Kind.Reference => { column = column.indexed() }
+      _ => { if keyed && spec.max_length <= 120 { column = column.indexed() } }
+    }
+    columns.push(move column)
+  }
+  let table = sql_name(model.name)
+  return Ok(orm.table(table, move columns))
+}
+
+fn tables_of(state: view State) -> Result<List<orm.Table>, String> {
+  var out = List<orm.Table>.new()
+  for i in 0..state.models.len() { out.push(table_of(state.models.at(i))?) }
+  return Ok(move out)
+}
+
+fn next_note(store: mut orm.Store, table: view String) -> Result<Int, String> {
+  var number = 0
+  match orm.note(store, "next:{table}")? {
+    Some(found) => { if !found.parse_int(number) { return Err("damaged database file: a bad row counter") } }
+    None => {}
+  }
+  return Ok(number)
+}
+
+// every table and row of `state`, replacing what the store holds
+fn write_all(store: mut orm.Store, state: view State) -> Result<Int, String> {
+  let tables = tables_of(state)?
+  let _ = orm.rebuild(store, tables)?
+  var schema = state.clone()
+  for m in 0..schema.models.len() { schema.models[m].rows.clear() }
+  let _ = orm.keep_note(store, "schema", encode(schema))?
+  for m in 0..state.models.len() {
+    let model = state.models.at(m)
+    let table = sql_name(model.name)
+    for r in 0..model.rows.len() {
+      let _ = orm.put_row(store, table, model.rows.at(r).id, model.rows.at(r).values)?
+    }
+  }
+  return Ok(1)
+}
+
+// the changes of one commit, as `append` writes them to a log
+fn write_changes(store: mut orm.Store, lines: view List<String>) -> Result<Int, String> {
+  for i in 0..lines.len() {
+    let entry = match json.parse("{{{lines.at(i)}}}") {
+      Ok(value) => { move value }
+      Err(_) => { return Err("a change could not be read back") }
+    }
+    let table = sql_name(string_of(entry, "m")?)
+    match json.get_int(entry, "del") {
+      Some(id) => { let _ = orm.remove_row(store, table, id)? }
+      None => {
+        let id = int_of(entry, "id")?
+        let values = string_items(entry, "v")?
+        let _ = orm.put_row(store, table, id, values)?
+        if next_note(store, table)? <= id { let _ = orm.keep_note(store, "next:{table}", "{id + 1}")? }
+      }
+    }
+  }
+  return Ok(lines.len())
+}
+
+// Run one of the two writers above in a transaction: `whole` replaces everything by `state`.
+fn mirrored(mirror: view Shared<Locked<orm.Store>>, whole: Bool, state: view State, lines: view List<String>) -> Result<Bool, String> {
+  return mirror.get().with(|store| transaction(store, whole, state, lines))
+}
+
+fn transaction(store: mut orm.Store, whole: Bool, state: view State, lines: view List<String>) -> Result<Bool, String> {
+  let _ = store.begin()?
+  let done = if whole { write_all(store, state) } else { write_changes(store, lines) }
+  match move done {
+    Ok(_) => {
+      let _ = store.commit()?
+      return Ok(true)
+    }
+    Err(problem) => {
+      let _ = store.rollback()?
+      // the rollback undid the tables: the store must know them again
+      if whole {
+        let none = List<orm.Table>.new()
+        let _ = orm.learn(store, none)?
+      }
+      return Err(move problem)
+    }
+  }
 }
 
 struct Loaded { state: State, replayed: Int, good: Int, torn: Bool, stale: Bool, old: Bool }
@@ -1198,6 +1387,20 @@ fn publish(core: view Shared<Core>, next: mut State) -> Result<Bool, String> {
     }
     None => {}
   }
+  match core.get().mirror {
+    Some(mirror) => {
+      let none = List<String>.new()
+      match mirrored(mirror, true, next, none) {
+        Ok(_) => {}
+        Err(problem) => {
+          let before = core.get().state.with(|state| tables_of(state))?
+          let _ = mirror.get().with(|store| orm.learn(store, before))?
+          return Err(move problem)
+        }
+      }
+    }
+    None => {}
+  }
   let _ = store(core.get().path, next)?
   if !core.get().path.is_empty() {
     // if a crash keeps them, their generation says they are old
@@ -1216,6 +1419,8 @@ fn publish(core: view Shared<Core>, next: mut State) -> Result<Bool, String> {
 }
 
 fn rewrite(core: view Shared<Core>) -> Result<Bool, String> {
+  // a store has no log to fold
+  if core.get().mirror.is_some() { return Ok(true) }
   var next = snapshot(core)
   return publish(core, next)
 }
@@ -1282,6 +1487,13 @@ fn append(core: view Shared<Core>, lines: view List<String>) -> Result<Bool, Str
       return 0
     })
     return Ok(true)
+  }
+  match core.get().mirror {
+    Some(mirror) => {
+      let unused = empty_state()
+      return mirrored(mirror, false, unused, lines)
+    }
+    None => {}
   }
   if core.get().path.is_empty() { return Ok(true) }
   if core.get().torn.load() { let _ = rewrite(core)? }
@@ -1362,6 +1574,16 @@ fn single(field_name: view String, message: view String) -> validation.Errors {
 
 impl Database {
   fn handle(view self) -> Database { return Database { core: self.core.clone() } }
+
+  /// The rows of a `sqlorm` query over the tables of a database opened with `open_sql`: what `sqlorm` can ask and
+  /// this API cannot (aggregates aside, ranges, `OR` groups). Read only. Table and column names are those of the
+  /// models, but `q_` goes before a name that is a word of SQL.
+  fn sql_query(view self, wanted: view orm.Query) -> Result<List<orm.Record>, String> {
+    match self.core.get().mirror {
+      Some(mirror) => { return mirror.get().with(|store| store.all(wanted)) }
+      None => { return Err("sql_query needs a database opened with db.open_sql") }
+    }
+  }
 
   /// Apply the migrations that have not been applied, all or none. Returns how many ran.
   fn migrate(view self, plan: view List<Migration>) -> Result<Int, String> {

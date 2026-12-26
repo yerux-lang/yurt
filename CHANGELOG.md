@@ -4,6 +4,8 @@
 
 Tested with Yerux 3.4.0, which is now required.
 
+- `db.open_sql` (experimental): the database of `accounts`, `forms`, `rest` and the admin kept in `std.sql`
+  tables, with `Database.sql_query` for `sqlorm` queries over them.
 - `sqlorm`: `Store.migrate_back` (backwards migrations), `Store.make_migration` with `sqlorm.table` (drafts the next
   migration), `Query.filter_any` (`OR`), `Store.sum`, `avg`, `min`, `max`, `group_count` and `group_sum`.
 - `sqlaccounts.authenticate_limited`: a limit on the tries for each name.

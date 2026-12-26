@@ -102,6 +102,9 @@ over the old one. `database.sync_commits(false)` trades the latest commits after
 The data lives in memory and each snapshot writes all of it: this suits small and medium applications. Files
 written by Yurt 0.6 are converted when opened.
 
+`db.open_sql("app.sqlorm")` keeps the same database in `std.sql` tables instead (experimental, one process):
+`accounts`, `forms`, `rest` and the admin work unchanged. See [one database](docs/SQL.md#one-database-for-yurtdb-and-sqlorm).
+
 `db.open` takes the database for one process (it keeps an empty `<path>.owner` beside it to lock), and a
 second open is refused. When several processes need it (a
 web server and a worker, or management commands while the site runs), open it with `db.open_shared(path)` in

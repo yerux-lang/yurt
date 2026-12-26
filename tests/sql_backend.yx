@@ -1,0 +1,162 @@
+// `db.open_sql`: the same database API, kept in std.sql tables through sqlorm.
+import yurt
+import accounts
+import db
+import sqlorm as orm
+import std.fs
+import std.io
+
+fn author(name: view String, order: view String, active: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push(("name", name.clone()))
+  out.push(("order", order.clone()))
+  out.push(("active", active.clone()))
+  return move out
+}
+
+fn book(title: view String, writer: view String, body: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push(("title", title.clone()))
+  out.push(("author_id", writer.clone()))
+  out.push(("body", body.clone()))
+  return move out
+}
+
+fn add(database: view db.Database, model: view String, pairs: view List<(String, String)>) -> Result<Int, String> {
+  match database.insert(model, pairs) {
+    Ok(id) => { return Ok(id) }
+    Err(_) => { return Err("insert into {model} refused") }
+  }
+}
+
+fn first_run(file: view String) -> Result<Int, String> {
+  let database = db.open_sql(file)?
+  let _ = database.migrate(initial())?
+  let ann = add(database, "author", author("Ann", "7", "true"))?
+  let bo = add(database, "author", author("Bo", "", "false"))?
+  assert(ann == 1 && bo == 2)
+  assert(database.insert("author", author("Ann", "1", "")).is_err())
+  let _ = add(database, "book", book("First", "1", "it's \"quoted\"; DROP TABLE author"))?
+  let _ = add(database, "book", book("Second", "2", ""))?
+  assert(database.update("author", bo, author("Bob", "3", "true")).is_ok())
+  assert(database.delete("author", ann)?)
+  // the cascade reached the book
+  assert(database.count("book") == 1)
+  let failed = database.atomic(|copy| {
+    let _ = add(copy, "author", author("Cy", "", ""))?
+    return Result<Bool, String>.Err("no")
+  })
+  assert(failed.is_err())
+  assert(database.atomic(|copy| {
+    let id = add(copy, "author", author("Di", "", ""))?
+    let _ = add(copy, "book", book("Third", "{id}", ""))?
+    return Result<Bool, String>.Ok(true)
+  })?)
+  var done = 0
+  match database.first("author", "name", "Di") {
+    Some(found) => { done = found.id }
+    None => { assert(false) }
+  }
+  let found = database.sql_query(orm.query("author").order_by("name"))?
+  assert(found.len() == 2)
+  let name = found.at(0).text("name")
+  assert(name == "Bob")
+  let order = found.at(0).text("q_order")
+  assert(order == "3")
+  assert(database.delete("author", done)?)
+  return Ok(0)
+}
+
+fn reopened(file: view String) -> Result<Int, String> {
+  // reopened: the same rows, the same migrations, and no id is given twice
+  let database = db.open_sql(file)?
+  assert(database.count("author") == 1)
+  assert(database.count("book") == 1)
+  assert(database.get("author", 2).is_some())
+  assert(database.migrate(initial())? == 0)
+  let next = add(database, "author", author("Eve", "", ""))?
+  assert(next > 3)
+  assert(database.count("author") == 2)
+  return Ok(0)
+}
+
+fn moving(file: view String) -> Result<Int, String> {
+  // moving a database kept in a file
+  let old = db.memory()
+  let _ = old.migrate(initial())?
+  let _ = add(old, "author", author("Old", "1", ""))?
+  let dump = old.dump()
+  let other = "{file}.moved"
+  let _ = fs.remove_file(other)
+  let target = db.open_sql(other)?
+  let _ = target.migrate(initial())?
+  let _ = target.load_dump(dump)?
+  assert(target.count("author") == 1)
+  assert(target.sql_query(orm.query("author"))?.len() == 1)
+  let _ = fs.remove_file(other)
+  return Ok(0)
+}
+
+test "the database API works over std.sql and comes back after reopening" {
+  let file = "/tmp/yurt_sql_backend_{io.process_id()}.db"
+  let _ = fs.remove_file(file)
+  match first_run(file) {
+    Ok(_) => {}
+    Err(problem) => { panic(problem) }
+  }
+  match reopened(file) {
+    Ok(_) => {}
+    Err(problem) => { panic(problem) }
+  }
+  match moving(file) {
+    Ok(_) => {}
+    Err(problem) => { panic(problem) }
+  }
+  assert(db.memory().sql_query(orm.query("author")).is_err())
+  let _ = fs.remove_file(file)
+}
+
+fn users_on_sql(file: view String) -> Result<Int, String> {
+  let database = db.open_sql(file)?
+  var plan = List<db.Migration>.new()
+  plan.push(accounts.migration())
+  let _ = database.migrate(plan)?
+  if database.count("users") == 0 {
+    match accounts.create_user(database, "ann", "ann's password", "") {
+      Ok(_) => {}
+      Err(_) => { return Err("refused") }
+    }
+  }
+  assert(accounts.authenticate(database, accounts.roles(), "ann", "ann's password").is_some())
+  return Ok(database.count("users"))
+}
+
+test "accounts keep their users in std.sql across a reopening" {
+  let file = "/tmp/yurt_sql_users_{io.process_id()}.db"
+  let _ = fs.remove_file(file)
+  for round in 0..2 {
+    match users_on_sql(file) {
+      Ok(count) => { assert(count == 1) }
+      Err(problem) => { panic(problem) }
+    }
+  }
+  let _ = fs.remove_file(file)
+}
+
+fn initial() -> List<db.Migration> {
+  var authors = List<db.Field>.new()
+  authors.push(db.text("name").distinct().limit(40).ordered_index())
+  // `order` is a word of SQL
+  authors.push(db.integer("order").optional())
+  authors.push(db.boolean("active").optional())
+  var books = List<db.Field>.new()
+  books.push(db.text("title").limit(80))
+  books.push(db.reference("author_id", "author").cascade())
+  books.push(db.long_text("body").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("author"), move authors))
+  ops.push(db.Op.CreateModel(String.from("book"), move books))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001_initial", move ops))
+  return move out
+}
