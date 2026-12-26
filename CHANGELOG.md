@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
-Tested with Yerux 3.4.0, which is now required.
+A wider ORM (cascades, one-to-one, annotations, bulk writes), template filters and tags, and models on `std.sql`.
+Needs Yerux 3.5.0 or newer.
 
 - `db.open_sql` (experimental): the database of `accounts`, `forms`, `rest` and the admin kept in `std.sql`
   tables, with `Database.sql_query` for `sqlorm` queries over them.
@@ -13,8 +14,7 @@ Tested with Yerux 3.4.0, which is now required.
   (experimental): a minimal admin for them. See `docs/SQL.md`.
 - Routing: registering a path again (`router.on("GET", ..)` then `router.on("POST", ..)`) adds the method instead
   of answering 405; registering the same method twice for a path is now an error.
-- `sqlorm`: `date`, `choices` and `secret` columns, `AddIndex` and `RemoveIndex`, `Store.update_all`. The new
-  `Kind.Date`, `Op.AddIndex` and `Op.RemoveIndex` need an arm in a `match` over those enums.
+- `sqlorm`: `date`, `choices` and `secret` columns, `AddIndex` and `RemoveIndex`, `Store.update_all`.
 - `sqlaccounts`, `sqlforms` and `sqlrest` (experimental): accounts, model forms and a JSON API over `sqlorm`.
 - Templates: filters in `{{ }}`, `{% if %}` and `{% for %}` (`upper`, `lower`, `title`, `capitalize`, `trim`,
   `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`). Output is
@@ -29,6 +29,19 @@ Tested with Yerux 3.4.0, which is now required.
 - Cache: `decr`, `has_key`, `touch`, `get_many`, `set_many`, `delete_many`.
 - Validators: `MultipleOf`, `Uuid`, `Ipv4`, `Decimal`, `Without`, `Printable`.
 - Test client: `set_header`.
+- Documentation website built from `docs/`.
+
+### Check when updating
+
+- Migrations refuse changes that would leave stored rows invalid.
+- Registering the same method twice for a path is now an error.
+- `db.Op` and `validators.Rule` have new variants: a `match` over them needs a `_` arm.
+
+### Experimental and limits
+
+- Experimental, and outside the stability promise: `sqlorm`, `sqladmin`, `sqlaccounts`, `sqlforms`, `sqlrest`; `db.open_sql` is experimental too. All rest on `std.sql`: Linux, one process, a file of its own format.
+- With `db.open_sql` the rows are still held in memory, a migration rewrites every table, and management commands cannot run beside the server.
+- No database server (PostgreSQL, MySQL). No TLS: put a proxy in front. SMTP has no TLS or authentication.
 
 ## 1.0.0
 

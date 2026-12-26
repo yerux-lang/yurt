@@ -4,13 +4,15 @@
 
 A small Django-style web toolkit over `std.http.server`: models with versioned migrations, a generated admin, accounts with roles, validated forms, named routes, template inheritance, signed sessions, middleware and an in-process test client.
 
+Current version: **1.1.0** ([changes](CHANGELOG.md)).
+
 ## Install and take the tour
 
 Install Yerux 3.5.0 or newer. Add the pinned release to your manifest and run `yerux lock`.
 
 ```toml
 [dependencies]
-yurt = { git = "https://github.com/yerux-lang/yurt.git", tag = "v1.0.0" }
+yurt = { git = "https://github.com/yerux-lang/yurt.git", tag = "v1.1.0" }
 ```
 
 New here? Follow the [polls tutorial](docs/polls/README.md), in seven parts, or start a project:
