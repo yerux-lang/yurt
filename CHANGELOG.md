@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.1.1
+
+Data-integrity fix: `db.Op.Transform` now validates the values it writes. Upgrade if you use data migrations.
+
 - Fixed: `db.Op.Transform` stored whatever the function returned, so a migration could leave text in a number
   field, an empty required field or a repeated unique value. Each value it writes is now checked as `AlterField`
   checks the stored ones (passwords excepted), and the migration fails as a whole.
