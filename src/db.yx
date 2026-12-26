@@ -297,7 +297,8 @@ pub enum Op {
   RemoveField(String, String),
   RenameField(String, String, String),
   AlterField(String, Field),
-  /// Rewrite every row of a model: return the (field, value) pairs to change.
+  /// Rewrite every row of a model: return the (field, value) pairs to change. A value its field does not take
+  /// (checked as `AlterField` does, passwords excepted) fails the migration.
   Transform(String, shared fn(view Row) -> List < (String, String) >),
 }
 
@@ -998,25 +999,27 @@ fn referenced_by(state: view State, name: view String) -> String {
 // whether the rows already stored satisfy a field that is being changed, so that a migration cannot leave
 // values that forms and checks would refuse
 fn check_stored(state: view State, at: Int, column: Int, spec: view Field) -> Result<Bool, String> {
+  for r in 0..state.models.at(at).rows.len() { let _ = check_value_of(state, at, r, column, spec)? }
+  return Ok(true)
+}
+
+// the same for the value of one row; passwords are stored hashed and are not checked again
+fn check_value_of(state: view State, at: Int, r: Int, column: Int, spec: view Field) -> Result<Bool, String> {
   let model = state.models.at(at)
   match spec.kind {
     Kind.Password => { return Ok(true) }
     Kind.Boolean => {
-      for r in 0..model.rows.len() {
-        let value = model.rows.at(r).values.at(column)
-        if !value.eq("true") && !value.eq("false") { return Err("{model.name}.{spec.name}: row {model.rows.at(r).id} is not true or false") }
-      }
+      let value = model.rows.at(r).values.at(column)
+      if !value.eq("true") && !value.eq("false") { return Err("{model.name}.{spec.name}: row {model.rows.at(r).id} is not true or false") }
       return Ok(true)
     }
     _ => {}
   }
-  for r in 0..model.rows.len() {
-    let value = model.rows.at(r).values.at(column).clone()
-    var errors = validation.new()
-    let kept = clean(state, model, spec, value, model.rows.at(r).id, value, List<(String, String)>.new(), 1, errors)
-    if !validation.is_empty(errors) { return Err("{model.name}.{spec.name}: row {model.rows.at(r).id}: {validation.display(errors)}") }
-    if !kept.eq(value) { return Err("{model.name}.{spec.name}: row {model.rows.at(r).id} is not in the form the field stores") }
-  }
+  let value = model.rows.at(r).values.at(column).clone()
+  var errors = validation.new()
+  let kept = clean(state, model, spec, value, model.rows.at(r).id, value, List<(String, String)>.new(), 1, errors)
+  if !validation.is_empty(errors) { return Err("{model.name}.{spec.name}: row {model.rows.at(r).id}: {validation.display(errors)}") }
+  if !kept.eq(value) { return Err("{model.name}.{spec.name}: row {model.rows.at(r).id} is not in the form the field stores") }
   return Ok(true)
 }
 
@@ -1125,6 +1128,8 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
     Op.Transform(name, change) => {
       let at = model_index(state, name)
       if at < 0 { return Err("unknown model '{name}'") }
+      var rows = List<Int>.new()
+      var columns = List<Int>.new()
       for r in 0..state.models.at(at).rows.len() {
         let row = make_row(state.models.at(at), state.models.at(at).rows.at(r))
         let updates = change(row)
@@ -1132,7 +1137,15 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
           let column = field_index(state.models.at(at).fields, updates.at(u).0)
           if column < 0 { return Err("transform of '{name}' sets an unknown field '{updates.at(u).0}'") }
           state.models[at].rows[r].values[column] = updates.at(u).1.clone()
+          rows.push(r)
+          columns.push(column)
         }
+      }
+      // what was written has to be what the field takes, once every row has its new value
+      reindex(state)
+      for i in 0..rows.len() {
+        let spec = state.models.at(at).fields.at(columns.at(i)).clone()
+        let _ = check_value_of(state, at, rows.at(i), columns.at(i), spec)?
       }
     }
   }

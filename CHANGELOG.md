@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: `db.Op.Transform` stored whatever the function returned, so a migration could leave text in a number
+  field, an empty required field or a repeated unique value. Each value it writes is now checked as `AlterField`
+  checks the stored ones (passwords excepted), and the migration fails as a whole.
+- Tests for `Op.Transform`.
+
 ## 1.1.0
 
 A wider ORM (cascades, one-to-one, annotations, bulk writes), template filters and tags, and models on `std.sql`.

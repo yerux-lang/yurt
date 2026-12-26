@@ -73,7 +73,8 @@ app.install(database.handle(), accounts.roles(), admin)
 - **Fields** (`yurt.db`): `text`, `long_text`, `integer`, `boolean`, `email`, `choice`, `reference`, `password`,
   refined with `.optional()`, `.distinct()` (unique), `.limit(n)` and `.with_default(v)`.
 - **Migrations** are applied once each, in order and all or none: `CreateModel`, `DeleteModel`, `AddField`,
-  `RemoveField`, `RenameField`, `AlterField` and `Transform` (rewrite rows). Their names are recorded.
+  `RemoveField`, `RenameField`, `AlterField` and `Transform` (rewrite rows; a value its field does not take fails the
+  migration). Their names are recorded.
 - **Rows**: `insert`, `update` (only the given fields), `delete` (refused while referenced, unless the reference says `cascade` or `set_null`), `get`, `all`,
   `filter`, `first`, `count`. Read values with `row.text`, `row.int` and `row.flag`; `row.pairs()` feeds
   `derive FromForm`. Errors are `std.validation` errors, one per field.

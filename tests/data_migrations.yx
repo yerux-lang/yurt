@@ -1,0 +1,81 @@
+// `Op.Transform`: a migration that rewrites the rows already stored.
+import db
+
+fn row(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn then(database: view db.Database, name: view String, op: db.Op) -> Result<Int, String> {
+  var ops = List<db.Op>.new()
+  ops.push(move op)
+  var plan = List<db.Migration>.new()
+  let applied = database.applied()
+  for i in 0..applied.len() { plan.push(db.migration(applied.at(i), List<db.Op>.new())) }
+  plan.push(db.migration(name, move ops))
+  return database.migrate(plan)
+}
+
+fn start() -> db.Database {
+  var member = List<db.Field>.new()
+  member.push(db.text("name").distinct())
+  member.push(db.text("slug").optional().indexed())
+  member.push(db.integer("age").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("member"), move member))
+  var plan = List<db.Migration>.new()
+  plan.push(db.migration("m1", move ops))
+  let database = db.test_database()
+  let _ = database.migrate(plan).unwrap()
+  assert(database.insert("member", row(["name", "Ann Lee", "age", "30"])).is_ok())
+  assert(database.insert("member", row(["name", "Bob Ray", "age", "41"])).is_ok())
+  return database
+}
+
+fn slugs(member: view db.Row) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from("slug"), member.text("name").to_lower().replace(" ", "-")))
+  return move out
+}
+
+fn value(database: view db.Database, id: Int, field: view String) -> String {
+  match database.get("member", id) {
+    Some(found) => { return found.text(field) }
+    None => { return String.from("?") }
+  }
+}
+
+test "Transform rewrites every row, once, and the indexes follow" {
+  let database = start()
+  assert_eq(then(database, "m2", db.Op.Transform(String.from("member"), slugs)).unwrap(), 1)
+  assert_eq(value(database, 1, "slug"), "ann-lee")
+  assert_eq(value(database, 2, "slug"), "bob-ray")
+  assert_eq(value(database, 2, "age"), "41")
+  assert_eq(database.filter("member", "slug", "bob-ray").len(), 1)
+  assert_eq(database.applied().len(), 2)
+}
+
+fn unknown(_member: view db.Row) -> List<(String, String)> { return row(["nothing", "1"]) }
+fn words(_member: view db.Row) -> List<(String, String)> { return row(["age", "old"]) }
+fn same_name(_member: view db.Row) -> List<(String, String)> { return row(["name", "Zed"]) }
+fn no_name(_member: view db.Row) -> List<(String, String)> { return row(["name", ""]) }
+
+fn refused(database: view db.Database, op: db.Op) -> Bool {
+  let answer = then(database, "m2", move op)
+  // nothing of a failed migration stays
+  return answer.is_err() && database.applied().len() == 1 && value(database, 1, "name").eq("Ann Lee") && value(database, 1, "age").eq("30")
+}
+
+test "Transform refuses what the fields do not take, and changes nothing" {
+  let database = start()
+  assert(refused(database, db.Op.Transform(String.from("nothing"), slugs)))
+  assert(refused(database, db.Op.Transform(String.from("member"), unknown)))
+  assert(refused(database, db.Op.Transform(String.from("member"), words)))
+  assert(refused(database, db.Op.Transform(String.from("member"), same_name)))
+  assert(refused(database, db.Op.Transform(String.from("member"), no_name)))
+}
