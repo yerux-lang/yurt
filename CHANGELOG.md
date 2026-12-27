@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.2.0
+
 - `db`: `get_or_create`, `update_or_create` and `bulk_create` (all or none, one commit).
 - `db`: `Query.prefetch_related` and `Row.related`, over many-to-many names, referring models and references, and
   along paths such as `book__tags`.
