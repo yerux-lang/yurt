@@ -105,6 +105,7 @@ channels: struct Hub
 db: Database.fn all(view self, model: view String) -> List<Row>
 db: Database.fn applied(view self) -> List<String>
 db: Database.fn atomic(view self, work: view fn(view Database) -> Result<Bool, String>) -> Result<Bool, String>
+db: Database.fn bulk_create(view self, model: view String, rows: view List<List<(String, String)>>) -> Result<List<Int>, String>
 db: Database.fn compact(view self) -> Result<Bool, String>
 db: Database.fn compact_after(view self, lines: Int)
 db: Database.fn count(view self, model: view String) -> Int
@@ -115,6 +116,7 @@ db: Database.fn filter(view self, model: view String, field_name: view String, v
 db: Database.fn first(view self, model: view String, field_name: view String, value: view String) -> Option<Row>
 db: Database.fn flush(view self) -> Result<Int, String>
 db: Database.fn get(view self, model: view String, id: Int) -> Option<Row>
+db: Database.fn get_or_create(view self, model: view String, lookup: view List<(String, String)>, defaults: view List<(String, String)>) -> Result<Saved, String>
 db: Database.fn handle(view self) -> Database
 db: Database.fn insert(view self, model: view String, pairs: view List < (String, String) >) -> Result<Int, validation.Errors>
 db: Database.fn link(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, validation.Errors>
@@ -130,6 +132,9 @@ db: Database.fn sql_query(view self, wanted: view orm.Query) -> Result<List<orm.
 db: Database.fn sync_commits(view self, on: Bool)
 db: Database.fn unlink(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String>
 db: Database.fn update(view self, model: view String, id: Int, pairs: view List < (String, String) >) -> Result<Int, validation.Errors>
+db: Database.fn update_or_create(view self, model: view String, lookup: view List<(String, String)>, defaults: view List<(String, String)>) -> Result<Saved, String>
+db: Field.fn auto_now(view self) -> Field
+db: Field.fn auto_now_add(view self) -> Field
 db: Field.fn cascade(view self) -> Field
 db: Field.fn distinct(view self) -> Field
 db: Field.fn indexed(view self) -> Field
@@ -141,7 +146,7 @@ db: Field.fn with_default(view self, value: view String) -> Field
 db: Group.fn average(view self, field_name: view String) -> Result<Option<Float>, String>
 db: Group.fn count(view self) -> Int
 db: Group.fn sum(view self, field_name: view String) -> Result<Int, String>
-db: Kind = Text, LongText, Integer, Boolean, Email, Choice, Reference, Password
+db: Kind = Text, LongText, Integer, Boolean, Email, Choice, Reference, Password, Date, DateTime, Decimal, Uuid, Json
 db: Op.AddField(String, Field)
 db: Op.AlterField(String, Field)
 db: Op.CreateModel(String, List<Field>)
@@ -177,13 +182,16 @@ db: Query.fn numbers(view self, field_name: view String) -> Result<List<Int>, St
 db: Query.fn offset(view self, skip: Int) -> Query
 db: Query.fn order_by(view self, fields: view String) -> Query
 db: Query.fn page_after(view self, cursor: view String, size: Int) -> Result<CursorPage, String>
+db: Query.fn prefetch_related(view self, relation: view String) -> Query
 db: Query.fn select_related(view self, reference: view String) -> Query
 db: Query.fn sum(view self, field_name: view String) -> Result<Int, String>
+db: Query.fn sum_decimal(view self, field_name: view String) -> Result<String, String>
 db: Query.fn update(view self, pairs: view List<(String, String)>) -> Result<Int, String>
 db: Query.fn values(view self, field_name: view String) -> Result<List<String>, String>
 db: Row.fn flag(view self, name: view String) -> Bool
 db: Row.fn int(view self, name: view String) -> Int
 db: Row.fn pairs(view self) -> List < (String, String) >
+db: Row.fn related(view self, name: view String) -> List<Row>
 db: Row.fn text(view self, name: view String) -> String
 db: Signal = PreSave, PostSave, PreDelete, PostDelete, LinksChanged, PostMigrate
 db: enum Kind
@@ -192,8 +200,12 @@ db: enum Signal
 db: fn boolean(name: view String) -> Field
 db: fn check_value(spec: view Field, input: view String) -> Result<String, String>
 db: fn choice(name: view String, choices: List<String>) -> Field
+db: fn date(name: view String) -> Field
+db: fn datetime(name: view String) -> Field
+db: fn decimal(name: view String, digits: Int, places: Int) -> Field
 db: fn email(name: view String) -> Field
 db: fn integer(name: view String) -> Field
+db: fn json_data(name: view String) -> Field
 db: fn long_text(name: view String) -> Field
 db: fn memory() -> Database
 db: fn migration(name: view String, ops: List<Op>) -> Migration
@@ -205,6 +217,7 @@ db: fn password(name: view String) -> Field
 db: fn reference(name: view String, target: view String) -> Field
 db: fn test_database() -> Database
 db: fn text(name: view String) -> Field
+db: fn uuid(name: view String) -> Field
 db: struct CursorPage
 db: struct Database
 db: struct Event
@@ -213,6 +226,10 @@ db: struct Group
 db: struct Migration
 db: struct Query
 db: struct Row
+db: struct Saved
+edit: fn create_view(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, include: view List<String>, done: view String) -> server.Response
+edit: fn delete_view(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, id: Int, done: view String) -> server.Response
+edit: fn update_view(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, id: Int, include: view List<String>, done: view String) -> server.Response
 feeds: Feed.fn add(mut self, entry: Item)
 feeds: Feed.fn atom(view self) -> server.Response
 feeds: Feed.fn rss(view self) -> server.Response
@@ -423,7 +440,7 @@ sqlorm: Column.fn limit(view self, most: Int) -> Column
 sqlorm: Column.fn optional(view self) -> Column
 sqlorm: Column.fn secret(view self) -> Column
 sqlorm: Column.fn with_default(view self, value: view String) -> Column
-sqlorm: Kind = Integer, Float, Text, Boolean, Date
+sqlorm: Kind = Integer, Float, Text, Boolean, Date, DateTime, Decimal
 sqlorm: Op.AddColumn(String, Column)
 sqlorm: Op.AddIndex(String, String, Bool)
 sqlorm: Op.AlterColumn(String, Column)
@@ -448,12 +465,14 @@ sqlorm: Store.fn applied(mut self) -> Result<List<String>, String>
 sqlorm: Store.fn atomic(mut self, body: view fn(mut Store) -> Result<Bool, String>) -> Result<Bool, String>
 sqlorm: Store.fn avg(mut self, wanted: view Query, column: view String) -> Result<String, String>
 sqlorm: Store.fn begin(mut self) -> Result<Int, String>
+sqlorm: Store.fn bulk_create(mut self, name: view String, rows: view List<List<(String, String)>>) -> Result<List<Int>, String>
 sqlorm: Store.fn commit(mut self) -> Result<Int, String>
 sqlorm: Store.fn count(mut self, wanted: view Query) -> Result<Int, String>
 sqlorm: Store.fn delete(mut self, name: view String, id: Int) -> Result<Bool, String>
 sqlorm: Store.fn delete_all(mut self, wanted: view Query) -> Result<Int, String>
 sqlorm: Store.fn first(mut self, wanted: view Query) -> Result<Option<Record>, String>
 sqlorm: Store.fn get(mut self, name: view String, id: Int) -> Result<Option<Record>, String>
+sqlorm: Store.fn get_or_create(mut self, name: view String, lookup: view List<(String, String)>, defaults: view List<(String, String)>) -> Result<(Record, Bool), String>
 sqlorm: Store.fn group_count(mut self, wanted: view Query, by: view String) -> Result<List<(String, Int)>, String>
 sqlorm: Store.fn group_sum(mut self, wanted: view Query, by: view String, column: view String) -> Result<List<(String, String)>, String>
 sqlorm: Store.fn in_transaction(view self) -> Bool
@@ -476,6 +495,8 @@ sqlorm: enum Kind
 sqlorm: enum Op
 sqlorm: fn boolean(name: view String) -> Column
 sqlorm: fn date(name: view String) -> Column
+sqlorm: fn datetime(name: view String) -> Column
+sqlorm: fn decimal(name: view String, digits: Int, places: Int) -> Column
 sqlorm: fn float(name: view String) -> Column
 sqlorm: fn integer(name: view String) -> Column
 sqlorm: fn keep_note(store: mut Store, key: view String, value: view String) -> Result<Int, String>

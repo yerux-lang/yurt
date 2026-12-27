@@ -215,12 +215,14 @@ fn written(spec: view orm.Column, value: view json.Value) -> Option<String> {
       match spec.kind {
         orm.Kind.Integer => { return Some("{number}") }
         orm.Kind.Float => { return Some("{number}") }
+        orm.Kind.Decimal => { return Some("{number}") }
         _ => { return None }
       }
     }
     json.Value.Float(number) => {
       match spec.kind {
         orm.Kind.Float => { return Some("{number}") }
+        orm.Kind.Decimal => { return Some("{number}") }
         _ => { return None }
       }
     }

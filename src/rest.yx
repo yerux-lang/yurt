@@ -277,6 +277,12 @@ fn typed(spec: view db.Field, value: view String) -> json.Value {
     db.Kind.Boolean => { return json.Value.Bool(value.eq("true")) }
     db.Kind.Integer => {}
     db.Kind.Reference => {}
+    db.Kind.Json => {
+      match json.parse(value) {
+        Ok(document) => { return document.clone() }
+        Err(_) => { return json.Value.Null }
+      }
+    }
     _ => { return json.Value.Str(value.clone()) }
   }
   var number = 0
@@ -327,7 +333,7 @@ pub fn serialize(database: view db.Database, set: view Viewset, row: view db.Row
 }
 
 fn writable_field(set: view Viewset, spec: view db.Field) -> Bool {
-  return (exposed(set, spec.name) || set.hidden.contains(spec.name)) && !set.fixed.contains(spec.name) && !spec.name.eq(set.owner)
+  return spec.stamp == 0 && (exposed(set, spec.name) || set.hidden.contains(spec.name)) && !set.fixed.contains(spec.name) && !spec.name.eq(set.owner)
 }
 
 // The members of the request body, from a JSON object or a form.
@@ -363,6 +369,14 @@ fn incoming(request: view server.Request) -> Result<List<json.Member>, server.Re
 
 // the text of a JSON value for a field, None when its type does not fit
 fn stored(spec: view db.Field, value: view json.Value) -> Option<String> {
+  if spec.kind == db.Kind.Json {
+    // a text is taken as the document it holds, as a form sends it; other values are the document
+    match value {
+      json.Value.Str(text) => { return Some(String.from(text)) }
+      json.Value.Null => { return Some(String.new()) }
+      _ => { return Some(json.to_string(value.clone())) }
+    }
+  }
   match value {
     json.Value.Str(text) => { return Some(String.from(text)) }
     json.Value.Null => { return Some(String.new()) }
@@ -370,6 +384,13 @@ fn stored(spec: view db.Field, value: view json.Value) -> Option<String> {
       match spec.kind {
         db.Kind.Integer => { return Some("{number}") }
         db.Kind.Reference => { return Some("{number}") }
+        db.Kind.Decimal => { return Some("{number}") }
+        _ => { return None }
+      }
+    }
+    json.Value.Float(number) => {
+      match spec.kind {
+        db.Kind.Decimal => { return Some("{number}") }
         _ => { return None }
       }
     }
@@ -726,6 +747,9 @@ fn kind_schema(spec: view db.Field) -> json.Value {
   }
   match spec.kind {
     db.Kind.Email => { out.put_str("format", "email") }
+    db.Kind.Date => { out.put_str("format", "date") }
+    db.Kind.Uuid => { out.put_str("format", "uuid") }
+    db.Kind.Decimal => { out.put_str("format", "decimal") }
     db.Kind.Password => { out.put_str("format", "password") }
     db.Kind.Choice => {
       var values = List<json.Value>.new()

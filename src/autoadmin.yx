@@ -517,6 +517,7 @@ fn form_page(site: view Site, entry: view ModelAdmin, database: view db.Database
   body.push_str("<form method=\"post\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\">")
   for i in 0..fields.len() {
     let spec = fields.at(i)
+    if spec.stamp != 0 { continue }
     var choices = List < (String, String) >.new()
     match spec.kind {
       db.Kind.Reference => { choices = options(database, spec.target) }

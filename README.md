@@ -229,6 +229,45 @@ for i in 0..groups.len() {
 }
 ```
 
+### Get or create, many rows at once, prefetching
+
+```yerux
+let tag = database.get_or_create("tag", lookup, defaults)?       // tag.row, tag.created
+let _ = database.update_or_create("tag", lookup, defaults)?      // also sets defaults on the row found
+let ids = database.bulk_create("tag", rows)?                     // all of them or none, one commit
+
+let authors = database.query("author").prefetch_related("book__tags").all()?
+let books = authors.at(0).related("book")
+```
+
+`lookup`, `defaults` and each row are lists of `(field, value)` pairs, as for `insert`. Both `get_or_create` and
+`update_or_create` fail when several rows match. `bulk_create` checks every row and runs its hooks as `insert`
+does. `prefetch_related` takes a many-to-many name, a model that refers to this one or a reference, reads each
+relation once for all the rows of the query, and `row.related(name)` gives them.
+
+### Dates, decimals and other field types
+
+```yerux
+item.push(db.decimal("price", 10, 2))          // exact: stored and read as "12.50"
+item.push(db.date("day").optional())           // "2026-03-01"
+item.push(db.datetime("made").auto_now_add())  // "2026-03-01 09:05:00", UTC; auto_now() on every save
+item.push(db.uuid("code").distinct())
+item.push(db.json_data("extra").optional())
+```
+
+Values are checked and written in one form, so filters and `order_by` compare dates in time order and decimals as
+numbers (`price__gt` of "9.9" finds "10.50"). Add decimals with `sum_decimal` or `annotate_sum`, which are exact.
+There are no time zones: a moment is UTC, and an offset is refused. A decimal takes at most 18 digits.
+
+### Create, update and delete views
+
+`edit.create_view`, `update_view` and `delete_view` serve the form of a model and save it, with the CSRF check,
+errors (422), 404 and a redirect when done. They do not ask who is there: put them behind your login rule.
+
+```yerux
+return edit.update_view(services.database, services.accounts, request, "note", id, include, "/notes/")
+```
+
 ### One-to-one, deleting and on_delete
 
 A reference refuses to let its row be deleted while another row holds it. Say otherwise on the field:
@@ -502,10 +541,10 @@ repeat. With `db.open_shared`, workers in several processes can take from one qu
 
 | Area | Covered | Pending |
 |---|---|---|
-| URLs and views | named routes, converters (`str`, `int`, `slug`, `uuid`, `path`), function and class views, JSON list and detail | includes, create/update/delete generic views, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, aggregates, grouping and annotations, one-to-one, `cascade`/`set_null`, bulk `update`, `increment` and `delete`, data checks when a field changes, `RenameModel`, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | composite indexes, other backends, rename detection (`RenameModel` and `RenameField` exist, but `makemigrations` does not infer them) |
+| URLs and views | named routes, converters (`str`, `int`, `slug`, `uuid`, `path`), function and class views, JSON list and detail, create/update/delete generic views | includes, decorators |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, `prefetch_related`, `get_or_create`, `bulk_create`, date, datetime, decimal, UUID and JSON fields, aggregates, grouping and annotations, one-to-one, `cascade`/`set_null`, bulk `update`, `increment` and `delete`, data checks when a field changes, `RenameModel`, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | composite indexes, other backends, time zones, rename detection (`RenameModel` and `RenameField` exist, but `makemigrations` does not infer them) |
 | Forms | form classes, field controls, errors, CSRF, forms from models with many-to-many, formsets, reusable validators, uploads | custom widgets, file model fields |
-| Templates | inheritance, loops, conditions, escaping, built-in filters (`upper`, `lower`, `title`, `capitalize`, `trim`, `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`, `safe`), filters and tags of your own | context processors |
+| Templates | inheritance, loops, conditions, escaping, built-in filters (`upper`, `lower`, `title`, `capitalize`, `trim`, `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`, `date`, `slugify`, `safe`), `with`, filters and tags of your own | context processors |
 | Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, password validators, path rules | per-object permissions, remember me, other user models |
 | Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts, history, CSV/JSON import and export | inlines, date hierarchy |
 | Commands | migrate, makemigrations, showmigrations, check, createsuperuser, changepassword, clearsessions, dumpdata, loaddata, flush, collectstatic, startproject, startapp, runserver, commands of your own; tests are `yerux test` | shell (Yerux is compiled), sqlmigrate (no SQL) |

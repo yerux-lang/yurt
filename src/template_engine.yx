@@ -3,11 +3,13 @@
 //   {{ post.title }}   {{ post['title'] }}   {{ body|safe }}   {{ url_for('blog.update', id=post.id) }}
 //   {% if user %} .. {% elif a == b %} .. {% else %} .. {% endif %}        also `a != b` and `not a`
 //   {% for post in posts %} .. {{ loop.index }} {% if not loop.last %} .. {% endif %} .. {% endfor %}
+//   {% with total=order.total %} .. {% endwith %}      filters `date:'d/m/Y H:i'` and `slugify` too
 //   {% extends 'base.html' %}   {% block content %} .. {% endblock %}   {% include 'nav.html' %}   {# comment #}
 //
 // A newline right after `%}` or `#}` is dropped. A missing variable prints nothing.
 import std.json
 import std.text
+import formats
 
 /// A named URL pattern, as the application registered it: what `url_for` fills in.
 pub struct Link { endpoint: String, rule: String }
@@ -264,6 +266,12 @@ fn parse(all: view List<Piece>, at: mut Int, depth: Int) -> Result<List<Node>, S
       out.push(move node)
       continue
     }
+    if word.eq("with") && rest.contains("=") {
+      let body = parse(all, at, depth + 1)?
+      expect(all, at, "endwith")?
+      out.push(bindings(rest, move body)?)
+      continue
+    }
     if word.eq("block") {
       var node = leaf(4, rest)
       node.body = parse(all, at, depth + 1)?
@@ -278,6 +286,38 @@ fn parse(all: view List<Piece>, at: mut Int, depth: Int) -> Result<List<Node>, S
     continue
   }
   return Ok(move out)
+}
+
+// `a=expression, b=expression` around `body`, one node for each, the first outermost
+fn bindings(list: view String, body: List<Node>) -> Result<Node, String> {
+  var names = List<String>.new()
+  var values = List<String>.new()
+  var rest = String.from(list)
+  while !rest.is_empty() {
+    var comma = outside(rest, ",")
+    if comma < 0 { comma = rest.len() }
+    let part = trimmed(rest, 0, comma)
+    var next = comma + 1
+    if next > rest.len() { next = rest.len() }
+    rest = trimmed(rest, next, rest.len())
+    let equals = part.find("=")
+    if equals <= 0 { return Err("`with` takes name=value, separated by commas") }
+    names.push(trimmed(part, 0, equals))
+    values.push(trimmed(part, equals + 1, part.len()))
+  }
+  if names.is_empty() { return Err("`with` takes name=value, separated by commas") }
+  var at = names.len() - 1
+  var node = leaf(8, values.at(at))
+  node.name = names.at(at).clone()
+  node.body = move body
+  while at > 0 {
+    at = at - 1
+    var outer = leaf(8, values.at(at))
+    outer.name = names.at(at).clone()
+    outer.body.push(move node)
+    node = move outer
+  }
+  return Ok(move node)
 }
 
 fn expect(all: view List<Piece>, at: mut Int, tag: view String) -> Result<Bool, String> {
@@ -459,6 +499,46 @@ fn capitalized(text: view String, every: Bool) -> String {
   return out
 }
 
+// ASCII letters and digits in lower case, every run of anything else one hyphen
+fn slug(text: view String) -> String {
+  var out = String.new()
+  var gap = false
+  for i in 0..text.len() {
+    var b = text.byte(i)
+    if b >= 65 && b <= 90 { b = b + 32 }
+    if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+      if gap && !out.is_empty() { out.push_str("-") }
+      gap = false
+      out.push_byte(b)
+    } else {
+      gap = true
+    }
+  }
+  return move out
+}
+
+// A stored day or moment written as `format` says: Y m d H i s, and j and n for day and month without the zero.
+// A value that is neither is left as it is.
+fn formatted(value: view String, format: view String) -> String {
+  let full = match formats.moment(value) {
+    Some(found) => { move found }
+    None => { return value.clone() }
+  }
+  var out = String.new()
+  for i in 0..format.len() {
+    let b = format.byte(i)
+    var from = 0
+    var to = 0
+    if b == 89 { to = 4 } else if b == 109 || b == 110 { from = 5 to = 7 } else if b == 100 || b == 106 { from = 8 to = 10 } else if b == 72 { from = 11 to = 13 } else if b == 105 { from = 14 to = 16 } else if b == 115 { from = 17 to = 19 } else {
+      out.push_byte(b)
+      continue
+    }
+    if (b == 106 || b == 110) && full.byte(from) == 48 { from = from + 1 }
+    out.push_str(full.slice(from, to))
+  }
+  return move out
+}
+
 // `name` or `name:argument` applied to `value`: upper, lower, capitalize, title, trim, length, default, truncate,
 // join, first, last, urlencode, yesno, pluralize, add and safe (which `emit` reads)
 fn filtered(env: view Scope, value: view json.Value, step: view String) -> Result<json.Value, String> {
@@ -563,6 +643,12 @@ fn filtered(env: view Scope, value: view json.Value, step: view String) -> Resul
       }
       None => {}
     }
+  }
+  // after the filters of the application, so that one of its own with these names keeps working
+  if name.eq("slugify") { return Ok(string_value(slug(text))) }
+  if name.eq("date") {
+    let format = if given { shown(argument) } else { String.from("Y-m-d") }
+    return Ok(string_value(formatted(text, format)))
   }
   return Err("unknown filter: {name}")
 }
@@ -707,6 +793,11 @@ fn emit(templates: view Templates, env: mut Scope, nodes: view List<Node>, block
     } else if kind == 4 {
       let own = blocks.names.index_of(nodes.at(i).text)
       if own >= 0 { emit(templates, env, blocks.bodies.at(own), blocks, depth + 1, out)? } else { emit(templates, env, nodes.at(i).body, blocks, depth, out)? }
+    } else if kind == 8 {
+      let value = evaluate(env, nodes.at(i).text)?
+      env.locals.push(json.member(nodes.at(i).name, move value))
+      emit(templates, env, nodes.at(i).body, blocks, depth, out)?
+      let bound = env.locals.pop()
     } else if kind == 7 {
       var place = -1
       for k in 0..env.extras.len() {

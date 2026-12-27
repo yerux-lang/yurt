@@ -415,3 +415,26 @@ test "account models are for a global administrator only" {
   let cache = testing.header(listed, "Cache-Control").unwrap_or(String.new())
   assert(cache == "no-store")
 }
+
+fn one_item() -> List<db.Migration> {
+  var item = List<db.Field>.new()
+  item.push(db.decimal("price", 10, 2))
+  item.push(db.json_data("extra").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("item"), move item))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001", move ops))
+  return move out
+}
+
+test "REST writes decimals as text and JSON as a document" {
+  let database = db.test_database()
+  let _ = database.migrate(one_item()).unwrap()
+  var pairs = List<(String, String)>.new()
+  pairs.push((String.from("price"), String.from("3")))
+  pairs.push((String.from("extra"), String.from("{{\"k\": [1]}}")))
+  assert(database.insert("item", pairs).is_ok())
+  let shown = json.to_string(rest.serialize(database, rest.viewset("items", "item"), database.get("item", 1).unwrap()))
+  assert(shown.contains("\"price\":\"3.00\""))
+  assert(shown.contains("\"extra\":{{\"k\":[1]}}"))
+}

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `db`: `get_or_create`, `update_or_create` and `bulk_create` (all or none, one commit).
+- `db`: `Query.prefetch_related` and `Row.related`, over many-to-many names, referring models and references, and
+  along paths such as `book__tags`.
+- `db`: field types `date`, `datetime` (UTC), `decimal` (exact, compared and ordered as numbers), `uuid` and
+  `json_data`; `auto_now_add` and `auto_now`; `Query.sum_decimal`. Forms, the admin, REST and `makemigrations`
+  know them. `db.Kind` has new variants. A file that uses them cannot be opened by 1.1.
+- `sqlorm` (experimental): `decimal` and `datetime` columns, `get_or_create` and `bulk_create`. `db` and
+  `sqlorm` check days, moments and decimals with the same code, and `open_sql` keeps those fields in typed
+  columns, so `sql_query` compares them as values.
+- `edit` (new): generic `create_view`, `update_view` and `delete_view`.
+- Templates: `{% with name=expression %}`, filters `date` and `slugify` (filters of your own with those names
+  still win).
+- Fixed: `forms.model_form` showed the default of a field in place of a value that was empty.
+
 ## 1.1.1
 
 Data-integrity fix: `db.Op.Transform` now validates the values it writes. Upgrade if you use data migrations.

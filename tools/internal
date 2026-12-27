@@ -5,6 +5,7 @@
 : Query\.fn (clause|copy)\(
 : Hub\.fn (enter|quit|leave|take)\(
 : Templates\.fn find\(
+^formats: 
 ^channels: fn run\(
 ^rest: fn handle\(
 ^sqlorm: Store\.fn (forward|prepare)\(

@@ -1,0 +1,96 @@
+// `sqlorm` has the same value types and the same get_or_create and bulk_create.
+import sqlorm as orm
+import std.fs
+
+fn row(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn plan() -> List<orm.Migration> {
+  var item = List<orm.Column>.new()
+  item.push(orm.text("name").distinct())
+  item.push(orm.decimal("price", 10, 2))
+  item.push(orm.datetime("made").optional())
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("item"), move item))
+  var out = List<orm.Migration>.new()
+  out.push(orm.migration("0001", move ops))
+  return move out
+}
+
+fn fresh(name: view String) -> orm.Store {
+  let path = "/tmp/yurt-values-{name}.sqlorm"
+  for end in ["", "-wal", "-journal"] { let _ = fs.remove_file("{path}{end}") }
+  var store = orm.open(path).unwrap()
+  let _ = store.migrate(plan()).unwrap()
+  return move store
+}
+
+fn names(store: mut orm.Store, wanted: view orm.Query) -> String {
+  let rows = store.all(wanted).unwrap()
+  var out = List<String>.new()
+  for i in 0..rows.len() { out.push(rows.at(i).text("name")) }
+  return out.join(",")
+}
+
+test "decimal and datetime columns compare, order and add exactly" {
+  var store = fresh("types")
+  let _ = store.insert("item", row(["name", "ten", "price", "10.5", "made", "2026-01-02T10:00"])).unwrap()
+  let _ = store.insert("item", row(["name", "nine", "price", "9.90", "made", "2026-01-01"])).unwrap()
+  let _ = store.insert("item", row(["name", "cent", "price", "0.10"])).unwrap()
+  assert(store.insert("item", row(["name", "bad", "price", "1.001"])).is_err())
+  assert(store.insert("item", row(["name", "bad", "price", "1", "made", "yesterday"])).is_err())
+  let all = orm.query("item")
+  assert(names(store, all.order_by("price")).eq("cent,nine,ten"))
+  assert(names(store, all.filter("price__gt", "9.9")).eq("ten"))
+  assert(names(store, all.filter("price__in", "0.1,10.50")).eq("ten,cent"))
+  assert(names(store, all.filter("made__gt", "2026-01-01 12:00")).eq("ten"))
+  assert(store.get("item", 1).unwrap().unwrap().text("price").eq("10.50"))
+  assert(store.get("item", 1).unwrap().unwrap().text("made").eq("2026-01-02 10:00:00"))
+  assert(store.sum(all, "price").unwrap().eq("20.50"))
+  assert(store.max(all, "price").unwrap().eq("10.50"))
+  assert(store.avg(all.filter("price__gt", "1"), "price").unwrap().eq("10.2"))
+}
+
+test "a draft migration writes decimal and datetime columns" {
+  var store = fresh("draft")
+  var item = List<orm.Column>.new()
+  item.push(orm.text("name").distinct())
+  item.push(orm.decimal("price", 12, 3))
+  item.push(orm.datetime("made").optional())
+  item.push(orm.datetime("seen").optional())
+  var wanted = List<orm.Table>.new()
+  wanted.push(orm.table("item", move item))
+  let source = store.make_migration(plan(), wanted, "more").unwrap().unwrap()
+  assert(source.contains("orm.decimal(\"price\", 12, 3)"))
+  assert(source.contains("orm.datetime(\"seen\").optional()"))
+  assert(!source.contains("made"))
+}
+
+test "get_or_create and bulk_create on sqlorm" {
+  var store = fresh("bulk")
+  let made = store.get_or_create("item", row(["name", "a"]), row(["price", "2"])).unwrap()
+  assert(made.1 && made.0.text("price").eq("2.00"))
+  let again = store.get_or_create("item", row(["name", "a"]), row(["price", "3"])).unwrap()
+  assert(!again.1 && again.0.id == made.0.id && again.0.text("price").eq("2.00"))
+  assert(store.get_or_create("item", row(["name", "b"]), row(["price", "x"])).is_err())
+  assert(!store.in_transaction())
+  var rows = List<List<(String, String)>>.new()
+  rows.push(row(["name", "c", "price", "1"]))
+  rows.push(row(["name", "d", "price", "1"]))
+  let ids = store.bulk_create("item", rows).unwrap()
+  assert(ids.len() == 2)
+  // several rows match
+  assert(store.get_or_create("item", row(["price", "1"]), row(["name", "e"])).is_err())
+  var bad = List<List<(String, String)>>.new()
+  bad.push(row(["name", "f", "price", "1"]))
+  bad.push(row(["name", "a", "price", "1"]))
+  assert(store.bulk_create("item", bad).is_err())
+  assert(store.count(orm.query("item")).unwrap() == 3)
+}

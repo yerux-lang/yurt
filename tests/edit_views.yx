@@ -1,0 +1,121 @@
+// The generic create, update and delete views, driven through the application as a browser would.
+import db
+import edit
+import yurt
+import auth
+import testing
+import templates
+import std.http.server
+
+struct State {}
+
+fn plan() -> List<db.Migration> {
+  var tag = List<db.Field>.new()
+  tag.push(db.text("label"))
+  var note = List<db.Field>.new()
+  note.push(db.text("title"))
+  note.push(db.text("colour").optional().with_default("red"))
+  note.push(db.datetime("made").auto_now_add())
+  note.push(db.datetime("seen").auto_now())
+  var line = List<db.Field>.new()
+  line.push(db.reference("note", "note"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateModel(String.from("note"), move note))
+  ops.push(db.Op.CreateModel(String.from("line"), move line))
+  ops.push(db.Op.CreateRelation(String.from("note"), String.from("tags"), String.from("tag")))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001", move ops))
+  return move out
+}
+
+fn shown() -> List<String> {
+  var include = List<String>.new()
+  include.push(String.from("title"))
+  include.push(String.from("colour"))
+  include.push(String.from("tags"))
+  return move include
+}
+
+fn add(state: view State, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  return edit.create_view(services.database, services.accounts, request, "note", shown(), "/done/")
+}
+
+fn id_of(context: view yurt.Context) -> Int {
+  var id = 0
+  let text = context.route.param("id").unwrap_or(String.new())
+  if !text.parse_int(id) { return 0 }
+  return id
+}
+
+fn change(state: view State, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  return edit.update_view(services.database, services.accounts, request, "note", id_of(context), shown(), "/done/")
+}
+
+fn remove(state: view State, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  return edit.delete_view(services.database, services.accounts, request, "note", id_of(context), "/done/")
+}
+
+fn client(database: view db.Database) -> testing.Client<State> {
+  var router = yurt.router<State>()
+  for method in ["GET", "POST"] {
+    let verb = String.from(method)
+    let _ = router.on(verb, "/add/", "add_{verb}", add).unwrap()
+    let _ = router.on(verb, "/change/<int:id>/", "change_{verb}", change).unwrap()
+    let _ = router.on(verb, "/remove/<int:id>/", "remove_{verb}", remove).unwrap()
+  }
+  var site = yurt.app(State {}, auth.configure("a test key of at least thirty-two bytes", server.session_config()).unwrap(), templates.registry(), move router)
+  site.use_database(database.handle())
+  return testing.client(move site)
+}
+
+fn pair(name: view String, value: view String) -> (String, String) { return (name.clone(), value.clone()) }
+
+test "create, update and delete a row through the generic views" {
+  let database = db.test_database()
+  let _ = database.migrate(plan()).unwrap()
+  var tag = List<(String, String)>.new()
+  tag.push(pair("label", "new"))
+  assert(database.insert("tag", tag).is_ok())
+  var browser = client(database)
+  let form = browser.get("/add/").unwrap()
+  assert(form.status == 200 && form.body.contains("name=\"title\"") && form.body.contains("value=\"red\""))
+  // the database writes the stamped fields: the form does not ask for them
+  assert(!form.body.contains("name=\"made\""))
+  var bad = List<(String, String)>.new()
+  bad.push(pair("title", ""))
+  let refused = browser.submit("/add/", bad).unwrap()
+  assert(refused.status == 422 && refused.body.contains("this field is required"))
+  assert(database.count("note") == 0)
+  var good = List<(String, String)>.new()
+  good.push(pair("title", "first"))
+  good.push(pair("colour", "blue"))
+  good.push(pair("tags", "1"))
+  good.push(pair("made", "1999-01-01 00:00:00"))
+  let saved = browser.submit("/add/", good).unwrap()
+  assert(saved.status == 303)
+  let row = database.get("note", 1).unwrap()
+  assert(row.text("title").eq("first") && !row.text("made").starts_with("1999") && row.text("made").len() == 19)
+  assert(database.related("note", "tags", 1).len() == 1)
+  let editing = browser.get("/change/1/").unwrap()
+  assert(editing.body.contains("value=\"first\"") && editing.body.contains("checked"))
+  var next = List<(String, String)>.new()
+  next.push(pair("title", "second"))
+  next.push(pair("colour", ""))
+  assert(browser.submit("/change/1/", next).unwrap().status == 303)
+  let changed = database.get("note", 1).unwrap()
+  assert(changed.text("title").eq("second") && changed.text("colour").is_empty())
+  assert(changed.text("made").eq(row.text("made")))
+  // an empty value stays empty in the form, instead of becoming the default
+  assert(!browser.get("/change/1/").unwrap().body.contains("value=\"red\""))
+  assert(browser.get("/change/9/").unwrap().status == 404)
+  // no token, no change
+  assert(browser.post("/remove/1/", "").unwrap().status == 403)
+  var line = List<(String, String)>.new()
+  line.push(pair("note", "1"))
+  assert(database.insert("line", line).is_ok())
+  assert(browser.submit("/remove/1/", List<(String, String)>.new()).unwrap().status == 409)
+  assert(database.delete("line", 1).unwrap())
+  assert(browser.submit("/remove/1/", List<(String, String)>.new()).unwrap().status == 303)
+  assert(database.count("note") == 0)
+}

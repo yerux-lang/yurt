@@ -1,0 +1,230 @@
+import db
+import formats
+import migrations
+import sqlorm as orm
+import std.fs
+import std.json
+
+fn row(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn item_fields(ordered: Bool) -> List<db.Field> {
+  var item = List<db.Field>.new()
+  item.push(db.text("name"))
+  if ordered { item.push(db.decimal("price", 10, 2).ordered_index()) } else { item.push(db.decimal("price", 10, 2)) }
+  item.push(db.datetime("made").optional())
+  item.push(db.date("day").optional())
+  item.push(db.uuid("code").optional().distinct())
+  item.push(db.json_data("extra").optional())
+  return move item
+}
+
+fn plan(ordered: Bool) -> List<db.Migration> {
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("item"), item_fields(ordered)))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001", move ops))
+  return move out
+}
+
+fn names(query: view db.Query) -> String { return query.values("name").unwrap().join(",") }
+
+test "decimal texts are exact" {
+  assert(formats.decimal("7", 5, 2).unwrap().eq("7.00"))
+  assert(formats.decimal("-007.5", 5, 2).unwrap().eq("-7.50"))
+  assert(formats.decimal("-0.00", 5, 2).unwrap().eq("0.00"))
+  assert(formats.decimal(".25", 5, 2).unwrap().eq("0.25"))
+  assert(formats.decimal("1.230", 5, 2).unwrap().eq("1.23"))
+  assert(formats.decimal("1.234", 5, 2).is_err())
+  assert(formats.decimal("1000", 5, 2).is_err())
+  assert(formats.decimal("1.2.3", 5, 2).is_err())
+  assert(formats.decimal(".", 5, 2).is_err())
+  assert(formats.compare_numbers("-10", "-9.5").unwrap() == -1)
+  assert(formats.compare_numbers("10.50", "10.5").unwrap() == 0)
+  assert(formats.unscaled(-5, 2).eq("-0.05"))
+}
+
+test "moments, days, UUIDs and JSON are checked and written one way" {
+  let database = db.test_database()
+  let _ = database.migrate(plan(false)).unwrap()
+  let id = database.insert("item", row(["name", "a", "price", "5", "made", "2026-03-01T09:05", "day", "2024-02-29", "code", "0F8FAD5B-D9CB-469F-A165-70867728950E", "extra", "{{\"a\": [1]}}"])).unwrap()
+  let saved = database.get("item", id).unwrap()
+  assert(saved.text("price").eq("5.00"))
+  assert(saved.text("made").eq("2026-03-01 09:05:00"))
+  assert(saved.text("code").eq("0f8fad5b-d9cb-469f-a165-70867728950e"))
+  for bad in ["price", "made", "day", "code", "extra"] {
+    var pairs = row(["name", "b"])
+    if !String.from(bad).eq("price") { pairs.push((String.from("price"), String.from("1"))) }
+    let value = if String.from(bad).eq("day") { "2026-02-29" } else if String.from(bad).eq("made") { "2026-01-01 24:00" } else { "nope{{" }
+    pairs.push((String.from(bad), String.from(value)))
+    assert(database.insert("item", pairs).is_err())
+  }
+  // the same UUID in capitals is the same value
+  assert(database.insert("item", row(["name", "c", "price", "1", "code", "0f8fad5b-d9cb-469f-a165-70867728950e"])).is_err())
+  assert(database.count("item") == 1)
+}
+
+fn check_numbers(ordered: Bool) {
+  let database = db.test_database()
+  let _ = database.migrate(plan(ordered)).unwrap()
+  assert(database.insert("item", row(["name", "ten", "price", "10.50", "made", "2026-01-02 10:00"])).is_ok())
+  assert(database.insert("item", row(["name", "nine", "price", "9.90", "made", "2026-01-01 23:59:59"])).is_ok())
+  assert(database.insert("item", row(["name", "minus", "price", "-3", "made", "2025-12-31"])).is_ok())
+  assert(database.insert("item", row(["name", "cent", "price", "0.10"])).is_ok())
+  assert(database.insert("item", row(["name", "less", "price", "-20.25"])).is_ok())
+  let all = database.query("item")
+  assert(names(all.order_by("price")).eq("less,minus,cent,nine,ten"))
+  assert(names(all.order_by("-price")).eq("ten,nine,cent,minus,less"))
+  assert(names(all.filter("price__gt", "9.9").order_by("price")).eq("ten"))
+  assert(names(all.filter("price__gte", "9.9").order_by("price")).eq("nine,ten"))
+  assert(names(all.filter("price__lt", "-3").order_by("price")).eq("less"))
+  assert(names(all.filter("price__lte", "0.1").order_by("price")).eq("less,minus,cent"))
+  // more places than the column has still compare as numbers
+  assert(names(all.filter("price__gt", "9.899").order_by("price")).eq("nine,ten"))
+  assert(names(all.filter("price", "10.5")).eq("ten"))
+  assert(names(all.filter("price__in", "0.1,-3")).eq("minus,cent"))
+  assert(names(all.filter("made__gte", "2026-01-01").order_by("made")).eq("nine,ten"))
+  assert(names(all.filter("made", "2026-01-02T10:00")).eq("ten"))
+  let page = all.order_by("price").page_after("", 2).unwrap()
+  let next = all.order_by("price").page_after(page.next, 2).unwrap()
+  assert(page.rows.at(1).text("name").eq("minus"))
+  assert(next.rows.at(0).text("name").eq("cent") && next.rows.at(1).text("name").eq("nine"))
+  assert(all.sum_decimal("price").unwrap().eq("-2.75"))
+  assert(all.filter("price__gt", "100").sum_decimal("price").unwrap().eq("0.00"))
+}
+
+test "decimals and moments filter, order and add up as values" { check_numbers(false) }
+
+test "an ordered index over decimals keeps number order" { check_numbers(true) }
+
+test "annotations over a decimal field are exact and compare as numbers" {
+  var order = List<db.Field>.new()
+  order.push(db.text("name"))
+  var line = List<db.Field>.new()
+  line.push(db.reference("orders", "orders"))
+  line.push(db.decimal("price", 8, 2))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("orders"), move order))
+  ops.push(db.Op.CreateModel(String.from("line"), move line))
+  var steps = List<db.Migration>.new()
+  steps.push(db.migration("0001", move ops))
+  let database = db.test_database()
+  let _ = database.migrate(steps).unwrap()
+  for name in ["a", "b"] { assert(database.insert("orders", row(["name", name])).is_ok()) }
+  for price in ["0.10", "0.20"] { assert(database.insert("line", row(["orders", "1", "price", price])).is_ok()) }
+  assert(database.insert("line", row(["orders", "2", "price", "10"])).is_ok())
+  let totals = database.query("orders").annotate_sum("total", "line", "price").annotate_max("top", "line", "price")
+  assert(totals.order_by("id").values("total").unwrap().join(",").eq("0.30,10.00"))
+  assert(totals.order_by("-total").values("name").unwrap().join(",").eq("b,a"))
+  assert(totals.filter("total", "0.3").values("name").unwrap().join(",").eq("a"))
+  assert(totals.filter("top__lt", "1").values("name").unwrap().join(",").eq("a"))
+}
+
+fn scratch(name: view String) -> String {
+  let base = "/tmp/yurt-types-{name}"
+  for end in ["", ".wal", ".owner", ".sqlorm", ".sqlorm-wal", ".sqlorm-journal"] { let _ = fs.remove_file("{base}{end}") }
+  return move base
+}
+
+fn written(database: view db.Database) {
+  let _ = database.migrate(plan(true)).unwrap()
+  assert(database.insert("item", row(["name", "a", "price", "12.5", "made", "2026-01-01 08:00", "extra", "[1,2]"])).is_ok())
+}
+
+fn read_back(database: view db.Database) {
+  let found = database.query("item").filter("price__gt", "3").get().unwrap()
+  assert(found.text("price").eq("12.50"))
+  assert(found.text("made").eq("2026-01-01 08:00:00"))
+  assert(found.text("extra").eq("[1,2]"))
+  assert(found.text("day").is_empty())
+  // the declared digits come back too
+  assert(database.insert("item", row(["name", "b", "price", "0.001"])).is_err())
+}
+
+// each closes the database when it returns
+fn write_file(path: view String) {
+  let database = db.open(path).unwrap()
+  written(database)
+}
+
+fn write_tables(path: view String) {
+  let database = db.open_sql(path).unwrap()
+  written(database)
+}
+
+test "the new fields are read back from a file and from std.sql tables" {
+  let path = scratch("file")
+  write_file(path)
+  read_back(db.open(path).unwrap())
+  let table = scratch("tables.sqlorm")
+  write_tables(table)
+  let database = db.open_sql(table).unwrap()
+  read_back(database)
+  // the tables hold typed columns: SQL orders the prices as numbers
+  assert(database.insert("item", row(["name", "c", "price", "9"])).is_ok())
+  let cheapest = database.sql_query(orm.query("item").order_by("price")).unwrap()
+  assert(cheapest.at(0).text("name").eq("c") && cheapest.at(0).text("price").eq("9.00"))
+}
+
+fn price_ops() -> List<db.Op> {
+  var price = List<db.Field>.new()
+  price.push(db.text("price"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("item"), move price))
+  return move ops
+}
+
+test "altering a field to decimal refuses values it would not store" {
+  var steps = List<db.Migration>.new()
+  steps.push(db.migration("0001", price_ops()))
+  let database = db.test_database()
+  let _ = database.migrate(steps).unwrap()
+  assert(database.insert("item", row(["price", "3"])).is_ok())
+  var next = List<db.Op>.new()
+  next.push(db.Op.AlterField(String.from("item"), db.decimal("price", 6, 2)))
+  steps.push(db.migration("0002", move next))
+  assert(database.migrate(steps).is_err())
+  var wide = List<db.Op>.new()
+  wide.push(db.Op.AddField(String.from("item"), db.decimal("tax", 19, 2).optional()))
+  var other = List<db.Migration>.new()
+  other.push(db.migration("0001", price_ops()))
+  other.push(db.migration("0002", move wide))
+  assert(database.migrate(other).is_err())
+}
+
+test "makemigrations writes the new field types" {
+  var wanted = migrations.models()
+  wanted.model("item", item_fields(true))
+  let draft = migrations.make(List<db.Migration>.new(), wanted, "initial").unwrap().unwrap()
+  assert(draft.source.contains("db.decimal(\"price\", 10, 2).ordered_index()"))
+  assert(draft.source.contains("db.datetime(\"made\").optional()"))
+  assert(draft.source.contains("db.date(\"day\").optional()"))
+  assert(draft.source.contains("db.uuid(\"code\").optional().distinct()"))
+  assert(draft.source.contains("db.json_data(\"extra\").optional()"))
+  assert(migrations.make(plan(true), wanted, "again").unwrap().is_none())
+}
+
+test "stamped fields only go on dates and moments" {
+  var item = List<db.Field>.new()
+  item.push(db.text("name").auto_now())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("item"), move item))
+  var steps = List<db.Migration>.new()
+  steps.push(db.migration("0001", move ops))
+  assert(db.test_database().migrate(steps).is_err())
+  var wanted = migrations.models()
+  var fields = List<db.Field>.new()
+  fields.push(db.date("made").auto_now_add())
+  fields.push(db.datetime("seen").auto_now())
+  wanted.model("item", move fields)
+  let draft = migrations.make(List<db.Migration>.new(), wanted, "initial").unwrap().unwrap()
+  assert(draft.source.contains("db.date(\"made\").auto_now_add()"))
+  assert(draft.source.contains("db.datetime(\"seen\").auto_now()"))
+}

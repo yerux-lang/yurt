@@ -56,3 +56,19 @@ test "names that clash or are malformed are refused, and unknown ones fail when 
   assert(page("{{% nothing %}}").starts_with("error: unknown tag"))
   assert(page("{{{{ price|nothing }}}}").starts_with("error: unknown filter"))
 }
+
+test "with binds names for its block, and dates and slugs are written" {
+  assert(page("{{% with who=name, cost=price %}}{{{{ who }}}} {{{{ cost }}}}{{% endwith %}}.{{{{ who }}}}").eq("Ada &lt;i&gt; 12."))
+  assert(page("{{% with a=price, b=a %}}{{{{ b }}}}{{% endwith %}}").eq("12"))
+  assert(page("{{{{ '2026-03-05 07:08:09'|date:'j/n/Y H:i:s d.m' }}}}").eq("5/3/2026 07:08:09 05.03"))
+  assert(page("{{{{ '2026-03-05'|date }}}}|{{{{ name|date:'Y' }}}}").eq("2026-03-05|Ada &lt;i&gt;"))
+  assert(page("{{{{ 'Hola,  Mundo! 2'|slugify }}}}").eq("hola-mundo-2"))
+  assert(page("{{% with a %}}{{% endwith %}}").starts_with("error:"))
+}
+
+test "a filter of the application named date is still the one used" {
+  var pages = templates.registry()
+  assert(pages.filter("date", money))
+  pages.add("t", "{{{{ 3|date }}}}")
+  assert(templates.render(pages, "t", json.record().value()).unwrap().eq("3.00"))
+}

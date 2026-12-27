@@ -81,7 +81,8 @@ fn later() -> orm.Migration {
 
 Operations: `CreateModel`, `DeleteModel`, `RenameModel`, `AddColumn`, `RemoveColumn`, `RenameColumn` and
 `AlterColumn`. Every model has an `id` that is never reused. Columns are `text`, `long_text`, `integer`, `float`,
-`boolean`, `date` (`YYYY-MM-DD`) and `reference`, refined with `optional`, `distinct`, `indexed`, `limit`,
+`boolean`, `date` (`YYYY-MM-DD`), `datetime` (`YYYY-MM-DD HH:MM:SS`, UTC), `decimal(name, digits, places)` (kept
+as a whole number of the smallest unit, so SQL orders and adds it exactly) and `reference`, refined with `optional`, `distinct`, `indexed`, `limit`,
 `with_default`, `choices` and `secret` (never shown or taken by the admin, the forms and the API).
 `AddIndex("task", "title,due", true)` adds a unique index over several columns, `RemoveIndex` drops it; a column
 in such an index cannot be removed before the index is.
@@ -115,6 +116,9 @@ that take a query without limit or offset.
 Values are always bound as parameters; only names that passed the schema checks become part of a statement.
 A needle of `icontains` or `istartswith` that contains `%` or `_` is compared in memory, over all the rows the
 other conditions select.
+
+`get_or_create(model, lookup, defaults)` gives the row and whether it is new, and `bulk_create(model, rows)` adds
+all the rows or none and gives their ids.
 
 ## Transactions
 
@@ -219,7 +223,7 @@ search, nested objects, schema or browsable pages.
 
 | Area | Covered | Pending |
 |---|---|---|
-| Models | text, integer, float, boolean, date, foreign key; required, unique, index, composite index, maximum length, default, choices | times, decimal, files, many-to-many, one-to-one, custom validators |
+| Models | text, integer, float, boolean, date, datetime, decimal, foreign key; required, unique, index, composite index, maximum length, default, choices | time zones, files, many-to-many, one-to-one, custom validators |
 | Migrations | ordered and atomic; create, delete, rename model; add, remove, rename, alter column; history check; backwards; drafting from the wanted models | a `makemigrations` command, rename detection, data migrations, dependencies between apps |
 | Querysets | filter, exclude, order, limit, offset, first, count, bulk update and delete; nine lookups besides equality; `OR` groups; `sum`, `avg`, `min`, `max`, counts and sums by group | queries across relations, nested boolean expressions, annotations, lazy chaining of related objects |
 | Transactions | commit, rollback, `atomic` | nested transactions and savepoints |

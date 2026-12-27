@@ -115,6 +115,23 @@ pub fn control(spec: view db.Field, current: view String, options: view List<(St
   match spec.kind {
     db.Kind.Integer => { kind = "number" }
     db.Kind.Email => { kind = "email" }
+    db.Kind.Date => { return "<input id=\"{name}\" type=\"date\" name=\"{name}\" value=\"{template.escape(current)}\"{required}>" }
+    db.Kind.DateTime => {
+      // the browser writes a "T" between day and time; the field takes it back
+      return "<input id=\"{name}\" type=\"datetime-local\" step=\"1\" name=\"{name}\" value=\"{template.escape(current.replace(" ", "T"))}\"{required}>"
+    }
+    db.Kind.Decimal => {
+      var step = String.from("1")
+      if spec.places > 0 {
+        step = String.from("0.")
+        for i in 1..spec.places { step.push_str("0") }
+        step.push_str("1")
+      }
+      return "<input id=\"{name}\" type=\"number\" step=\"{step}\" name=\"{name}\" value=\"{template.escape(current)}\"{required}>"
+    }
+    db.Kind.Json => {
+      return "<textarea id=\"{name}\" name=\"{name}\" rows=\"8\"{required}>{template.escape(current)}</textarea>"
+    }
     _ => {}
   }
   return "<input id=\"{name}\" type=\"{kind}\" name=\"{name}\" value=\"{template.escape(current)}\" maxlength=\"{spec.max_length}\"{required}>"
@@ -192,7 +209,8 @@ pub fn model_data(database: view db.Database, model: view String, include: view 
   var out = List<(String, String)>.new()
   for i in 0..fields.len() {
     let spec = fields.at(i)
-    if !include.is_empty() && !include.contains(spec.name) { continue }
+    // the database writes a stamped field
+    if spec.stamp != 0 || (!include.is_empty() && !include.contains(spec.name)) { continue }
     var found = -1
     for j in 0..pairs.len() {
       if !pairs.at(j).0.eq(spec.name) { continue }
@@ -223,14 +241,19 @@ pub fn model_form(database: view db.Database, model: view String, include: view 
   let relations = database.relations()
   for i in 0..fields.len() {
     let spec = fields.at(i)
-    if !include.is_empty() && !include.contains(spec.name) { continue }
+    if spec.stamp != 0 || (!include.is_empty() && !include.contains(spec.name)) { continue }
     var options = List<(String, String)>.new()
     match spec.kind {
       db.Kind.Reference => { options = options_of(database, spec.target) }
       _ => {}
     }
     var filled = value(current, spec.name)
-    if filled.is_empty() { filled = spec.initial.clone() }
+    // the default is for a form with no value yet, not for one that was left empty
+    var present = false
+    for k in 0..current.len() {
+      if current.at(k).0.eq(spec.name) { present = true }
+    }
+    if !present { filled = spec.initial.clone() }
     out.push_str("<p><label for=\"{template.escape(spec.name)}\">{template.escape(label(spec.name))}</label> ")
     out.push_str(control(spec, filled, options))
     out.push_str("</p>")

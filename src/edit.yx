@@ -1,0 +1,94 @@
+// Generic create, update and delete views over a model, as Django's `CreateView`, `UpdateView` and `DeleteView`.
+// They check the CSRF token and the values, not who is asking: put them behind the login or permission you need.
+import db
+import auth
+import forms
+import yurt
+import std.http.server
+import std.validation
+import template_engine as template
+
+fn page(status: Int, title: view String, body: view String) -> server.Response {
+  return server.response(status, "text/html; charset=utf-8", "<!doctype html><meta charset=\"utf-8\"><title>{template.escape(title)}</title><h1>{template.escape(title)}</h1>{body}")
+}
+
+// a page whose form carries the token of the visitor, setting the session cookie when there is none
+fn with_form(accounts: view auth.Auth, request: view server.Request, database: view db.Database, model: view String, id: Int, include: view List<String>, current: view List<(String, String)>) -> server.Response {
+  var answer = page(200, model, "")
+  let token = match accounts.csrf(request, answer) {
+    Some(found) => { move found }
+    None => { return server.text(500, "could not start a session") }
+  }
+  let none = validation.new()
+  let form = forms.model_form(database, model, include, current, none, token, request.path)
+  let title = if id == 0 { "New {model}" } else { "Change {model}" }
+  let made = page(200, title, form)
+  answer.body = made.body.clone()
+  return move answer
+}
+
+fn submitted(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, id: Int, include: view List<String>, done: view String) -> server.Response {
+  let posted = match forms.secure(request, accounts) {
+    Ok(found) => { move found }
+    Err(refused) => { return move refused }
+  }
+  match forms.save_model(database, model, id, include, posted.fields) {
+    Ok(_) => { return yurt.redirect(done) }
+    Err(errors) => {
+      let form = forms.model_form(database, model, include, posted.fields, errors, posted.token, request.path)
+      return page(422, model, form)
+    }
+  }
+}
+
+/// GET shows the form of `model` with the fields in `include` (all when empty, many-to-many only when named);
+/// POST saves a new row and redirects to `done`, or shows the form again with the errors (422).
+pub fn create_view(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, include: view List<String>, done: view String) -> server.Response {
+  if request.method.eq("POST") { return submitted(database, accounts, request, model, 0, include, done) }
+  if !request.method.eq("GET") { return server.text(405, "method not allowed") }
+  return with_form(accounts, request, database, model, 0, include, List<(String, String)>.new())
+}
+
+/// `create_view` for the row `id`: 404 when there is none. Password fields start empty, and empty keeps them.
+pub fn update_view(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, id: Int, include: view List<String>, done: view String) -> server.Response {
+  let row = match database.get(model, id) {
+    Some(found) => { move found }
+    None => { return server.text(404, "not found") }
+  }
+  if request.method.eq("POST") { return submitted(database, accounts, request, model, id, include, done) }
+  if !request.method.eq("GET") { return server.text(405, "method not allowed") }
+  var current = row.pairs()
+  let relations = database.relations()
+  for i in 0..relations.len() {
+    if !relations.at(i).0.eq(model) { continue }
+    let linked = database.related(model, relations.at(i).1, id)
+    for k in 0..linked.len() { current.push((relations.at(i).1.clone(), "{linked.at(k).id}")) }
+  }
+  return with_form(accounts, request, database, model, id, include, current)
+}
+
+/// GET asks to confirm; POST deletes the row and redirects to `done`. 404 when there is no row, 409 when another
+/// row or a hook keeps it.
+pub fn delete_view(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, id: Int, done: view String) -> server.Response {
+  if database.get(model, id).is_none() { return server.text(404, "not found") }
+  if request.method.eq("POST") {
+    match forms.secure(request, accounts) {
+      Ok(_) => {}
+      Err(refused) => { return move refused }
+    }
+    match database.delete(model, id) {
+      Ok(_) => { return yurt.redirect(done) }
+      Err(problem) => { return page(409, "Not deleted", "<p>{template.escape(problem)}</p>") }
+    }
+  }
+  if !request.method.eq("GET") { return server.text(405, "method not allowed") }
+  var answer = page(200, model, "")
+  let token = match accounts.csrf(request, answer) {
+    Some(found) => { move found }
+    None => { return server.text(500, "could not start a session") }
+  }
+  let form = "<p>Delete {template.escape(model)} {id}?</p><form method=\"post\"><input type=\"hidden\" name=\"csrf_token\" value=\"{token}\"><button>Delete</button></form>"
+  let made = page(200, "Delete {model}", form)
+  answer.body = made.body.clone()
+  return move answer
+}

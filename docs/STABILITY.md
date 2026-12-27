@@ -10,7 +10,7 @@ or change anything listed below, and a major release says how to move ([migratio
   cannot slip in.
 - The fields programs read or set directly: `Context` `route` and `user`; `Services` `accounts`, `templates`,
   `urls`, `database` and `channels`; `auth.User` `name` and `permissions`; `db.Row` `id`, `names` and `values`;
-  `db.Event` `model`, `id`, `created`, `row`, `database` and `relation`; `forms.Submission` `fields` and
+  `db.Saved` `row` and `created`; `db.Event` `model`, `id`, `created`, `row`, `database` and `relation`; `forms.Submission` `fields` and
   `token`; `forms.Upload` `fields` and `files`; `formsets.FormSet` `rows`, `deleted` and `errors`; `mail.Message`.
 - **Data**: a database written by an earlier release (from 0.7.0 on) opens in a later one. `tests/upgrade.yx`
   checks it with files written by those releases.
@@ -20,7 +20,7 @@ or change anything listed below, and a major release says how to move ([migratio
 ## What it does not cover
 
 - The modules `sqlorm`, `sqladmin`, `sqlaccounts`, `sqlforms` and `sqlrest`, which are experimental ([models on std.sql](SQL.md)).
-- The modules `wal`, `filelock` and `scaffold`, and the names listed in `tools/internal`: public only so that
+- The modules `wal`, `filelock`, `formats` and `scaffold`, and the names listed in `tools/internal`: public only so that
   the modules of the library can call them.
 - Any other field of a public type.
 - The exact text of error answers and the HTML of the built-in pages and the admin.

@@ -1,0 +1,169 @@
+import db
+import std.validation
+
+fn row(items: view [Text]) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  var i = 0
+  while i + 1 < items.len() {
+    out.push((String.from(items.at(i)), String.from(items.at(i + 1))))
+    i = i + 2
+  }
+  return move out
+}
+
+fn plan(indexed: Bool) -> List<db.Migration> {
+  var author = List<db.Field>.new()
+  author.push(db.text("name").distinct())
+  author.push(db.integer("age").optional())
+  author.push(db.text("city").optional())
+  var book = List<db.Field>.new()
+  book.push(db.text("title"))
+  if indexed { book.push(db.reference("author", "author").cascade().indexed()) } else { book.push(db.reference("author", "author").cascade()) }
+  var tag = List<db.Field>.new()
+  tag.push(db.text("label"))
+  var login = List<db.Field>.new()
+  login.push(db.text("name"))
+  login.push(db.password("secret"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("author"), move author))
+  ops.push(db.Op.CreateModel(String.from("book"), move book))
+  ops.push(db.Op.CreateModel(String.from("tag"), move tag))
+  ops.push(db.Op.CreateModel(String.from("login"), move login))
+  ops.push(db.Op.CreateRelation(String.from("book"), String.from("tags"), String.from("tag")))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001", move ops))
+  return move out
+}
+
+fn fresh(indexed: Bool) -> db.Database {
+  let database = db.test_database()
+  let _ = database.migrate(plan(indexed)).unwrap()
+  return move database
+}
+
+test "get_or_create finds the row or makes it, with the defaults" {
+  let database = fresh(false)
+  let first = database.get_or_create("author", row(["name", "Ann"]), row(["age", "30"])).unwrap()
+  assert(first.created)
+  assert(first.row.int("age") == 30)
+  // the lookup is compared as the field stores it, and the defaults of a row found are not used
+  let again = database.get_or_create("author", row(["name", "  Ann "]), row(["age", "99"])).unwrap()
+  assert(!again.created)
+  assert(again.row.id == first.row.id)
+  assert(again.row.int("age") == 30)
+  assert(database.count("author") == 1)
+  // defaults win over the lookup when the row is made
+  let other = database.get_or_create("author", row(["name", "Bob"]), row(["name", "Robert"])).unwrap()
+  assert(other.created && other.row.text("name").eq("Robert"))
+}
+
+test "get_or_create refuses what it cannot answer" {
+  let database = fresh(false)
+  let _ = database.insert("author", row(["name", "a", "city", "Quito"])).is_ok()
+  let _ = database.insert("author", row(["name", "b", "city", "Quito"])).is_ok()
+  assert(database.get_or_create("author", row(["city", "Quito"]), row(["name", "c"])).is_err())
+  assert(database.get_or_create("author", row(["nope", "1"]), row(["name", "c"])).is_err())
+  assert(database.get_or_create("author", List<(String, String)>.new(), row(["name", "c"])).is_err())
+  assert(database.get_or_create("login", row(["secret", "a long secret"]), row(["name", "c"])).is_err())
+  // a value the field refuses saves nothing
+  assert(database.get_or_create("author", row(["name", "c"]), row(["age", "old"])).is_err())
+  assert(database.count("author") == 2)
+}
+
+test "update_or_create sets the defaults on the row found" {
+  let database = fresh(false)
+  let made = database.update_or_create("author", row(["name", "Ann"]), row(["age", "30"])).unwrap()
+  assert(made.created)
+  let changed = database.update_or_create("author", row(["name", "Ann"]), row(["age", "31"])).unwrap()
+  assert(!changed.created)
+  assert(changed.row.id == made.row.id && changed.row.int("age") == 31)
+  assert(database.update_or_create("author", row(["name", "Ann"]), row(["age", "x"])).is_err())
+  assert(database.get("author", made.row.id).unwrap().int("age") == 31)
+}
+
+test "get_or_create works inside a transaction" {
+  let database = fresh(false)
+  let done = database.atomic(|tx| {
+    let one = tx.get_or_create("author", row(["name", "Ann"]), List<(String, String)>.new())?
+    let two = tx.get_or_create("author", row(["name", "Ann"]), List<(String, String)>.new())?
+    assert(one.created && !two.created)
+    return Err("undo")
+  })
+  assert(done.is_err())
+  assert(database.count("author") == 0)
+}
+
+test "bulk_create saves every row or none" {
+  let database = fresh(false)
+  var rows = List<List<(String, String)>>.new()
+  rows.push(row(["name", "a"]))
+  rows.push(row(["name", "b"]))
+  rows.push(row(["name", "c"]))
+  let ids = database.bulk_create("author", rows).unwrap()
+  assert(ids.len() == 3 && ids.at(0) == 1 && ids.at(2) == 3)
+  var bad = List<List<(String, String)>>.new()
+  bad.push(row(["name", "d"]))
+  bad.push(row(["name", "d"]))
+  match database.bulk_create("author", bad) {
+    Ok(_) => { assert(false) }
+    Err(problem) => { assert(problem.contains("row 2")) }
+  }
+  assert(database.count("author") == 3)
+  assert(database.bulk_create("author", List<List<(String, String)>>.new()).unwrap().is_empty())
+}
+
+fn fill(database: view db.Database) {
+  for name in ["Ann", "Bob", "Cid"] { assert(database.insert("author", row(["name", name])).is_ok()) }
+  for label in ["new", "old"] { assert(database.insert("tag", row(["label", label])).is_ok()) }
+  assert(database.insert("book", row(["title", "A1", "author", "1"])).is_ok())
+  assert(database.insert("book", row(["title", "B1", "author", "2"])).is_ok())
+  assert(database.insert("book", row(["title", "A2", "author", "1"])).is_ok())
+  assert(database.link("book", "tags", 1, 2).unwrap())
+  assert(database.link("book", "tags", 1, 1).unwrap())
+  assert(database.link("book", "tags", 3, 1).unwrap())
+}
+
+fn joined(rows: view List<db.Row>, field: view String) -> String {
+  var out = List<String>.new()
+  for i in 0..rows.len() { out.push(rows.at(i).text(field)) }
+  return out.join(",")
+}
+
+// the rows `name` reaches from row `i`
+fn under(rows: view List<db.Row>, i: Int, name: view String) -> List<db.Row> {
+  let found = rows.at(i).clone()
+  return found.related(name)
+}
+
+fn check_prefetch(database: view db.Database) {
+  fill(database)
+  let authors = database.query("author").prefetch_related("book").prefetch_related("book__tags").all().unwrap()
+  assert(authors.len() == 3)
+  assert(joined(under(authors, 0, "book"), "title").eq("A1,A2"))
+  assert(joined(under(authors, 1, "book"), "title").eq("B1"))
+  assert(under(authors, 2, "book").is_empty())
+  // many-to-many, in the order linked, one level further
+  assert(joined(under(under(authors, 0, "book"), 0, "tags"), "label").eq("old,new"))
+  assert(joined(under(under(authors, 0, "book"), 1, "tags"), "label").eq("new"))
+  assert(under(under(authors, 1, "book"), 0, "tags").is_empty())
+  // the longer path alone brings the steps between
+  let deep = database.query("author").filter("name", "Ann").prefetch_related("book__tags").first().unwrap().unwrap()
+  assert(joined(deep.related("book"), "title").eq("A1,A2"))
+  assert(under(deep.related("book"), 0, "tags").len() == 2)
+  // a reference, and a relation that was not asked for
+  let book = database.query("book").filter("title", "B1").prefetch_related("author").get().unwrap()
+  assert(joined(book.related("author"), "name").eq("Bob"))
+  assert(book.related("tags").is_empty())
+  assert(database.query("author").prefetch_related("nothing").all().is_err())
+  assert(database.query("author").filter("name", "nobody").prefetch_related("book__nothing").all().is_err())
+  assert(database.query("book").prefetch_related("title").all().is_err())
+  assert(database.query("author").prefetch_related("book").count() == 3)
+}
+
+test "prefetch_related brings reverse, many-to-many and nested rows" {
+  check_prefetch(fresh(false))
+}
+
+test "prefetch_related over an indexed reference gives the same" {
+  check_prefetch(fresh(true))
+}

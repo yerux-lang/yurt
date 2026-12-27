@@ -11,8 +11,9 @@ import filelock
 import wal
 import std.hash
 import sqlorm as orm
+import formats
 
-pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password }
+pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password, Date, DateTime, Decimal, Uuid, Json }
 
 derive Clone for Kind
 
@@ -31,6 +32,11 @@ pub struct Field {
   ordered: Bool,
   /// what deleting the referenced row does to a row holding it: 0 refuses, 1 deletes it too, 2 empties the field
   on_delete: Int,
+  /// of a `Decimal`: the digits in all and those after the point
+  digits: Int,
+  places: Int,
+  /// a moment or day written by the database: 0 never, 1 when the row is made, 2 on every save
+  stamp: Int,
 }
 
 derive Clone for Field
@@ -48,6 +54,9 @@ fn field(name: view String, kind: Kind, limit: Int) -> Field {
     index: false,
     ordered: false,
     on_delete: 0,
+    digits: 0,
+    places: 0,
+    stamp: 0,
   }
 }
 
@@ -73,6 +82,51 @@ pub fn choice(name: view String, choices: List<String>) -> Field {
   var result = field(name, Kind.Choice, 200)
   result.choices = move choices
   return move result
+}
+
+/// A calendar day, "YYYY-MM-DD"; days compare and sort in order.
+pub fn date(name: view String) -> Field { return field(name, Kind.Date, 10) }
+
+/// A moment in UTC, stored as "YYYY-MM-DD HH:MM:SS". Takes "T" between day and time, the seconds or not, a final
+/// "Z", or a day alone (its midnight).
+pub fn datetime(name: view String) -> Field { return field(name, Kind.DateTime, 25) }
+
+/// An exact number of `digits` digits (at most 18), `places` of them after the point, as `DecimalField`. It is
+/// stored and read as text with all its places ("12.50"), and filters and orderings compare it as a number.
+pub fn decimal(name: view String, digits: Int, places: Int) -> Field {
+  var result = field(name, Kind.Decimal, 40)
+  result.digits = digits
+  result.places = places
+  return move result
+}
+
+/// A UUID with its hyphens, stored in lower case.
+pub fn uuid(name: view String) -> Field { return field(name, Kind.Uuid, 36) }
+
+/// A JSON document, stored as the text given.
+pub fn json_data(name: view String) -> Field { return field(name, Kind.Json, 20000) }
+
+// the text a date, moment, decimal, UUID or JSON field stores for `value`; other kinds are not changed
+fn canonical(spec: view Field, value: view String) -> Result<String, String> {
+  match spec.kind {
+    Kind.Date => { if !formats.is_day(value) { return Err("enter a day as YYYY-MM-DD") } }
+    Kind.DateTime => {
+      match formats.moment(value) {
+        Some(found) => { return Ok(move found) }
+        None => { return Err("enter a date and time as YYYY-MM-DD HH:MM:SS") }
+      }
+    }
+    Kind.Decimal => { return formats.decimal(value, spec.digits, spec.places) }
+    Kind.Uuid => {
+      match formats.uuid(value) {
+        Some(found) => { return Ok(move found) }
+        None => { return Err("enter a UUID") }
+      }
+    }
+    Kind.Json => { if json.parse(value).is_err() { return Err("enter valid JSON") } }
+    _ => {}
+  }
+  return Ok(value.clone())
 }
 
 /// Check one input against a field on its own (not uniqueness or that a reference exists): the cleaned value,
@@ -109,7 +163,7 @@ pub fn check_value(spec: view Field, input: view String) -> Result<String, Strin
     Kind.Password => { if value.len() < 8 { return Err("at least 8 characters") } }
     _ => {}
   }
-  return Ok(move value)
+  return canonical(spec, value)
 }
 
 /// The id of a row of `target`. A row that is referenced cannot be deleted, unless the field says otherwise
@@ -181,6 +235,20 @@ impl Field {
     return move result
   }
 
+  /// For a date or datetime: the database writes the time (UTC) the row is made and keeps it, whatever is given.
+  fn auto_now_add(view self) -> Field {
+    var result = self.clone()
+    result.stamp = 1
+    return move result
+  }
+
+  /// For a date or datetime: the database writes the time (UTC) of every save.
+  fn auto_now(view self) -> Field {
+    var result = self.clone()
+    result.stamp = 2
+    return move result
+  }
+
   /// The value of new forms, and of existing rows when the field is added by a migration.
   fn with_default(view self, value: view String) -> Field {
     var result = self.clone()
@@ -190,9 +258,13 @@ impl Field {
 }
 
 /// A row as read from the database. Every value is text; `int` and `flag` convert.
-pub struct Row { id: Int, names: List<String>, values: List<String> }
+pub struct Row { id: Int, names: List<String>, values: List<String>, linked: List<Linked> }
+
+// the rows one relation reaches from a row, as `prefetch_related` found them
+struct Linked { name: String, rows: List<Row> }
 
 derive Clone for Row
+derive Clone for Linked
 
 impl Row {
   fn text(view self, name: view String) -> String {
@@ -211,6 +283,15 @@ impl Row {
 
   fn flag(view self, name: view String) -> Bool { return self.text(name).eq("true") }
 
+  /// The rows `name` reaches from this one, as `Query.prefetch_related(name)` brought them; empty for a relation
+  /// the query did not ask for.
+  fn related(view self, name: view String) -> List<Row> {
+    for i in 0..self.linked.len() {
+      if self.linked.at(i).name.eq(name) { return self.linked.at(i).rows.clone() }
+    }
+    return List<Row>.new()
+  }
+
   /// The pairs a `derive FromForm` type accepts, plus `id`.
   fn pairs(view self) -> List < (String, String) > {
     var result = List < (String, String) >.new()
@@ -227,7 +308,7 @@ struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: I
 
 /// The ids, in order, of the rows holding each value of one column; for an ordered index, also the rows sorted
 /// by value and then id.
-struct Index { column: Int, ids: Map<String, List<Int>>, ordered: Bool, sorted: List<Entry> }
+struct Index { column: Int, ids: Map<String, List<Int>>, ordered: Bool, sorted: List<Entry>, decimal: Bool }
 
 struct Entry { value: String, id: Int }
 
@@ -492,6 +573,9 @@ fn table_of(model: view Model) -> Result<orm.Table, String> {
       Kind.Integer => { column = orm.integer(name) }
       Kind.Reference => { column = orm.integer(name) }
       Kind.Boolean => { column = orm.boolean(name) }
+      Kind.Date => { column = orm.date(name) }
+      Kind.DateTime => { column = orm.datetime(name) }
+      Kind.Decimal => { column = orm.decimal(name, spec.digits, spec.places) }
       _ => {}
     }
     // `db` checks the values; SQL only keeps them
@@ -766,6 +850,16 @@ fn index_of(model: view Model, column: Int) -> Int {
   return -1
 }
 
+// What a value is ordered by. Those of a decimal column all have its places, so as whole numbers of the smallest
+// unit they order as numbers.
+fn sort_key(value: view String, decimal: Bool) -> String {
+  if !decimal { return value.clone() }
+  match formats.scaled(value) {
+    Some(number) => { return "{number}" }
+    None => { return value.clone() }
+  }
+}
+
 // where (value, id) is, or would go
 fn place_of(sorted: view List<Entry>, value: view String, id: Int) -> Int {
   var low = 0
@@ -782,13 +876,16 @@ fn place_of(sorted: view List<Entry>, value: view String, id: Int) -> Int {
 }
 
 fn index_add(index: mut Index, value: view String, id: Int) {
-  if index.ordered { index.sorted.insert(place_of(index.sorted, value, id), Entry { value: value.clone(), id: id }) }
+  if index.ordered {
+    let key = sort_key(value, index.decimal)
+    index.sorted.insert(place_of(index.sorted, key, id), Entry { value: key.clone(), id: id })
+  }
   hash_add(index, value, id)
 }
 
 fn index_remove(index: mut Index, value: view String, id: Int) {
   if index.ordered {
-    var at = place_of(index.sorted, value, id)
+    var at = place_of(index.sorted, sort_key(value, index.decimal), id)
     if at < index.sorted.len() && index.sorted.at(at).id == id { let _ = index.sorted.remove(at) }
   }
   hash_remove(index, value, id)
@@ -830,12 +927,12 @@ fn reindex(state: mut State) {
     for f in 0..state.models.at(m).fields.len() {
       let spec = state.models.at(m).fields.at(f)
       if !spec.unique && !spec.index && !state.models.at(m).junction { continue }
-      var index = Index { column: f, ids: Map<String, List<Int>>.new(), ordered: spec.ordered, sorted: List<Entry>.new() }
+      var index = Index { column: f, ids: Map<String, List<Int>>.new(), ordered: spec.ordered, sorted: List<Entry>.new(), decimal: spec.kind == Kind.Decimal }
       for r in 0..state.models.at(m).rows.len() {
         let value = state.models.at(m).rows.at(r).values.at(f).clone()
         let id = state.models.at(m).rows.at(r).id
         hash_add(index, value, id)
-        if spec.ordered { index.sorted.push(Entry { value: move value, id: id }) }
+        if spec.ordered { index.sorted.push(Entry { value: sort_key(value, index.decimal), id: id }) }
       }
       if spec.ordered { sort.stable_by(index.sorted, compare_entries) }
       indexes.push(move index)
@@ -871,7 +968,7 @@ fn valid_name(name: view String) -> Bool {
 fn make_row(model: view Model, stored: view Stored) -> Row {
   var names = List<String>.new()
   for i in 0..model.fields.len() { names.push(model.fields.at(i).name.clone()) }
-  return Row { id: stored.id, names: move names, values: stored.values.clone() }
+  return Row { id: stored.id, names: move names, values: stored.values.clone(), linked: List<Linked>.new() }
 }
 
 // ---- validation ----
@@ -946,7 +1043,12 @@ fn clean(state: view State, model: view Model, spec: view Field, input: view Str
         }
       }
     }
-    _ => {}
+    _ => {
+      match canonical(spec, value) {
+        Ok(found) => { value = found.clone() }
+        Err(problem) => { validation.add(errors, spec.name, problem) }
+      }
+    }
   }
   if spec.unique && validation.is_empty(errors) {
     let holders = ids_with(model, field_index(model.fields, spec.name), value)
@@ -971,10 +1073,18 @@ fn input_for(pairs: view List < (String, String) >, name: view String) -> Option
 
 fn check_field(state: view State, spec: view Field) -> Result<Bool, String> {
   if !valid_name(spec.name) { return Err("invalid field name '{spec.name}'") }
+  if spec.stamp != 0 && spec.kind != Kind.Date && spec.kind != Kind.DateTime {
+    return Err("field '{spec.name}': only a date or a datetime can be written by the database")
+  }
   match spec.kind {
     Kind.Choice => { if spec.choices.is_empty() { return Err("field '{spec.name}' has no choices") } }
     Kind.Reference => {
       if model_index(state, spec.target) < 0 { return Err("field '{spec.name}' refers to an unknown model '{spec.target}'") }
+    }
+    Kind.Decimal => {
+      if spec.digits < 1 || spec.digits > 18 || spec.places < 0 || spec.places > spec.digits {
+        return Err("field '{spec.name}': a decimal takes 1 to 18 digits, no fewer than its places")
+      }
     }
     _ => {}
   }
@@ -1165,6 +1275,11 @@ fn kind_name(kind: view Kind) -> Text {
     Kind.Choice => { return "choice" }
     Kind.Reference => { return "reference" }
     Kind.Password => { return "password" }
+    Kind.Date => { return "date" }
+    Kind.DateTime => { return "datetime" }
+    Kind.Decimal => { return "decimal" }
+    Kind.Uuid => { return "uuid" }
+    Kind.Json => { return "json" }
   }
 }
 
@@ -1177,6 +1292,11 @@ fn kind_named(name: view String) -> Option<Kind> {
   if name.eq("choice") { return Some(Kind.Choice) }
   if name.eq("reference") { return Some(Kind.Reference) }
   if name.eq("password") { return Some(Kind.Password) }
+  if name.eq("date") { return Some(Kind.Date) }
+  if name.eq("datetime") { return Some(Kind.DateTime) }
+  if name.eq("decimal") { return Some(Kind.Decimal) }
+  if name.eq("uuid") { return Some(Kind.Uuid) }
+  if name.eq("json") { return Some(Kind.Json) }
   return None
 }
 
@@ -1206,6 +1326,9 @@ fn encode(state: view State) -> String {
       item.put_bool("index", spec.index)
       item.put_bool("ordered", spec.ordered)
       item.put_int("on_delete", spec.on_delete)
+      item.put_int("digits", spec.digits)
+      item.put_int("places", spec.places)
+      item.put_int("stamp", spec.stamp)
       fields.push(item.value())
     }
     var rows = List<json.Value>.new()
@@ -1298,6 +1421,9 @@ fn decode(source: view String) -> Result<State, String> {
       spec.index = json.get_bool(item, "index").unwrap_or(false)
       spec.ordered = json.get_bool(item, "ordered").unwrap_or(false)
       spec.on_delete = json.get_int(item, "on_delete").unwrap_or(0)
+      spec.digits = json.get_int(item, "digits").unwrap_or(0)
+      spec.places = json.get_int(item, "places").unwrap_or(0)
+      spec.stamp = json.get_int(item, "stamp").unwrap_or(0)
       model.fields.push(move spec)
     }
     let rows = items(entry, "rows")?
@@ -1603,7 +1729,7 @@ impl Database {
     let count = self.apply_plan(plan)?
     // outside the lock, so that a hook can write
     for i in plan.len() - count..plan.len() {
-      let empty = Row { id: 0, names: List<String>.new(), values: List<String>.new() }
+      let empty = Row { id: 0, names: List<String>.new(), values: List<String>.new(), linked: List<Linked>.new() }
       let event = Event { model: plan.at(i).name.clone(), id: 0, created: false, row: move empty, database: self.handle(), relation: String.new() }
       let _ = notify(self.core, 5, event)
     }
@@ -1828,6 +1954,36 @@ impl Database {
     return write_row(self.core, model, id, pairs)
   }
 
+  /// The row whose fields are the `lookup` pairs, or else a new one with those and `defaults` (which win), as
+  /// `get_or_create`. It happens in one commit, so two callers get the same row. An error when several rows match
+  /// or the values are refused.
+  fn get_or_create(view self, model: view String, lookup: view List<(String, String)>, defaults: view List<(String, String)>) -> Result<Saved, String> {
+    return fetch_or_save(self, model, lookup, defaults, false)
+  }
+
+  /// `get_or_create` that also sets `defaults` on the row found, as `update_or_create`.
+  fn update_or_create(view self, model: view String, lookup: view List<(String, String)>, defaults: view List<(String, String)>) -> Result<Saved, String> {
+    return fetch_or_save(self, model, lookup, defaults, true)
+  }
+
+  /// Insert many rows in one commit, all or none; returns their ids in order. Each is checked, and its hooks run,
+  /// as `insert` does.
+  fn bulk_create(view self, model: view String, rows: view List<List<(String, String)>>) -> Result<List<Int>, String> {
+    let ids = Locked.new(List<Int>.new())
+    if rows.is_empty() { return Ok(List<Int>.new()) }
+    let _ = self.atomic(|tx| {
+      for i in 0..rows.len() {
+        match tx.insert(model, rows.at(i)) {
+          Ok(id) => { ids.with(|made| { made.push(id)
+            return 0 }) }
+          Err(errors) => { return Err("{model} row {i + 1}: {validation.display(errors)}") }
+        }
+      }
+      return Ok(true)
+    })?
+    return Ok(ids.with(|made| made.clone()))
+  }
+
   /// Call `run` at `signal` for `model` ("" for every model). A `Some(reason)` from `PreSave` or `PreDelete`
   /// refuses the change. Pre hooks run while the write is pending, so they must not write to the database;
   /// post hooks run after it and may.
@@ -1879,6 +2035,83 @@ impl Database {
     let removed = delete_row(self.core, event)?
     for i in 0..removed.len() { let _ = notify(self.core, 3, removed.at(i)) }
     return Ok(!removed.is_empty())
+  }
+}
+
+/// The row of `get_or_create` or `update_or_create`, and whether it is new.
+pub struct Saved { row: Row, created: Bool }
+
+// the lookup values written as the fields store them
+fn lookup_values(database: view Database, model: view String, lookup: view List<(String, String)>) -> Result<List<(String, String)>, String> {
+  if lookup.is_empty() { return Err("{model}: a lookup needs a field") }
+  let fields = database.fields(model)
+  var out = List<(String, String)>.new()
+  for i in 0..lookup.len() {
+    let at = field_index(fields, lookup.at(i).0)
+    if at < 0 { return Err("{model} has no field '{lookup.at(i).0}'") }
+    var spec = fields.at(at).clone()
+    if spec.kind == Kind.Password { return Err("{model}.{spec.name}: a password cannot be looked up") }
+    spec.required = false
+    var value = lookup.at(i).1.clone()
+    match check_value(spec, value) {
+      Ok(kept) => { value = kept.clone() }
+      // the row will not be found, and saving it reports the problem
+      Err(_) => {}
+    }
+    out.push((spec.name.clone(), move value))
+  }
+  return Ok(move out)
+}
+
+// the id of the one row with those values, 0 when there is none
+fn matching(database: view Database, model: view String, lookup: view List<(String, String)>) -> Result<Int, String> {
+  var query = database.query(model)
+  for i in 0..lookup.len() { query = query.filter(lookup.at(i).0, lookup.at(i).1) }
+  let rows = query.limit(2).all()?
+  if rows.len() > 1 { return Err("{model}: more than one row matches") }
+  if rows.is_empty() { return Ok(0) }
+  return Ok(rows.at(0).id)
+}
+
+fn fetch_or_save(database: view Database, model: view String, lookup: view List<(String, String)>, defaults: view List<(String, String)>, change: Bool) -> Result<Saved, String> {
+  let wanted = lookup_values(database, model, lookup)?
+  // a row that is only read needs no transaction
+  if !change {
+    let id = matching(database, model, wanted)?
+    if id > 0 {
+      match database.get(model, id) {
+        Some(row) => { return Ok(Saved { row: row.clone(), created: false }) }
+        None => {}
+      }
+    }
+  }
+  let made = Atomic<Bool>.new(false)
+  let chosen = Atomic<Int>.new(0)
+  let _ = database.atomic(|tx| {
+    var id = matching(tx, model, wanted)?
+    if id == 0 {
+      var pairs = List<(String, String)>.new()
+      for i in 0..lookup.len() {
+        if input_for(defaults, lookup.at(i).0).is_none() { pairs.push((lookup.at(i).0.clone(), lookup.at(i).1.clone())) }
+      }
+      for i in 0..defaults.len() { pairs.push((defaults.at(i).0.clone(), defaults.at(i).1.clone())) }
+      match tx.insert(model, pairs) {
+        Ok(fresh) => { id = fresh }
+        Err(errors) => { return Err("{model}: {validation.display(errors)}") }
+      }
+      made.store(true)
+    } else if change && !defaults.is_empty() {
+      match tx.update(model, id, defaults) {
+        Ok(_) => {}
+        Err(errors) => { return Err("{model} {id}: {validation.display(errors)}") }
+      }
+    }
+    chosen.store(id)
+    return Ok(true)
+  })?
+  match database.get(model, chosen.load()) {
+    Some(row) => { return Ok(Saved { row: row.clone(), created: made.load() }) }
+    None => { return Err("{model}: the row is gone") }
   }
 }
 
@@ -2055,6 +2288,10 @@ fn plan_write(state: view State, model: view String, id: Int, pairs: view List<(
     names.push(spec.name.clone())
     var current = String.new()
     if slot >= 0 { current = state.models.at(at).rows.at(slot).values.at(f).clone() }
+    if spec.stamp != 0 {
+      if spec.stamp == 2 || slot < 0 { values.push(now_for(spec)) } else { values.push(move current) }
+      continue
+    }
     match input_for(pairs, spec.name) {
       Some(input) => {
         values.push(clean(state, state.models.at(at), spec, input, id, current, hashed, rounds, errors))
@@ -2068,6 +2305,23 @@ fn plan_write(state: view State, model: view String, id: Int, pairs: view List<(
   var chosen = id
   if slot < 0 { chosen = state.models.at(at).next_id }
   return Ok(Planned { values: move values, names: move names, id: chosen, next_id: state.models.at(at).next_id })
+}
+
+// the moment or day a stamped field gets now
+fn now_for(spec: view Field) -> String {
+  let at = time.utc_from_unix(time.unix_secs())
+  var month = "{at.month}"
+  if at.month < 10 { month = "0{at.month}" }
+  var day = "{at.day}"
+  if at.day < 10 { day = "0{at.day}" }
+  if spec.kind == Kind.Date { return "{at.year}-{month}-{day}" }
+  var hour = "{at.hour}"
+  if at.hour < 10 { hour = "0{at.hour}" }
+  var minute = "{at.minute}"
+  if at.minute < 10 { minute = "0{at.minute}" }
+  var second = "{at.second}"
+  if at.second < 10 { second = "0{at.second}" }
+  return "{at.year}-{month}-{day} {hour}:{minute}:{second}"
 }
 
 // Passwords are derived before the data is locked: it takes long on purpose.
@@ -2104,7 +2358,7 @@ fn save_row(core: view Shared<Core>, model: view String, id: Int, pairs: view Li
   let hashed = derive_passwords(fields, pairs, core.get().rounds)
   let rounds = core.get().rounds
   let planned = core.get().state.with(|state| plan_write(state, model, id, pairs, hashed, rounds))?
-  let row = Row { id: planned.id, names: planned.names.clone(), values: planned.values.clone() }
+  let row = Row { id: planned.id, names: planned.names.clone(), values: planned.values.clone(), linked: List<Linked>.new() }
   var event = Event { model: model.clone(), id: id, created: id == 0, row: move row, database: Database { core: core.clone() }, relation: String.new() }
   match notify(core, 0, event) {
     Some(problem) => { return Err(single("form", problem)) }
@@ -2233,7 +2487,7 @@ impl Database {
   fn query(view self, model: view String) -> Query {
     return Query {
       database: self.handle(), model: model.clone(), clauses: List<Clause>.new(), order: List<String>.new(),
-      related: List<String>.new(), most: -1, skip: 0, from: String.new(), notes: List<Note>.new(),
+      related: List<String>.new(), most: -1, skip: 0, from: String.new(), notes: List<Note>.new(), ahead: List<String>.new(),
     }
   }
 }
@@ -2256,6 +2510,8 @@ pub struct Query {
   from: String,
   /// values computed from the rows that relate to each row
   notes: List<Note>,
+  /// the relations `prefetch_related` asked for
+  ahead: List<String>,
 }
 
 /// An annotation: `kind` is count, sum, min or max of `field` over the rows `path` reaches.
@@ -2279,7 +2535,7 @@ impl Query {
     return Query {
       database: self.database.handle(), model: self.model.clone(), clauses: self.clauses.clone(),
       order: self.order.clone(), related: self.related.clone(), most: self.most, skip: self.skip, from: self.from.clone(),
-      notes: self.notes.clone(),
+      notes: self.notes.clone(), ahead: self.ahead.clone(),
     }
   }
 
@@ -2335,6 +2591,15 @@ impl Query {
   fn select_related(view self, reference: view String) -> Query {
     var next = self.copy()
     next.related.push(reference.clone())
+    return move next
+  }
+
+  /// Bring the rows of a relation along, read for all the rows of the query at once: a many-to-many name, the
+  /// name of a model that refers to this one, or a reference; `book__tags` goes further. `row.related(name)` gives
+  /// them, in id order (a many-to-many in the order linked).
+  fn prefetch_related(view self, relation: view String) -> Query {
+    var next = self.copy()
+    next.ahead.push(relation.clone())
     return move next
   }
 
@@ -2482,7 +2747,9 @@ impl Query {
 
   /// How many rows `all` would give; 0 for a query that is not valid.
   fn count(view self) -> Int {
-    match self.all() {
+    var bare = self.copy()
+    bare.ahead.clear()
+    match bare.all() {
       Ok(rows) => { return rows.len() }
       Err(_) => { return 0 }
     }
@@ -2501,6 +2768,19 @@ impl Query {
     var total = 0
     for i in 0..numbers.len() { total = total + numbers.at(i) }
     return Ok(total)
+  }
+
+  /// The exact sum of a decimal field (whole numbers work too), written with the places of the field.
+  fn sum_decimal(view self, field_name: view String) -> Result<String, String> {
+    let texts = self.column(field_name)?
+    let fields = self.database.fields(self.model)
+    var places = 0
+    let at = field_index(fields, field_name)
+    if at >= 0 { places = fields.at(at).places }
+    match add_decimals(texts, places) {
+      Some(total) => { return Ok(move total) }
+      None => { return Err("{self.model}: '{field_name}' cannot be added up") }
+    }
   }
 
   // the integers of a column; empty values are left out, as SQL leaves out NULL
@@ -2621,6 +2901,24 @@ impl Group {
     for i in 0..numbers.len() { total = total + numbers.at(i).to_float() }
     return Ok(Some(total / numbers.len().to_float()))
   }
+}
+
+// The sum of numbers written with at most `places` decimals, None for another text or an overflow. Empty values
+// are left out.
+fn add_decimals(texts: view List<String>, places: Int) -> Option<String> {
+  var total = 0
+  let most = 4611686018427387903
+  for i in 0..texts.len() {
+    if texts.at(i).is_empty() { continue }
+    let fixed = match formats.decimal(texts.at(i), 18, places) {
+      Ok(found) => { move found }
+      Err(_) => { return None }
+    }
+    let number = formats.scaled(fixed)?
+    if (number > 0 && total > most - number) || (number < 0 && total < -most - number) { return None }
+    total = total + number
+  }
+  return Some(formats.unscaled(total, places))
 }
 
 fn group_numbers(rows: view List<Row>, field_name: view String) -> Result<List<Int>, String> {
@@ -2751,6 +3049,48 @@ fn check_path(state: view State, at: Int, path: view List<String>, step: Int) ->
   return Err("{model.name} has no field or relation '{name}'")
 }
 
+// the field a checked path ends in; None for an id or a relation
+fn leaf_field(state: view State, at: Int, path: view List<String>, step: Int) -> Option<Field> {
+  if at < 0 { return None }
+  let model = state.models.at(at)
+  let name = path.at(step).clone()
+  let last = step + 1 == path.len()
+  let column = field_index(model.fields, name)
+  if column >= 0 {
+    if last { return Some(model.fields.at(column).clone()) }
+    return leaf_field(state, model_index(state, model.fields.at(column).target), path, step + 1)
+  }
+  if last { return None }
+  let linked = model_index(state, "{model.name}_{name}")
+  if linked >= 0 && state.models.at(linked).junction {
+    return leaf_field(state, model_index(state, state.models.at(linked).fields.at(1).target), path, step + 1)
+  }
+  return leaf_field(state, model_index(state, name), path, step + 1)
+}
+
+// A value to compare with a field, written as the field stores it when it can be, so that "9.5" finds "9.50" and
+// "2026-01-02T10:00" the moment stored with a space and seconds.
+fn comparable(spec: view Field, value: view String) -> String {
+  var written = value.clone()
+  match spec.kind {
+    Kind.DateTime => {
+      match formats.moment(value) {
+        Some(found) => { written = found.clone() }
+        None => {}
+      }
+    }
+    Kind.Decimal => {
+      match formats.decimal(value, 18, spec.places) {
+        Ok(found) => { written = found.clone() }
+        Err(_) => {}
+      }
+    }
+    Kind.Uuid => { written = value.to_lower() }
+    _ => {}
+  }
+  return move written
+}
+
 fn split_path(path: view String) -> List<String> {
   var out = List<String>.new()
   let parts = path.split("__")
@@ -2778,7 +3118,7 @@ fn compare(a: view String, b: view String) -> Int {
 // rows are added in id order and the sort is stable
 fn compare_entries(a: view Entry, b: view Entry) -> Int { return compare(a.value, b.value) }
 
-fn satisfies(found: view String, lookup: view String, wanted: view String) -> Bool {
+fn satisfies(found: view String, lookup: view String, wanted: view String, decimal: Bool) -> Bool {
   if lookup.eq("exact") { return found.eq(wanted) }
   if lookup.eq("ne") { return !found.eq(wanted) }
   if lookup.eq("iexact") { return found.to_lower().eq(wanted.to_lower()) }
@@ -2794,14 +3134,22 @@ fn satisfies(found: view String, lookup: view String, wanted: view String) -> Bo
     return false
   }
   if found.is_empty() { return false }
-  let order = compare(found, wanted)
+  var order = 0
+  if decimal {
+    match formats.compare_numbers(found, wanted) {
+      Some(result) => { order = result }
+      None => { return false }
+    }
+  } else {
+    order = compare(found, wanted)
+  }
   if lookup.eq("gt") { return order > 0 }
   if lookup.eq("gte") { return order >= 0 }
   if lookup.eq("lt") { return order < 0 }
   return order <= 0
 }
 
-struct Test { path: List<String>, lookup: String, value: String, negated: Bool, group: Int }
+struct Test { path: List<String>, lookup: String, value: String, negated: Bool, group: Int, decimal: Bool }
 
 fn note_at(notes: view List<Note>, name: view String) -> Int {
   for i in 0..notes.len() {
@@ -2826,17 +3174,27 @@ fn note_value(state: view State, at: Int, slot: Int, note: view Note) -> Result<
   var total = 0
   var best = 0
   var seen = false
+  var places = -1
+  match leaf_field(state, at, path, 0) {
+    Some(spec) => { if spec.kind == Kind.Decimal { places = spec.places } }
+    None => {}
+  }
   for i in 0..found.len() {
     if found.at(i).is_empty() { continue }
     var number = 0
-    if !found.at(i).parse_int(number) { return Err("annotation '{note.name}': '{note.field}' is not a number") }
+    if places >= 0 {
+      match formats.scaled(found.at(i)) {
+        Some(units) => { number = units }
+        None => { return Err("annotation '{note.name}': '{note.field}' is not a number") }
+      }
+    } else if !found.at(i).parse_int(number) { return Err("annotation '{note.name}': '{note.field}' is not a number") }
     total = total + number
     if !seen || (note.kind.eq("min") && number < best) || (note.kind.eq("max") && number > best) { best = number }
     seen = true
   }
-  if note.kind.eq("sum") { return Ok("{total}") }
+  if note.kind.eq("sum") { return Ok(formats.unscaled(total, max(places, 0))) }
   if !seen { return Ok(String.new()) }
-  return Ok("{best}")
+  return Ok(formats.unscaled(best, max(places, 0)))
 }
 
 // what a path reaches from a row, an annotation by its name
@@ -2863,7 +3221,7 @@ fn passes(state: view State, at: Int, slot: Int, test: view Test, notes: view Li
     matched = empty == test.value.eq("true")
   } else {
     for i in 0..found.len() {
-      if satisfies(found.at(i), test.lookup, test.value) { matched = true }
+      if satisfies(found.at(i), test.lookup, test.value, test.decimal) { matched = true }
     }
   }
   return Ok(matched != test.negated)
@@ -2981,10 +3339,19 @@ fn narrow(model: view Model, tests: view List<Test>) -> Option<List<Int>> {
     if test.group != 0 || test.negated { continue }
     let at = ordered_over(model, test.path)
     if at < 0 { continue }
+    var wanted = test.value.clone()
+    if model.indexes.at(at).decimal {
+      // only a value with no more places than the column has one scaled form
+      let places = model.fields.at(model.indexes.at(at).column).places
+      match formats.decimal(test.value, 18, places) {
+        Ok(fixed) => { wanted = sort_key(fixed, true) }
+        Err(_) => { continue }
+      }
+    }
     let total = model.indexes.at(at).sorted.len()
     var low = 0
     var high = total
-    if test.lookup.eq("gt") { low = place_of(model.indexes.at(at).sorted, test.value, last) } else if test.lookup.eq("gte") { low = place_of(model.indexes.at(at).sorted, test.value, 0) } else if test.lookup.eq("lt") { high = place_of(model.indexes.at(at).sorted, test.value, 0) } else if test.lookup.eq("lte") { high = place_of(model.indexes.at(at).sorted, test.value, last) } else { continue }
+    if test.lookup.eq("gt") { low = place_of(model.indexes.at(at).sorted, wanted, last) } else if test.lookup.eq("gte") { low = place_of(model.indexes.at(at).sorted, wanted, 0) } else if test.lookup.eq("lt") { high = place_of(model.indexes.at(at).sorted, wanted, 0) } else if test.lookup.eq("lte") { high = place_of(model.indexes.at(at).sorted, wanted, last) } else { continue }
     var ids = List<Int>.new()
     for k in low..high { ids.push(model.indexes.at(at).sorted.at(k).id) }
     sort.stable(ids)
@@ -3051,7 +3418,24 @@ fn sort_keys(state: view State, at: Int, slot: Int, orders: view List<List<Strin
   for i in 0..orders.len() {
     var found = List<String>.new()
     let _ = values_of(state, at, slot, orders.at(i), notes, found)?
-    if found.is_empty() { keys.push(String.new()) } else { keys.push(found.at(0).clone()) }
+    var decimal = false
+    if orders.at(i).len() == 1 && note_at(notes, orders.at(i).at(0)) >= 0 {
+      let note = notes.at(note_at(notes, orders.at(i).at(0)))
+      if !note.kind.eq("count") {
+        var over = split_path(note.path)
+        over.push(note.field.clone())
+        match leaf_field(state, at, over, 0) {
+          Some(spec) => { decimal = spec.kind == Kind.Decimal }
+          None => {}
+        }
+      }
+    } else {
+      match leaf_field(state, at, orders.at(i), 0) {
+        Some(spec) => { decimal = spec.kind == Kind.Decimal }
+        None => {}
+      }
+    }
+    if found.is_empty() { keys.push(String.new()) } else { keys.push(sort_key(found.at(0), decimal)) }
   }
   return Ok(move keys)
 }
@@ -3075,7 +3459,38 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
     if path.len() > 1 && operator(path.at(path.len() - 1)) { lookup = path.remove(path.len() - 1) }
     if !(path.len() == 1 && note_at(query.notes, path.at(0)) >= 0) { let _ = check_path(state, at, path, 0)? }
     if clause.group > groups { groups = clause.group }
-    tests.push(Test { path: move path, lookup: move lookup, value: clause.value.clone(), negated: clause.negated, group: clause.group })
+    var value = clause.value.clone()
+    var decimal = false
+    var target: Option<Field> = None
+    let noted = if path.len() == 1 { note_at(query.notes, path.at(0)) } else { -1 }
+    if noted >= 0 {
+      // an annotation over a decimal field compares as one
+      if !query.notes.at(noted).kind.eq("count") {
+        var over = split_path(query.notes.at(noted).path)
+        over.push(query.notes.at(noted).field.clone())
+        match leaf_field(state, at, over, 0) {
+          Some(spec) => { if spec.kind == Kind.Decimal { target = Some(spec.clone()) } }
+          None => {}
+        }
+      }
+    } else {
+      target = leaf_field(state, at, path, 0)
+    }
+    match target {
+      Some(spec) => {
+        decimal = spec.kind == Kind.Decimal
+        if lookup.eq("in") {
+          var items = List<String>.new()
+          let parts = clause.value.split(",")
+          for k in 0..parts.len() { items.push(comparable(spec, String.from(parts.at(k)))) }
+          value = items.join(",")
+        } else if operator(lookup) && !lookup.eq("isnull") && !lookup.contains("contains") && !lookup.ends_with("with") {
+          value = comparable(spec, clause.value)
+        }
+      }
+      None => {}
+    }
+    tests.push(Test { path: move path, lookup: move lookup, value: move value, negated: clause.negated, group: clause.group, decimal: decimal })
   }
   var orders = List<List<String>>.new()
   var descending = List<Bool>.new()
@@ -3155,7 +3570,117 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
     out.push(Sorted { keys: kept.at(i).keys.clone(), row: move row })
     i = i + 1
   }
+  if !query.ahead.is_empty() {
+    var rows = List<Row>.new()
+    for k in 0..out.len() { rows.push(out.at(k).row.clone()) }
+    for k in 0..query.ahead.len() { let _ = prefetch(state, at, rows, split_path(query.ahead.at(k)), 0)? }
+    for k in 0..out.len() { out[k].row = rows.at(k).clone() }
+  }
   return Ok(move out)
+}
+
+fn linked_at(row: view Row, name: view String) -> Int {
+  for i in 0..row.linked.len() {
+    if row.linked.at(i).name.eq(name) { return i }
+  }
+  return -1
+}
+
+// Give each of `rows`, of the model at `at`, the rows `path[step]` reaches from it, then go on along the path with
+// all of those together. Each relation is read once, whatever the number of rows.
+fn prefetch(state: view State, at: Int, rows: mut List<Row>, path: view List<String>, step: Int) -> Result<Bool, String> {
+  let model = state.models.at(at)
+  let name = path.at(step).clone()
+  let column = field_index(model.fields, name)
+  let junction = model_index(state, "{model.name}_{name}")
+  var target = -1
+  // the kind of relation: 0 a reference, 1 many-to-many, 2 the models referring to this one
+  var kind = 0
+  var back = -1
+  if column >= 0 {
+    match model.fields.at(column).kind {
+      Kind.Reference => { target = model_index(state, model.fields.at(column).target) }
+      _ => {}
+    }
+  } else if junction >= 0 && state.models.at(junction).junction {
+    kind = 1
+    target = model_index(state, state.models.at(junction).fields.at(1).target)
+  } else {
+    let other = model_index(state, name)
+    if other >= 0 {
+      let fields = state.models.at(other).fields.clone()
+      for f in 0..fields.len() {
+        if back < 0 && fields.at(f).kind == Kind.Reference && fields.at(f).target.eq(model.name) {
+          back = f
+          target = other
+          kind = 2
+        }
+      }
+    }
+  }
+  if target < 0 { return Err("{model.name} has no relation '{name}'") }
+  let reached = state.models.at(target)
+  // without an index over the reference, one read of the referring rows serves every row
+  var holders = Map<String, List<Int>>.new()
+  let scan = kind == 2 && index_of(reached, back) < 0
+  if scan {
+    for r in 0..reached.rows.len() {
+      let key = reached.rows.at(r).values.at(back).clone()
+      let found = holders.find(key)
+      var ids = List<Int>.new()
+      if found >= 0 { ids = holders.vals.at(found).clone() }
+      ids.push(reached.rows.at(r).id)
+      if found >= 0 { holders.vals.set(found, move ids) } else { holders.insert(key.clone(), move ids) }
+    }
+  }
+  var next = List<Row>.new()
+  var counts = List<Int>.new()
+  for i in 0..rows.len() {
+    let held = linked_at(rows.at(i), name)
+    // already there, from a path with the same beginning
+    if held >= 0 {
+      counts.push(rows.at(i).linked.at(held).rows.len())
+      for k in 0..rows.at(i).linked.at(held).rows.len() { next.push(rows.at(i).linked.at(held).rows.at(k).clone()) }
+      continue
+    }
+    var ids = List<Int>.new()
+    let key = "{rows.at(i).id}"
+    if kind == 0 {
+      let slot = row_index(model, rows.at(i).id)
+      var id = 0
+      if slot >= 0 && model.rows.at(slot).values.at(column).parse_int(id) { ids.push(id) }
+    } else if kind == 1 {
+      let link = state.models.at(junction)
+      let links = ids_with(link, 0, key)
+      for k in 0..links.len() {
+        var id = 0
+        if link.rows.at(row_index(link, links.at(k))).values.at(1).parse_int(id) { ids.push(id) }
+      }
+    } else if scan {
+      let found = holders.find(key)
+      if found >= 0 { ids = holders.vals.at(found).clone() }
+    } else {
+      ids = ids_with(reached, back, key)
+    }
+    var count = 0
+    for k in 0..ids.len() {
+      let slot = row_index(reached, ids.at(k))
+      if slot < 0 { continue }
+      next.push(make_row(reached, reached.rows.at(slot)))
+      count = count + 1
+    }
+    counts.push(count)
+  }
+  if step + 1 < path.len() { let _ = prefetch(state, target, next, path, step + 1)? }
+  var from = 0
+  for i in 0..rows.len() {
+    var found = List<Row>.new()
+    for k in from..from + counts.at(i) { found.push(next.at(k).clone()) }
+    from = from + counts.at(i)
+    let held = linked_at(rows.at(i), name)
+    if held >= 0 { rows[i].linked[held].rows = move found } else { rows[i].linked.push(Linked { name: name.clone(), rows: move found }) }
+  }
+  return Ok(true)
 }
 
 // stable: equal rows keep their order

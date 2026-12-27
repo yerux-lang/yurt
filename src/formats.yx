@@ -1,0 +1,176 @@
+// The one text each stored value has, shared by `db` and `sqlorm`: days, moments, exact decimals and UUIDs.
+
+/// Whether `value` is a day of the calendar written "YYYY-MM-DD".
+pub fn is_day(value: view String) -> Bool {
+  if value.len() != 10 { return false }
+  var year = 0
+  var month = 0
+  var day = 0
+  for i in 0..10 {
+    let b = value.byte(i)
+    if i == 4 || i == 7 {
+      if b != 45 { return false }
+      continue
+    }
+    if b < 48 || b > 57 { return false }
+    if i < 4 { year = year * 10 + b - 48 }
+    else if i < 7 { month = month * 10 + b - 48 }
+    else { day = day * 10 + b - 48 }
+  }
+  if month < 1 || month > 12 || day < 1 { return false }
+  var last = 31
+  if month == 4 || month == 6 || month == 9 || month == 11 { last = 30 }
+  if month == 2 {
+    last = 28
+    if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { last = 29 }
+  }
+  return day <= last
+}
+
+// two digits from `at`, -1 when they are not digits
+fn two(value: view String, at: Int) -> Int {
+  let a = value.byte(at)
+  let b = value.byte(at + 1)
+  if a < 48 || a > 57 || b < 48 || b > 57 { return -1 }
+  return (a - 48) * 10 + b - 48
+}
+
+/// A moment as "YYYY-MM-DD HH:MM:SS", in UTC. Takes a space or "T" between day and time, the seconds or not, a
+/// final "Z", or a day alone (its midnight). Offsets and fractions of a second are refused.
+pub fn moment(value: view String) -> Option<String> {
+  var size = value.len()
+  if size > 10 && value.byte(size - 1) == 90 { size = size - 1 }
+  if size != 10 && size != 16 && size != 19 { return None }
+  let day = String.from(value.slice(0, 10))
+  if !is_day(day) { return None }
+  if size == 10 {
+    if value.len() != 10 { return None }
+    return Some("{day} 00:00:00")
+  }
+  let mark = value.byte(10)
+  if mark != 32 && mark != 84 { return None }
+  let hour = two(value, 11)
+  let minute = two(value, 14)
+  var second = 0
+  if value.byte(13) != 58 || hour < 0 || hour > 23 || minute < 0 || minute > 59 { return None }
+  if size == 19 {
+    second = two(value, 17)
+    if value.byte(16) != 58 || second < 0 || second > 59 { return None }
+  }
+  let time = String.from(value.slice(11, 16))
+  let tail = if second < 10 { "0{second}" } else { "{second}" }
+  return Some("{day} {time}:{tail}")
+}
+
+struct Number { negative: Bool, whole: String, part: String }
+
+// the digits of a decimal number, without leading zeros of the whole part nor trailing ones of the fraction
+fn parts(value: view String) -> Option<Number> {
+  var at = 0
+  var negative = false
+  if value.len() > 0 && (value.byte(0) == 45 || value.byte(0) == 43) {
+    negative = value.byte(0) == 45
+    at = 1
+  }
+  var whole = String.new()
+  var part = String.new()
+  var point = false
+  var digits = 0
+  for i in at..value.len() {
+    let b = value.byte(i)
+    if b == 46 {
+      if point { return None }
+      point = true
+      continue
+    }
+    if b < 48 || b > 57 { return None }
+    digits = digits + 1
+    if point { part.push_byte(b) } else if !whole.is_empty() || b != 48 { whole.push_byte(b) }
+  }
+  if digits == 0 { return None }
+  var end = part.len()
+  while end > 0 && part.byte(end - 1) == 48 { end = end - 1 }
+  part = String.from(part.slice(0, end))
+  if whole.is_empty() && part.is_empty() { negative = false }
+  return Some(Number { negative: negative, whole: move whole, part: move part })
+}
+
+/// `value` with exactly `places` decimals, such as "-12.50". At most `digits` digits in all, 18 at the most.
+pub fn decimal(value: view String, digits: Int, places: Int) -> Result<String, String> {
+  let number = match parts(value) {
+    Some(found) => { move found }
+    None => { return Err("enter a number") }
+  }
+  if number.part.len() > places { return Err("at most {places} decimal places") }
+  if number.whole.len() > digits - places { return Err("at most {digits - places} digits before the point") }
+  var out = String.new()
+  if number.negative { out.push_str("-") }
+  if number.whole.is_empty() { out.push_str("0") } else { out.push_str(number.whole) }
+  if places > 0 {
+    out.push_str(".")
+    out.push_str(number.part)
+    for i in number.part.len()..places { out.push_str("0") }
+  }
+  return Ok(move out)
+}
+
+/// -1, 0 or 1 as the number `a` is below, equal to or above `b`; None when one of them is not a number.
+pub fn compare_numbers(a: view String, b: view String) -> Option<Int> {
+  let x = parts(a)?
+  let y = parts(b)?
+  if x.negative != y.negative {
+    if x.negative { return Some(-1) }
+    return Some(1)
+  }
+  var order = 0
+  if x.whole.len() != y.whole.len() {
+    order = if x.whole.len() < y.whole.len() { -1 } else { 1 }
+  } else {
+    order = x.whole.cmp(y.whole)
+    // fractions without trailing zeros compare as text
+    if order == 0 { order = x.part.cmp(y.part) }
+  }
+  if order < 0 { order = -1 }
+  if order > 0 { order = 1 }
+  if x.negative { order = -order }
+  return Some(order)
+}
+
+/// The whole number a text written by `decimal` stands for in its smallest unit: "12.50" is 1250.
+pub fn scaled(value: view String) -> Option<Int> {
+  var number = 0
+  let digits = value.replace(".", "")
+  if digits.is_empty() || !digits.parse_int(number) { return None }
+  return Some(number)
+}
+
+/// The reverse of `scaled`: 1250 with 2 places is "12.50".
+pub fn unscaled(number: Int, places: Int) -> String {
+  if places <= 0 { return "{number}" }
+  var digits = "{number}"
+  var sign = ""
+  if digits.starts_with("-") {
+    sign = "-"
+    digits = String.from(digits.slice(1, digits.len()))
+  }
+  while digits.len() <= places { digits = "0{digits}" }
+  let cut = digits.len() - places
+  let whole = String.from(digits.slice(0, cut))
+  let part = String.from(digits.slice(cut, digits.len()))
+  return "{sign}{whole}.{part}"
+}
+
+/// A UUID in lower case with its four hyphens, None when `value` is not one.
+pub fn uuid(value: view String) -> Option<String> {
+  if value.len() != 36 { return None }
+  let lower = value.to_lower()
+  for i in 0..36 {
+    let b = lower.byte(i)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if b != 45 { return None }
+      continue
+    }
+    if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return None }
+  }
+  return Some(move lower)
+}
