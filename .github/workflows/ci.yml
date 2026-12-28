@@ -6,6 +6,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    # a whole run takes about 75 minutes; stop one that hangs
+    timeout-minutes: 120
     env:
       YERUX_VERSION: ${{ vars.YERUX_VERSION || '3.11.0' }}
     steps:
