@@ -2,6 +2,8 @@
 # Test the library and run the local examples without starting listeners.
 set -euo pipefail
 cd "$(dirname "$0")"
+# what one process saved in SQLite is read by another (needs libsqlite3.so.0)
+bash tools/restart_test.sh
 python3 -I docs/check_snippets.py
 # the public API is what docs/API.txt says (regenerate with `bash tools/api.sh > docs/API.txt`)
 diff -u docs/API.txt <(bash tools/api.sh)

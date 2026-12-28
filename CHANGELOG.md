@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 1.3.0
+
+Needs Yerux 3.11.0 or newer.
+
+- `sqlitedb` (new, experimental): `sqlitedb.open(file)` keeps a `db.Database` in an SQLite file through
+  `std.sqlite`, with the same migrations. Only programs that import it need `libsqlite3.so.0`.
+- Nothing changes for `db.memory`, `db.open`, `db.open_shared` or `db.open_sql`.
+
 ## 1.2.0
 
 - `db`: `get_or_create`, `update_or_create` and `bulk_create` (all or none, one commit).

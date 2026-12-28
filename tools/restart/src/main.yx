@@ -1,0 +1,52 @@
+// The two halves of tools/restart_test.sh: `write FILE` commits and then waits to be killed inside a second
+// transaction, `read FILE` is a new process that must find the committed row and nothing else.
+import yurt
+import yurt.db
+import yurt.sqlitedb
+import std.env
+import std.io
+import std.time
+
+fn plan() -> List<db.Migration> {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("title"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("note"), move fields))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001_note", move ops))
+  return move out
+}
+
+fn add(database: view db.Database, title: view String) -> Bool {
+  var pairs = List < (String, String) >.new()
+  pairs.push((String.from("title"), title.clone()))
+  return database.insert("note", pairs).is_ok()
+}
+
+fn step(mode: view String, path: view String) -> Result<Bool, String> {
+  let database = sqlitedb.open(path)?
+  let _ = database.migrate(plan())?
+  if mode.eq("write") {
+    if !add(database, "kept") { return Err("insert failed") }
+    return database.atomic(|copy| {
+      let _ = add(copy, "never committed")
+      let shown = io.write_stdout("ready\n")
+      time.sleep_ms(60000)
+      return Ok(true)
+    })
+  }
+  if database.count("note") != 1 { return Ok(false) }
+  match database.get("note", 1) {
+    Some(row) => { return Ok(row.text("title").eq("kept")) }
+    None => { return Ok(false) }
+  }
+}
+
+fn main() {
+  let args = env.args()
+  if args.len() != 3 { print("usage: restart write|read FILE"); return }
+  match step(args.at(1), args.at(2)) {
+    Ok(found) => { print("found {found}") }
+    Err(problem) => { print(problem) }
+  }
+}

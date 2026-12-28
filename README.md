@@ -4,15 +4,15 @@
 
 A small Django-style web toolkit over `std.http.server`: models with versioned migrations, a generated admin, accounts with roles, validated forms, named routes, template inheritance, signed sessions, middleware and an in-process test client.
 
-Current version: **1.2.0** ([changes](CHANGELOG.md)).
+Current version: **1.3.0** ([changes](CHANGELOG.md)).
 
 ## Install and take the tour
 
-Install Yerux 3.5.0 or newer. Add the pinned release to your manifest and run `yerux lock`.
+Install Yerux 3.11.0 or newer. Add the pinned release to your manifest and run `yerux lock`.
 
 ```toml
 [dependencies]
-yurt = { git = "https://github.com/yerux-lang/yurt.git", tag = "v1.2.0" }
+yurt = { git = "https://github.com/yerux-lang/yurt.git", tag = "v1.3.0" }
 ```
 
 New here? Follow the [polls tutorial](docs/polls/README.md), in seven parts, or start a project:
@@ -107,6 +107,11 @@ written by Yurt 0.6 are converted when opened.
 
 `db.open_sql("app.sqlorm")` keeps the same database in `std.sql` tables instead (experimental, one process):
 `accounts`, `forms`, `rest` and the admin work unchanged. See [one database](docs/SQL.md#one-database-for-yurtdb-and-sqlorm).
+
+`sqlitedb.open("app.sqlite")` (module `yurt.sqlitedb`, experimental) keeps the same `db.Database` in an SQLite file
+through `std.sqlite`: the migrations of `db` run unchanged, each commit is one SQLite transaction with bound values
+and one process holds the file. Rows are still read into memory on open. Only a program that imports the module needs
+`libsqlite3.so.0`. To move an existing database, `migrate` the new one and `load_dump` the `dump` of the old.
 
 `db.open` takes the database for one process (it keeps an empty `<path>.owner` beside it to lock), and a
 second open is refused. When several processes need it (a

@@ -361,7 +361,11 @@ struct Core {
   seen_wal: Atomic<Int>,
   /// of a database opened with `open_sql`: the store that holds it, instead of a snapshot and a log
   mirror: Option<Shared<Locked<orm.Store>>>,
+  /// of a database opened with `open_stored`: where commits are written instead
+  external: Option<External>,
 }
+
+struct External { target: String, save: shared fn(view String, view Commit) -> Result<Bool, String> }
 
 /// A handle to the database; `handle()` gives another one to the same data.
 pub struct Database { core: Shared<Core> }
@@ -415,6 +419,7 @@ fn core_locked(state: State, path: view String, rounds: Int, owner: Option<filel
       seen_epoch: Atomic<Int>.new(-1),
       seen_wal: Atomic<Int>.new(0),
       mirror: None,
+      external: None,
     })
   }
 }
@@ -439,6 +444,7 @@ fn draft_of(state: State, rounds: Int) -> Database {
       seen_epoch: Atomic<Int>.new(-1),
       seen_wal: Atomic<Int>.new(0),
       mirror: None,
+      external: None,
     })
   }
 }
@@ -549,7 +555,122 @@ fn with_mirror(database: view Database, mirror: Shared<Locked<orm.Store>>) -> Sh
     seen_epoch: Atomic<Int>.new(-1),
     seen_wal: Atomic<Int>.new(0),
     mirror: Some(move mirror),
+    external: None,
   })
+}
+
+// ---- a store of another module (see `sqlitedb`) ----
+
+/// One row written (`values`, in the order of the model's fields) or removed by a commit.
+pub struct Change { model: String, id: Int, removed: Bool, values: List<String> }
+
+/// What a commit asks a store to write. With `schema`, that text and `changes` (every row) replace all the store
+/// holds; without it, `changes` are applied in order. All of it, or nothing.
+pub struct Commit { schema: Option<String>, changes: List<Change> }
+
+/// What a store holds: its schema text (None when new), every row, the rows of a model in order of id, and the
+/// next id it has seen for each model.
+pub struct Image { schema: Option<String>, rows: List<Change>, next_ids: List<(String, Int)> }
+
+/// The database kept by a store: `load` reads it once and `save` writes each commit, both given `target`. This
+/// process holds `<target>.owner` while the database is open: a second opening fails.
+pub fn open_stored(target: view String, load: shared fn(view String) -> Result<Image, String>, save: shared fn(view String, view Commit) -> Result<Bool, String>) -> Result<Database, String> {
+  if target.is_empty() { return Err("the database needs a path") }
+  let owner = filelock.open("{target}.owner")?
+  if !owner.write_lock(0) { return Err("{target} is in use by another process") }
+  let image = load(target)?
+  let state = restore(image)?
+  return Ok(Database { core: Shared.new(Core {
+    state: Locked.new(move state),
+    writing: Atomic<Bool>.new(false),
+    path: String.new(),
+    rounds: 600000,
+    hooks: Locked.new(List<Hook>.new()),
+    logged: Atomic<Int>.new(0),
+    compact_after: Atomic<Int>.new(1000),
+    torn: Atomic<Bool>.new(false),
+    durable: Atomic<Bool>.new(true),
+    recording: false,
+    journal: Locked.new(List<String>.new()),
+    owner: Some(move owner),
+    gate: None,
+    seen_epoch: Atomic<Int>.new(-1),
+    seen_wal: Atomic<Int>.new(0),
+    mirror: None,
+    external: Some(External { target: target.clone(), save: save.clone() }),
+  }) })
+}
+
+// the state a store holds; nothing it says is taken on trust
+fn restore(image: view Image) -> Result<State, String> {
+  var state = empty_state()
+  match image.schema {
+    Some(found) => { state = decode(found)? }
+    None => {
+      if !image.rows.is_empty() { return Err("damaged database file: rows without a schema") }
+      return Ok(move state)
+    }
+  }
+  var at = -1
+  for i in 0..image.rows.len() {
+    let row = image.rows.at(i)
+    if at < 0 || !state.models.at(at).name.eq(row.model) {
+      at = -1
+      for m in 0..state.models.len() { if state.models.at(m).name.eq(row.model) { at = m } }
+      if at < 0 { return Err("damaged database file: a row of an unknown model") }
+    }
+    if row.values.len() != state.models.at(at).fields.len() { return Err("damaged database file: row of the wrong size") }
+    let count = state.models.at(at).rows.len()
+    if row.id < 1 || (count > 0 && state.models.at(at).rows.at(count - 1).id >= row.id) {
+      return Err("damaged database file: a bad row id")
+    }
+    state.models[at].rows.push(Stored { id: row.id, values: row.values.clone() })
+    if state.models.at(at).next_id <= row.id { state.models[at].next_id = row.id + 1 }
+  }
+  for i in 0..image.next_ids.len() {
+    for m in 0..state.models.len() {
+      if state.models.at(m).name.eq(image.next_ids.at(i).0) && state.models.at(m).next_id < image.next_ids.at(i).1 {
+        state.models[m].next_id = image.next_ids.at(i).1
+      }
+    }
+  }
+  reindex(state)
+  return Ok(move state)
+}
+
+// everything in `state`, as a commit that replaces what the store holds
+fn whole_commit(state: view State) -> Commit {
+  var schema = state.clone()
+  for m in 0..schema.models.len() { schema.models[m].rows.clear() }
+  var changes = List<Change>.new()
+  for m in 0..state.models.len() {
+    let model = state.models.at(m)
+    for r in 0..model.rows.len() {
+      changes.push(Change { model: model.name.clone(), id: model.rows.at(r).id, removed: false, values: model.rows.at(r).values.clone() })
+    }
+  }
+  return Commit { schema: Some(encode(schema)), changes: move changes }
+}
+
+// the changes of one commit, from the lines `append` writes to a log
+fn row_commit(lines: view List<String>) -> Result<Commit, String> {
+  var changes = List<Change>.new()
+  for i in 0..lines.len() {
+    let entry = match json.parse("{{{lines.at(i)}}}") {
+      Ok(value) => { move value }
+      Err(_) => { return Err("a change could not be read back") }
+    }
+    let model = string_of(entry, "m")?
+    match json.get_int(entry, "del") {
+      Some(id) => { changes.push(Change { model: move model, id: id, removed: true, values: List<String>.new() }) }
+      None => {
+        let id = int_of(entry, "id")?
+        let values = string_items(entry, "v")?
+        changes.push(Change { model: move model, id: id, removed: false, values: move values })
+      }
+    }
+  }
+  return Ok(Commit { schema: None, changes: move changes })
 }
 
 // a name of `db` as a table or column of `sqlorm`, which refuses words of SQL and very long names
@@ -1540,6 +1661,14 @@ fn publish(core: view Shared<Core>, next: mut State) -> Result<Bool, String> {
     }
     None => {}
   }
+  match core.get().external {
+    Some(external) => {
+      let commit = whole_commit(next)
+      let save = external.save.clone()
+      let _ = save(external.target, commit)?
+    }
+    None => {}
+  }
   let _ = store(core.get().path, next)?
   if !core.get().path.is_empty() {
     // if a crash keeps them, their generation says they are old
@@ -1559,7 +1688,7 @@ fn publish(core: view Shared<Core>, next: mut State) -> Result<Bool, String> {
 
 fn rewrite(core: view Shared<Core>) -> Result<Bool, String> {
   // a store has no log to fold
-  if core.get().mirror.is_some() { return Ok(true) }
+  if core.get().mirror.is_some() || core.get().external.is_some() { return Ok(true) }
   var next = snapshot(core)
   return publish(core, next)
 }
@@ -1631,6 +1760,14 @@ fn append(core: view Shared<Core>, lines: view List<String>) -> Result<Bool, Str
     Some(mirror) => {
       let unused = empty_state()
       return mirrored(mirror, false, unused, lines)
+    }
+    None => {}
+  }
+  match core.get().external {
+    Some(external) => {
+      let commit = row_commit(lines)?
+      let save = external.save.clone()
+      return save(external.target, commit)
     }
     None => {}
   }

@@ -1,0 +1,135 @@
+// The database of `db` kept by `sqlitedb`: reopening, transactions, migrations, hostile input and damaged files.
+import db
+import sqlitedb
+import std.fs
+import std.sqlite
+
+fn scratch(name: view String) -> String {
+  let path = "/tmp/yurt-sqlite-{name}.db"
+  let _ = fs.remove_file(path)
+  let _ = fs.remove_file("{path}.owner")
+  return path
+}
+
+fn plan() -> List<db.Migration> {
+  var fields = List<db.Field>.new()
+  fields.push(db.text("title").distinct())
+  fields.push(db.integer("stars"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("note"), move fields))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001_note", move ops))
+  return move out
+}
+
+fn longer() -> List<db.Migration> {
+  var out = plan()
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.AddField(String.from("note"), db.text("body").optional()))
+  out.push(db.migration("0002_body", move ops))
+  return move out
+}
+
+fn add(database: view db.Database, title: view String) -> Int {
+  var pairs = List < (String, String) >.new()
+  pairs.push((String.from("title"), title.clone()))
+  pairs.push((String.from("stars"), "1"))
+  return database.insert("note", pairs).unwrap()
+}
+
+fn fill(path: view String) {
+  let database = sqlitedb.open(path).unwrap()
+  assert(database.migrate(plan()).unwrap() == 1)
+  assert(add(database, "first") == 1)
+  assert(add(database, "second") == 2)
+  assert(add(database, "third") == 3)
+  assert(database.delete("note", 3).unwrap())
+  var pairs = List < (String, String) >.new()
+  pairs.push((String.from("stars"), "5"))
+  assert(database.update("note", 1, pairs).is_ok())
+}
+
+test "rows, deletions and ids come back after the file is closed and opened again" {
+  let path = scratch("reopen")
+  fill(path)
+  let database = sqlitedb.open(path).unwrap()
+  assert(database.migrate(plan()).unwrap() == 0)
+  assert(database.count("note") == 2)
+  assert(database.get("note", 1).unwrap().int("stars") == 5)
+  assert(database.get("note", 3).is_none())
+  // the id of a deleted row is not used again
+  assert(add(database, "fourth") == 4)
+}
+
+fn grow(path: view String) {
+  let database = sqlitedb.open(path).unwrap()
+  assert(database.migrate(longer()).unwrap() == 1)
+}
+
+test "a later migration keeps the rows" {
+  let path = scratch("migrate")
+  fill(path)
+  grow(path)
+  let database = sqlitedb.open(path).unwrap()
+  assert(database.migrate(longer()).unwrap() == 0)
+  assert(database.count("note") == 2)
+  assert(database.get("note", 2).unwrap().text("title").eq("second"))
+  assert(database.migrate(plan()).is_err())
+}
+
+fn hold(path: view String) {
+  let database = sqlitedb.open(path).unwrap()
+  assert(sqlitedb.open(path).is_err())
+  assert(database.migrate(plan()).is_ok())
+  let undone = database.atomic(|copy| {
+    let _ = add(copy, "never")
+    return Err("no")
+  })
+  assert(undone.is_err())
+  let done = database.atomic(|copy| {
+    let _ = add(copy, "x'); DROP TABLE yurt_rows; --")
+    let _ = add(copy, "' OR '1'='1 \" \\ día ✓")
+    return Ok(true)
+  })
+  assert(done.is_ok())
+}
+
+test "a failed transaction writes nothing, and hostile text stays text" {
+  let path = scratch("hostile")
+  hold(path)
+  let database = sqlitedb.open(path).unwrap()
+  assert(database.count("note") == 2)
+  assert(database.get("note", 1).unwrap().text("title").eq("x'); DROP TABLE yurt_rows; --"))
+  assert(database.get("note", 2).unwrap().text("title").eq("' OR '1'='1 \" \\ día ✓"))
+}
+
+fn damage(path: view String, statement: view String) {
+  var conn = sqlite.open(path).unwrap()
+  assert(conn.execute(statement).is_ok())
+}
+
+test "damaged and hostile files are refused" {
+  assert(sqlitedb.open("").is_err())
+  assert(sqlitedb.open(":memory:").is_err())
+  let garbage = scratch("garbage")
+  var noise = String.new()
+  for i in 0..8192 { noise.push_byte((i * 31 + 7) % 256) }
+  let _ = fs.write(garbage, noise)
+  assert(sqlitedb.open(garbage).is_err())
+  let statements = [
+    "UPDATE yurt_rows SET data = 'not json'",
+    "UPDATE yurt_rows SET data = '{{\"v\":[\"one\"]}}'",
+    "UPDATE yurt_rows SET data = '{{\"v\":[1,2]}}'",
+    "UPDATE yurt_rows SET model = 'nobody'",
+    "UPDATE yurt_rows SET id = -id",
+    "UPDATE yurt_meta SET value = 'broken' WHERE key = 'schema'",
+    "UPDATE yurt_meta SET value = '2' WHERE key = 'format'",
+    "DELETE FROM yurt_meta WHERE key = 'schema'",
+  ]
+  for i in 0..8 {
+    let path = scratch("damaged")
+    fill(path)
+    damage(path, statements[i])
+    assert(sqlitedb.open(path).is_err())
+  }
+}

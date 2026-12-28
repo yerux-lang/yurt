@@ -1,0 +1,151 @@
+// Optional persistence of `db` in an SQLite file, on `std.sqlite` (Yerux 3.11.0 or newer). Only a program that
+// imports this module needs libsqlite3.so.0. Rows and schema are read into memory on open, where reads and checks
+// happen, and each commit is one SQLite transaction. Every value goes in as a bound parameter; the SQL text of
+// this module is fixed.
+import db
+import std.json
+import std.sqlite
+
+// The layout of the tables. A later layout gets the next number and the statements that bring this one to it.
+const FORMAT: Int = 1
+const PAGE: Int = 2000
+
+/// The database kept in the SQLite file `file`: the same `db.Database`, so migrations, accounts, forms, REST and
+/// the generated admin work on it unchanged. One process holds it: a second `open` fails. To move a database kept
+/// by `db.open`, call `migrate` on this one and then `load_dump` with the other's `dump`.
+pub fn open(file: view String) -> Result<db.Database, String> {
+  if file.eq(":memory:") { return Err("the database needs a file") }
+  return db.open_stored(file, load, save)
+}
+
+fn said<T>(result: Result<T, sqlite.Error>) -> Result<T, String> {
+  match move result {
+    Ok(value) => { return Ok(move value) }
+    Err(e) => { return Err("{e}") }
+  }
+}
+
+fn connect(file: view String) -> Result<sqlite.Database, String> {
+  var conn = said(sqlite.open(file))?
+  // the write lock is taken at once; the transaction is undone if the connection closes before COMMIT
+  let _ = said(conn.execute("BEGIN IMMEDIATE"))?
+  let _ = said(conn.execute("CREATE TABLE IF NOT EXISTS yurt_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"))?
+  let _ = said(conn.execute("CREATE TABLE IF NOT EXISTS yurt_rows (model TEXT NOT NULL, id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (model, id))"))?
+  let _ = said(conn.execute("CREATE TABLE IF NOT EXISTS yurt_ids (model TEXT PRIMARY KEY, next INTEGER NOT NULL)"))?
+  let found = note(conn, "format")?
+  match found {
+    Some(number) => {
+      if !number.eq("{FORMAT}") { return Err("the file has a layout this version of Yurt does not know") }
+    }
+    None => { keep(conn, "format", "{FORMAT}")? }
+  }
+  return Ok(move conn)
+}
+
+fn note(conn: mut sqlite.Database, key: view String) -> Result<Option<String>, String> {
+  var a = sqlite.args()
+  a.add(sqlite.text(key))
+  let rows = said(conn.query_with("SELECT value FROM yurt_meta WHERE key = ?", a))?
+  if rows.len() == 0 { return Ok(None) }
+  return Ok(Some(rows.get_text(0, 0)))
+}
+
+fn keep(conn: mut sqlite.Database, key: view String, value: view String) -> Result<Bool, String> {
+  var a = sqlite.args()
+  a.add(sqlite.text(key))
+  a.add(sqlite.text(value))
+  let _ = said(conn.execute_with("INSERT INTO yurt_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", a))?
+  return Ok(true)
+}
+
+fn encode(values: view List<String>) -> String {
+  var items = List<json.Value>.new()
+  for i in 0..values.len() { items.push(json.Value.Str(values.at(i).clone())) }
+  var record = json.record()
+  record.put("v", json.Value.Arr(move items))
+  return json.to_string(record.value())
+}
+
+fn decode(data: view String) -> Result<List<String>, String> {
+  let value = match json.parse(data) {
+    Ok(found) => { move found }
+    Err(_) => { return Err("damaged database file: a row is not JSON") }
+  }
+  var out = List<String>.new()
+  let items = json.get(value, "v")
+  match items {
+    Some(json.Value.Arr(list)) => {
+      for i in 0..list.len() {
+        match list.at(i) {
+          json.Value.Str(text) => { out.push(text.clone()) }
+          _ => { return Err("damaged database file: a row holds something other than text") }
+        }
+      }
+    }
+    _ => { return Err("damaged database file: a row without values") }
+  }
+  return Ok(move out)
+}
+
+fn load(file: view String) -> Result<db.Image, String> {
+  var conn = connect(file)?
+  let schema = note(conn, "schema")?
+  var rows = List<db.Change>.new()
+  var model = String.new()
+  var id = 0
+  var page = said(conn.prepare("SELECT model, id, data FROM yurt_rows WHERE model > ? OR (model = ? AND id > ?) ORDER BY model, id LIMIT {PAGE}"))?
+  var first = true
+  while true {
+    var a = sqlite.args()
+    // every model name sorts after "", so the first page starts at the beginning
+    a.add(sqlite.text(model))
+    a.add(sqlite.text(model))
+    a.add(sqlite.int(id))
+    let found = said(page.query(a))?
+    for i in 0..found.len() {
+      model = found.get_text(i, 0)
+      id = found.get_int(i, 1)
+      let values = decode(found.get_text(i, 2))?
+      rows.push(db.Change { model: model.clone(), id: id, removed: false, values: move values })
+    }
+    if found.len() < PAGE { break }
+  }
+  var next_ids = List<(String, Int)>.new()
+  let counters = said(conn.query("SELECT model, next FROM yurt_ids"))?
+  for i in 0..counters.len() { next_ids.push((counters.get_text(i, 0), counters.get_int(i, 1))) }
+  let _ = said(conn.execute("COMMIT"))?
+  return Ok(db.Image { schema: move schema, rows: move rows, next_ids: move next_ids })
+}
+
+fn save(file: view String, commit: view db.Commit) -> Result<Bool, String> {
+  var conn = connect(file)?
+  match commit.schema {
+    Some(schema) => {
+      let _ = said(conn.execute("DELETE FROM yurt_rows"))?
+      let _ = said(conn.execute("DELETE FROM yurt_ids"))?
+      keep(conn, "schema", schema)?
+    }
+    None => {}
+  }
+  var put = said(conn.prepare("INSERT INTO yurt_rows (model, id, data) VALUES (?, ?, ?) ON CONFLICT (model, id) DO UPDATE SET data = excluded.data"))?
+  var remove = said(conn.prepare("DELETE FROM yurt_rows WHERE model = ? AND id = ?"))?
+  var count = said(conn.prepare("INSERT INTO yurt_ids (model, next) VALUES (?, ?) ON CONFLICT (model) DO UPDATE SET next = max(next, excluded.next)"))?
+  for i in 0..commit.changes.len() {
+    let change = commit.changes.at(i)
+    var a = sqlite.args()
+    a.add(sqlite.text(change.model))
+    a.add(sqlite.int(change.id))
+    if change.removed {
+      let _ = said(remove.execute(a))?
+    } else {
+      a.add(sqlite.text(encode(change.values)))
+      let _ = said(put.execute(a))?
+      var b = sqlite.args()
+      b.add(sqlite.text(change.model))
+      b.add(sqlite.int(change.id + 1))
+      let _ = said(count.execute(b))?
+    }
+  }
+  let _ = said(conn.execute("COMMIT"))?
+  return Ok(true)
+}

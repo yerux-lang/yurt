@@ -433,6 +433,7 @@ sqladmin: struct Site
 sqlforms: fn model_data(model: view orm.Model, include: view List<String>, pairs: view List<(String, String)>) -> Result<List<(String, String)>, validation.Errors>
 sqlforms: fn model_form(store: mut orm.Store, model: view String, include: view List<String>, current: view List<(String, String)>, errors: view validation.Errors, token: view String, action: view String) -> String
 sqlforms: fn save_model(store: mut orm.Store, model: view String, id: Int, include: view List<String>, pairs: view List<(String, String)>) -> Result<Int, validation.Errors>
+sqlitedb: fn open(file: view String) -> Result<db.Database, String>
 sqlorm: Column.fn choices(view self, values: List<String>) -> Column
 sqlorm: Column.fn distinct(view self) -> Column
 sqlorm: Column.fn indexed(view self) -> Column
