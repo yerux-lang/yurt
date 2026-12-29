@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.5.0
+
 - `db`: field type `float` (`db.float`, `Row.float`, `Query.sum_float`); it filters, orders and indexes as a
   number. `Query.average` and `Group.average` also take float and decimal fields. A file with such a field cannot
   be opened by 1.4.
