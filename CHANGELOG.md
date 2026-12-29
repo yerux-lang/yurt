@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.4.0
+
 - `db`: unique groups (`Op.AddUnique`, `Op.RemoveUnique`, `Database.uniques`, `migrations.Models.unique_together`).
   A file that has one loses it if a 1.3 release writes it.
 - `db`: `Database.migrate_back` and the command `migrateback NAME|zero`.
