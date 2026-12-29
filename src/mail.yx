@@ -48,7 +48,14 @@ fn address(value: view String) -> Bool {
   return true
 }
 
-fn one_line(value: view String) -> Bool { return !value.contains("\r") && !value.contains("\n") }
+// no line break and no other control byte (tab aside)
+fn one_line(value: view String) -> Bool {
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if (b < 32 && b != 9) || b == 127 { return false }
+  }
+  return true
+}
 
 fn two(n: Int) -> String {
   if n < 10 { return "0{n}" }
@@ -74,7 +81,7 @@ pub fn render(mail: view Message) -> Result<String, String> {
   for i in 0..mail.to.len() {
     if !address(mail.to.at(i)) { return Err("invalid recipient address") }
   }
-  if !one_line(mail.subject) { return Err("the subject has a line break") }
+  if !one_line(mail.subject) { return Err("the subject has a line break or a control character") }
   var out = "Date: {date()}\r\nFrom: {mail.from}\r\nTo: {mail.to.join(", ")}\r\nSubject: {mail.subject}\r\nMIME-Version: 1.0\r\n"
   let plain = "Content-Type: text/plain; charset=utf-8\r\n\r\n{crlf(mail.text)}\r\n"
   if mail.html.is_empty() {
@@ -132,14 +139,29 @@ fn transmit(stream: SmtpStream, data: view String) -> Result<(Int, SmtpStream), 
   return Err("SMTP: invalid connection")
 }
 
-fn expect(stream: SmtpStream, wanted: view String) -> Result<SmtpStream, String> {
+// what the server said, fit for a log: printable ASCII and not too long
+fn printable(text: view String) -> String {
+  var out = String.new()
+  for i in 0..text.len() {
+    if out.len() >= 200 { break }
+    let b = text.byte(i)
+    if b >= 32 && b < 127 { out.push_byte(b) } else { out.push_byte(63) }
+  }
+  return move out
+}
+
+// `secret`: what was sent may come back in the reply, so only its code goes into the error
+fn expect(stream: SmtpStream, wanted: view String, secret: Bool) -> Result<SmtpStream, String> {
   var current = move stream
   for _ in 0..100 {
     let (line, next) = receive_line(move current)?
     current = move next
     if line.len() < 4 { return Err("SMTP: short reply") }
     if line.byte(3) == 45 { continue }
-    if !line.starts_with(wanted) { return Err("SMTP: the server answered {line.trim()}") }
+    if !line.starts_with(wanted) {
+      let kept = if secret { String.from(line.slice(0, 3)) } else { String.from(line.trim()) }
+      return Err("SMTP: the server answered {printable(kept)}")
+    }
     return Ok(move current)
   }
   return Err("SMTP: endless reply")
@@ -147,7 +169,26 @@ fn expect(stream: SmtpStream, wanted: view String) -> Result<SmtpStream, String>
 
 fn command(stream: SmtpStream, line: view String, wanted: view String) -> Result<SmtpStream, String> {
   let (_, next) = transmit(move stream, "{line}\r\n")?
-  return expect(move next, wanted)
+  return expect(move next, wanted, false)
+}
+
+// `AUTH PLAIN`, whose argument is the password
+fn authenticate(stream: SmtpStream, username: view String, password: view String) -> Result<SmtpStream, String> {
+  var credentials = String.new()
+  credentials.push_byte(0)
+  credentials.push_str(username)
+  credentials.push_byte(0)
+  credentials.push_str(password)
+  let token = base64.encode(credentials)
+  let (_, next) = transmit(move stream, "AUTH PLAIN {token}\r\n")?
+  return expect(move next, "235", true)
+}
+
+// a NUL separates the fields of the credentials: one inside a name or password would move them
+fn credential(value: view String) -> Bool {
+  if value.is_empty() { return false }
+  for i in 0..value.len() { if value.byte(i) == 0 { return false } }
+  return true
 }
 
 fn deliver(host: view String, port: Int, secure: Bool, tls_name: view String, ca_file: view String,
@@ -165,18 +206,9 @@ fn deliver(host: view String, port: Int, secure: Bool, tls_name: view String, ca
     let encrypted = tls.connect_with(target, tls_name, cfg).map_err(|problem| problem.message.clone())?
     SmtpStream.Tls(move encrypted)
   }
-  stream = expect(move stream, "220")?
+  stream = expect(move stream, "220", false)?
   stream = command(move stream, "EHLO localhost", "250")?
-  if !username.is_empty() {
-    if password.is_empty() { return Err("SMTP: password must not be empty when authentication is enabled") }
-    var credentials = String.new()
-    credentials.push_byte(0)
-    credentials.push_str(username)
-    credentials.push_byte(0)
-    credentials.push_str(password)
-    let token = base64.encode(credentials)
-    stream = command(move stream, "AUTH PLAIN {token}", "235")?
-  }
+  if !username.is_empty() { stream = authenticate(move stream, username, password)? }
   stream = command(move stream, "MAIL FROM:<{mail.from}>", "250")?
   for i in 0..mail.to.len() { stream = command(move stream, "RCPT TO:<{mail.to.at(i)}>", "250")? }
   stream = command(move stream, "DATA", "354")?
@@ -184,7 +216,8 @@ fn deliver(host: view String, port: Int, secure: Bool, tls_name: view String, ca
   var data = wire.replace("\r\n.", "\r\n..")
   data.push_str(".")
   stream = command(move stream, data, "250")?
-  let _ = command(move stream, "QUIT", "221")?
+  // the message is accepted: a failed goodbye must not have the caller send it again
+  let _ = command(move stream, "QUIT", "221")
   return Ok(true)
 }
 
@@ -230,11 +263,11 @@ impl Mailer {
       Backend.Smtp(host, port) => { let _ = deliver(host, port, false, "", "", "", "", mail, wire)? }
       Backend.SmtpTls(host, port, name, ca_file) => { let _ = deliver(host, port, true, name, ca_file, "", "", mail, wire)? }
       Backend.SmtpAuth(host, port, name, ca_file, username, password) => {
-        if username.is_empty() || password.is_empty() { return Err("SMTP: username and password must not be empty") }
+        if !credential(username) || !credential(password) { return Err("SMTP: username and password must not be empty or hold a NUL") }
         let _ = deliver(host, port, true, name, ca_file, username, password, mail, wire)?
       }
       Backend.SmtpAuthInsecure(host, port, username, password) => {
-        if username.is_empty() || password.is_empty() { return Err("SMTP: username and password must not be empty") }
+        if !credential(username) || !credential(password) { return Err("SMTP: username and password must not be empty or hold a NUL") }
         let _ = deliver(host, port, false, "", "", username, password, mail, wire)?
       }
     }

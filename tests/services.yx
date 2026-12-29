@@ -227,6 +227,80 @@ test "clear SMTP authentication requires the explicit insecure backend" {
   assert(heard.contains("AUTH PLAIN AG1haWxlcgBzZWNyZXQ=\r\n"))
 }
 
+// a relay that repeats the credentials in its refusal, and one that drops the line at the goodbye
+fn rude_relay(listener: view net.TcpListener, refuse: Bool) -> String {
+  var heard = String.new()
+  var stream = match net.accept(listener) {
+    Ok(value) => { move value }
+    Err(_) => { return move heard }
+  }
+  let _ = net.set_read_timeout(stream, 5000)
+  say(stream, "220 test\r\n")
+  var data = false
+  for _ in 0..100 {
+    let line = match net.read_until(stream, "\r\n", 4096) {
+      Ok(value) => { move value }
+      Err(_) => { break }
+    }
+    heard.push_str(line)
+    if data {
+      if line.eq(".\r\n") { data = false; say(stream, "250 queued\r\n") }
+      continue
+    }
+    if line.starts_with("AUTH PLAIN ") {
+      if refuse { say(stream, "535 refused: {line.trim()}\r\n"); break }
+      say(stream, "235 authenticated\r\n")
+    }
+    else if line.starts_with("MAIL") && refuse { var reply = String.from("550 no"); reply.push_byte(27); reply.push_str("[2J\r\n"); say(stream, reply); break }
+    else if line.starts_with("DATA") { data = true; say(stream, "354 go\r\n") }
+    else if line.starts_with("QUIT") { break }
+    else { say(stream, "250 OK\r\n") }
+  }
+  return move heard
+}
+
+fn send_to_rude(user: view String, refuse: Bool) -> Result<Bool, String> {
+  let listener = net.listen(net.address("127.0.0.1", 0).unwrap()).unwrap()
+  let _ = net.set_accept_timeout(listener, 5000).unwrap()
+  let port = net.listener_local_addr(listener).unwrap().port
+  var sender = mail.mailer(mail.Backend.Smtp(String.from("127.0.0.1"), port))
+  if !user.is_empty() {
+    sender = mail.mailer(mail.Backend.SmtpAuthInsecure(String.from("127.0.0.1"), port, user.clone(), String.from("secret")))
+  }
+  var outcome: Result<Bool, String> = Ok(false)
+  scope {
+    let server_side = spawn move { return rude_relay(listener, refuse) }
+    outcome = sender.send(mail.message("shop@example.com", "ada@example.com", "Hi", "body"))
+    let _ = server_side.join().unwrap()
+  }
+  return move outcome
+}
+
+test "mail errors carry no credential and no control byte" {
+  match send_to_rude("mailer", true) {
+    Ok(_) => { panic("a refused login was accepted") }
+    Err(problem) => { assert(problem.eq("SMTP: the server answered 535")) }
+  }
+  match send_to_rude("", true) {
+    Ok(_) => { panic("a refused sender was accepted") }
+    Err(problem) => { assert(problem.eq("SMTP: the server answered 550 no?[2J")) }
+  }
+}
+
+test "mail that was accepted is sent even when the goodbye fails, and a NUL cannot split the credentials" {
+  assert(send_to_rude("", false).is_ok())
+  var split = String.from("a")
+  split.push_byte(0)
+  let sender = mail.mailer(mail.Backend.SmtpAuthInsecure(String.from("127.0.0.1"), 1, move split, String.from("secret")))
+  match sender.send(mail.message("shop@example.com", "ada@example.com", "Hi", "body")) {
+    Ok(_) => { panic("a NUL in the user name was taken") }
+    Err(problem) => { assert(problem.contains("NUL")) }
+  }
+  var escaped = String.from("a")
+  escaped.push_byte(27)
+  assert(mail.render(mail.message("shop@example.com", "ada@example.com", escaped, "")).is_err())
+}
+
 fn part(filename: view String, data: view String) -> server.Part {
   return server.Part { name: String.from("image"), filename: filename.clone(), content_type: String.new(), data: data.clone() }
 }
