@@ -5,6 +5,7 @@ import tasks
 import uploads
 import std.http.server
 import std.net
+import std.tls
 import std.time
 
 test "the cache expires, evicts and counts" {
@@ -84,6 +85,7 @@ test "mail is kept in memory and cannot grow headers" {
   assert(kept.len() == 1 && kept.at(0).contains("Subject: Order\r\n") && kept.at(0).contains("multipart/alternative"))
   assert(sender.send(mail.message("shop@example.com", "ada@example.com", "a\r\nBcc: x@y.z", "")).is_err())
   assert(sender.send(mail.message("shop@example.com", "a@b.c>\r\nRCPT", "s", "")).is_err())
+  assert(sender.send(mail.message("shop@example.com\r\nBcc: x@y.z", "ada@example.com", "s", "")).is_err())
 }
 
 fn say(stream: mut net.TcpStream, reply: view String) {
@@ -111,11 +113,84 @@ fn relay(listener: view net.TcpListener) -> String {
       continue
     }
     if line.starts_with("EHLO") { say(stream, "250-test\r\n250 OK\r\n") }
+    else if line.starts_with("AUTH PLAIN ") { say(stream, "235 authenticated\r\n") }
     else if line.starts_with("DATA") { data = true; say(stream, "354 go\r\n") }
     else if line.starts_with("QUIT") { say(stream, "221 bye\r\n"); break }
     else { say(stream, "250 OK\r\n") }
   }
   return move heard
+}
+
+fn secure_say(stream: mut tls.Conn, reply: view String) {
+  let _ = tls.write(stream, reply)
+}
+
+fn secure_line(stream: mut tls.Conn) -> String {
+  var line = String.new()
+  for _ in 0..4096 {
+    let part = match tls.read(stream, 1) {
+      Ok(value) => { move value }
+      Err(_) => { return move line }
+    }
+    if part.is_empty() { return move line }
+    line.push_str(part)
+    if line.ends_with("\r\n") { return move line }
+  }
+  return move line
+}
+
+fn secure_relay(listener: view net.TcpListener, cert: String, key: String) -> String {
+  var heard = String.new()
+  let identity = tls.identity(cert, key).unwrap()
+  let tcp = match net.accept(listener) {
+    Ok(value) => { move value }
+    Err(_) => { return move heard }
+  }
+  var stream = match tls.accept(identity, move tcp, 5000) {
+    Ok(value) => { move value }
+    Err(_) => { return move heard }
+  }
+  secure_say(stream, "220 test\r\n")
+  var data = false
+  for _ in 0..100 {
+    let line = secure_line(stream)
+    if line.is_empty() { break }
+    heard.push_str(line)
+    if data {
+      if line.eq(".\r\n") { data = false; secure_say(stream, "250 queued\r\n") }
+      continue
+    }
+    if line.starts_with("EHLO") { secure_say(stream, "250-test\r\n250 OK\r\n") }
+    else if line.starts_with("AUTH PLAIN ") { secure_say(stream, "235 authenticated\r\n") }
+    else if line.starts_with("DATA") { data = true; secure_say(stream, "354 go\r\n") }
+    else if line.starts_with("QUIT") { secure_say(stream, "221 bye\r\n"); break }
+    else { secure_say(stream, "250 OK\r\n") }
+  }
+  return move heard
+}
+
+test "mail authenticates only inside verified TLS" {
+  let cert = String.from("tests/fixtures/mail-test-cert.pem")
+  let key = String.from("tests/fixtures/mail-test-key.pem")
+  let listener = net.listen(net.address("127.0.0.1", 0).unwrap()).unwrap()
+  let _ = net.set_accept_timeout(listener, 5000).unwrap()
+  let port = net.listener_local_addr(listener).unwrap().port
+  let sender = mail.mailer(mail.Backend.SmtpAuth(String.from("127.0.0.1"), port, String.from("localhost"),
+    cert.clone(), String.from("mailer"), String.from("secret")))
+  var heard = String.new()
+  scope {
+    let server_side = spawn move { return secure_relay(listener, move cert, move key) }
+    let result = sender.send(mail.message("shop@example.com", "ada@example.com", "Hi", "body"))
+    match result {
+      Ok(_) => {}
+      Err(problem) => { panic("verified SMTP authentication failed: {problem}") }
+    }
+    heard = server_side.join().unwrap()
+  }
+  assert(heard.starts_with("EHLO localhost\r\n"))
+  assert(heard.contains("AUTH PLAIN AG1haWxlcgBzZWNyZXQ=\r\n"))
+  assert(heard.contains("MAIL FROM:<shop@example.com>\r\n"))
+  assert(heard.contains("RCPT TO:<ada@example.com>\r\n"))
 }
 
 test "mail goes to an SMTP relay with dots stuffed" {
@@ -131,6 +206,25 @@ test "mail goes to an SMTP relay with dots stuffed" {
   }
   assert(heard.contains("RCPT TO:<ada@example.com>\r\n"))
   assert(heard.contains("\r\n..b\r\n.\r\n"))
+}
+
+test "clear SMTP authentication requires the explicit insecure backend" {
+  let listener = net.listen(net.address("127.0.0.1", 0).unwrap()).unwrap()
+  let _ = net.set_accept_timeout(listener, 5000).unwrap()
+  let port = net.listener_local_addr(listener).unwrap().port
+  let sender = mail.mailer(mail.Backend.SmtpAuthInsecure(String.from("127.0.0.1"), port,
+    String.from("mailer"), String.from("secret")))
+  var heard = String.new()
+  scope {
+    let server_side = spawn move { return relay(listener) }
+    let result = sender.send(mail.message("shop@example.com", "ada@example.com", "Hi", "body"))
+    match result {
+      Ok(_) => {}
+      Err(problem) => { panic("clear SMTP authentication failed: {problem}") }
+    }
+    heard = server_side.join().unwrap()
+  }
+  assert(heard.contains("AUTH PLAIN AG1haWxlcgBzZWNyZXQ=\r\n"))
 }
 
 fn part(filename: view String, data: view String) -> server.Part {

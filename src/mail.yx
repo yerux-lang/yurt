@@ -1,9 +1,11 @@
 // Outgoing mail, as `django.core.mail`: a message and the backend that takes it.
+import std.base64
 import std.crypto
 import std.fs
 import std.net
 import std.path
 import std.time
+import std.tls
 
 pub struct Message { from: String, to: List<String>, subject: String, text: String, html: String }
 
@@ -23,6 +25,12 @@ pub enum Backend {
   /// an SMTP relay at an IP address and port, without TLS or authentication: a relay on the same host or a
   /// private network
   Smtp(String, Int),
+  /// an SMTP relay using TLS from connection start; `name` is checked against its certificate, `ca_file` may be empty
+  SmtpTls(String, Int, String, String),
+  /// authenticated SMTP using verified TLS from connection start; credentials are sent only inside TLS
+  SmtpAuth(String, Int, String, String, String, String),
+  /// authenticated SMTP without TLS; use only when clear-text authentication is explicitly acceptable
+  SmtpAuthInsecure(String, Int, String, String),
 }
 
 pub struct Mailer { backend: Backend, sent: Shared<Locked<List<String>>> }
@@ -84,37 +92,99 @@ pub fn render(mail: view Message) -> Result<String, String> {
 }
 
 // one reply, possibly of several lines, whose code must start with `wanted`
-fn expect(stream: mut net.TcpStream, wanted: view String) -> Result<Bool, String> {
+enum SmtpStream { Tcp(net.TcpStream), Tls(tls.Conn) }
+
+fn receive_line(stream: SmtpStream) -> Result<(String, SmtpStream), String> {
+  match move stream {
+    SmtpStream.Tcp(tcp) => {
+      var owned = move tcp
+      let line = net.read_until(owned, "\r\n", 4096).map_err(|problem| problem.message.clone())?
+      return Ok((move line, SmtpStream.Tcp(move owned)))
+    }
+    SmtpStream.Tls(encrypted) => {
+      var owned = move encrypted
+      var line = String.new()
+      for _ in 0..4096 {
+        let part = tls.read(owned, 1).map_err(|problem| problem.message.clone())?
+        if part.is_empty() { return Err("SMTP: the server closed the connection") }
+        line.push_str(part)
+        if line.ends_with("\r\n") { return Ok((move line, SmtpStream.Tls(move owned))) }
+      }
+      return Err("SMTP: reply line is too long")
+    }
+  }
+  return Err("SMTP: invalid connection")
+}
+
+fn transmit(stream: SmtpStream, data: view String) -> Result<(Int, SmtpStream), String> {
+  match move stream {
+    SmtpStream.Tcp(tcp) => {
+      var owned = move tcp
+      let sent = net.write(owned, data).map_err(|problem| problem.message.clone())?
+      return Ok((sent, SmtpStream.Tcp(move owned)))
+    }
+    SmtpStream.Tls(encrypted) => {
+      var owned = move encrypted
+      let sent = tls.write(owned, data).map_err(|problem| problem.message.clone())?
+      return Ok((sent, SmtpStream.Tls(move owned)))
+    }
+  }
+  return Err("SMTP: invalid connection")
+}
+
+fn expect(stream: SmtpStream, wanted: view String) -> Result<SmtpStream, String> {
+  var current = move stream
   for _ in 0..100 {
-    let line = net.read_until(stream, "\r\n", 4096).map_err(|problem| problem.message.clone())?
+    let (line, next) = receive_line(move current)?
+    current = move next
     if line.len() < 4 { return Err("SMTP: short reply") }
     if line.byte(3) == 45 { continue }
     if !line.starts_with(wanted) { return Err("SMTP: the server answered {line.trim()}") }
-    return Ok(true)
+    return Ok(move current)
   }
   return Err("SMTP: endless reply")
 }
 
-fn command(stream: mut net.TcpStream, line: view String, wanted: view String) -> Result<Bool, String> {
-  let _ = net.write(stream, "{line}\r\n").map_err(|problem| problem.message.clone())?
-  return expect(stream, wanted)
+fn command(stream: SmtpStream, line: view String, wanted: view String) -> Result<SmtpStream, String> {
+  let (_, next) = transmit(move stream, "{line}\r\n")?
+  return expect(move next, wanted)
 }
 
-fn deliver(host: view String, port: Int, mail: view Message, wire: view String) -> Result<Bool, String> {
+fn deliver(host: view String, port: Int, secure: Bool, tls_name: view String, ca_file: view String,
+  username: view String, password: view String, mail: view Message, wire: view String) -> Result<Bool, String> {
   let target = net.SocketAddr { ip: host.clone(), port: port }
-  var stream = net.connect_timeout(target, 5000).map_err(|problem| problem.message.clone())?
-  let _ = net.set_read_timeout(stream, 10000).map_err(|problem| problem.message.clone())?
-  let _ = net.set_write_timeout(stream, 10000).map_err(|problem| problem.message.clone())?
-  let _ = expect(stream, "220")?
-  let _ = command(stream, "EHLO localhost", "250")?
-  let _ = command(stream, "MAIL FROM:<{mail.from}>", "250")?
-  for i in 0..mail.to.len() { let _ = command(stream, "RCPT TO:<{mail.to.at(i)}>", "250")? }
-  let _ = command(stream, "DATA", "354")?
+  var stream = if !secure {
+    let tcp = net.connect_timeout(target, 5000).map_err(|problem| problem.message.clone())?
+    let _ = net.set_read_timeout(tcp, 10000).map_err(|problem| problem.message.clone())?
+    let _ = net.set_write_timeout(tcp, 10000).map_err(|problem| problem.message.clone())?
+    SmtpStream.Tcp(move tcp)
+  } else {
+    var cfg = tls.config()
+    cfg.timeout_ms = 10000
+    if !ca_file.is_empty() { cfg.ca_file = String.from(ca_file) }
+    let encrypted = tls.connect_with(target, tls_name, cfg).map_err(|problem| problem.message.clone())?
+    SmtpStream.Tls(move encrypted)
+  }
+  stream = expect(move stream, "220")?
+  stream = command(move stream, "EHLO localhost", "250")?
+  if !username.is_empty() {
+    if password.is_empty() { return Err("SMTP: password must not be empty when authentication is enabled") }
+    var credentials = String.new()
+    credentials.push_byte(0)
+    credentials.push_str(username)
+    credentials.push_byte(0)
+    credentials.push_str(password)
+    let token = base64.encode(credentials)
+    stream = command(move stream, "AUTH PLAIN {token}", "235")?
+  }
+  stream = command(move stream, "MAIL FROM:<{mail.from}>", "250")?
+  for i in 0..mail.to.len() { stream = command(move stream, "RCPT TO:<{mail.to.at(i)}>", "250")? }
+  stream = command(move stream, "DATA", "354")?
   // a line that starts with a dot gets another one
   var data = wire.replace("\r\n.", "\r\n..")
   data.push_str(".")
-  let _ = command(stream, data, "250")?
-  let _ = command(stream, "QUIT", "221")?
+  stream = command(move stream, data, "250")?
+  let _ = command(move stream, "QUIT", "221")?
   return Ok(true)
 }
 
@@ -127,6 +197,13 @@ impl Mailer {
       Backend.Files(directory) => { backend = Backend.Files(directory.clone()) }
       Backend.Memory => { backend = Backend.Memory }
       Backend.Smtp(host, port) => { backend = Backend.Smtp(host.clone(), port) }
+      Backend.SmtpTls(host, port, name, ca_file) => { backend = Backend.SmtpTls(host.clone(), port, name.clone(), ca_file.clone()) }
+      Backend.SmtpAuth(host, port, name, ca_file, username, password) => {
+        backend = Backend.SmtpAuth(host.clone(), port, name.clone(), ca_file.clone(), username.clone(), password.clone())
+      }
+      Backend.SmtpAuthInsecure(host, port, username, password) => {
+        backend = Backend.SmtpAuthInsecure(host.clone(), port, username.clone(), password.clone())
+      }
     }
     return Mailer { backend: move backend, sent: self.sent.clone() }
   }
@@ -150,7 +227,16 @@ impl Mailer {
           return 0
         })
       }
-      Backend.Smtp(host, port) => { let _ = deliver(host, port, mail, wire)? }
+      Backend.Smtp(host, port) => { let _ = deliver(host, port, false, "", "", "", "", mail, wire)? }
+      Backend.SmtpTls(host, port, name, ca_file) => { let _ = deliver(host, port, true, name, ca_file, "", "", mail, wire)? }
+      Backend.SmtpAuth(host, port, name, ca_file, username, password) => {
+        if username.is_empty() || password.is_empty() { return Err("SMTP: username and password must not be empty") }
+        let _ = deliver(host, port, true, name, ca_file, username, password, mail, wire)?
+      }
+      Backend.SmtpAuthInsecure(host, port, username, password) => {
+        if username.is_empty() || password.is_empty() { return Err("SMTP: username and password must not be empty") }
+        let _ = deliver(host, port, false, "", "", username, password, mail, wire)?
+      }
     }
     return Ok(true)
   }

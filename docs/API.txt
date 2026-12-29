@@ -303,6 +303,9 @@ mail: Backend.Console
 mail: Backend.Files(String)
 mail: Backend.Memory
 mail: Backend.Smtp(String, Int)
+mail: Backend.SmtpAuth(String, Int, String, String, String, String)
+mail: Backend.SmtpAuthInsecure(String, Int, String, String)
+mail: Backend.SmtpTls(String, Int, String, String)
 mail: Mailer.fn handle(view self) -> Mailer
 mail: Mailer.fn outbox(view self) -> List<String>
 mail: Mailer.fn send(view self, mail: view Message) -> Result<Bool, String>

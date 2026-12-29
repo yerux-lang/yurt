@@ -452,13 +452,17 @@ links are never served or collected.
 
 | Module | What it does |
 |---|---|
-| `yurt.mail` | `mailer(Backend.Console / Files(dir) / Memory / Smtp(ip, port)).send(message(from, to, subject, text))`. SMTP has no TLS or authentication: use a relay on the same host or a private network. |
+| `yurt.mail` | `mailer(Backend.Console / Files(dir) / Memory / Smtp(ip, port) / SmtpTls(ip, port, name, ca_file) / SmtpAuth(ip, port, name, ca_file, user, password)).send(message(from, to, subject, text))`. `SmtpAuth` verifies TLS and sends credentials only inside the encrypted connection. `SmtpAuthInsecure` is the explicit opt-in for clear-text authentication; `Smtp` remains unauthenticated. |
 | `yurt.tasks` | `queue(attempts, retry_ms)`, `enqueue`, `enqueue_in`; implement `tasks.Worker` and call `run_due`, or `run` on a thread inside `scope`. The queue is lost on restart. |
 | `yurt.cache` | `cache(max_entries)` with `get`, `set(key, value, ttl_ms)`, `add`, `incr`, `decr`, `has_key`, `touch`, `get_many`, `set_many`, `delete_many`, `delete`, `clear`. |
 | `yurt.i18n` | `catalog(fallback)`, `load(lang, json)`, `text`, `format`, `plural`, `negotiate(accept_language)`. |
 | `yurt.uploads` | `save(part, directory, rules)` checks size, extension and the file signature and picks the name. |
 | `yurt.forms` | `model_form(database, model, include, current, errors, token, action)` and `secure_upload`. |
 | `database.on` | Hooks around saves and deletes. A pre hook returns `Some(reason)` to refuse and must not write; hooks capture nothing and reach the data through `event.database`. |
+
+`SmtpTls` and `SmtpAuth` use implicit TLS from connection start and verify the peer name and certificate; an empty
+`ca_file` uses the system trust store. Programs that use these backends need the TLS runtime libraries. `SmtpAuthInsecure`
+is the only backend that sends authentication without TLS.
 
 The [shop](examples/shop/README.md) example uses all of these.
 
@@ -554,7 +558,7 @@ repeat. With `db.open_shared`, workers in several processes can take from one qu
 | Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts, history, CSV/JSON import and export | inlines, date hierarchy |
 | Commands | migrate, makemigrations, showmigrations, check, createsuperuser, changepassword, clearsessions, dumpdata, loaddata, flush, collectstatic, startproject, startapp, runserver, commands of your own; tests are `yerux test` | shell (Yerux is compiled), sqlmigrate (no SQL) |
 | Middleware and security | hooks, security headers, signed sessions, allowed hosts, HTTPS redirect, conditional GET (`ETag`/304) | gzip |
-| Mail | console, file, memory, SMTP, HTML alternative | TLS, authentication, attachments |
+| Mail | console, file, memory, SMTP, verified TLS, authentication, HTML alternative | attachments |
 | Tasks | in-memory and persistent queues, delays, retries, leases | results, scheduling |
 | REST (DRF) | serializers, viewsets, router, filters, search, ordering, page and cursor pagination, permissions, ownership, throttling, tokens, OpenAPI, browsable pages | custom serializer fields, nested writes, versioning, renderers |
 | Channels | WebSocket consumers, groups, publishing from views | several processes (channel layers), binary messages |
