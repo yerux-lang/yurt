@@ -10,10 +10,11 @@ import std.sort
 import filelock
 import wal
 import std.hash
+import std.text as stext
 import sqlorm as orm
 import formats
 
-pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password, Date, DateTime, Decimal, Uuid, Json }
+pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password, Date, DateTime, Decimal, Uuid, Json, Float }
 
 derive Clone for Kind
 
@@ -100,6 +101,29 @@ pub fn decimal(name: view String, digits: Int, places: Int) -> Field {
   return move result
 }
 
+/// A binary floating point number, as `FloatField`: stored as the shortest text that reads back the same ("2.5",
+/// "100.0", "1e300"), filtered and ordered as a number. Infinities and NaN are refused. For money use `decimal`.
+pub fn float(name: view String) -> Field { return field(name, Kind.Float, 40) }
+
+// the number a text writes, when it is one and is finite
+fn finite(value: view String) -> Option<Float> {
+  match stext.parse_float(value) {
+    Ok(number) => {
+      if !number.is_finite() { return None }
+      // "-0" and "0" are one value
+      if number == 0.0 { return Some(0.0) }
+      return Some(number)
+    }
+    Err(_) => { return None }
+  }
+}
+
+// a whole number that orders as the float does: its bits, mirrored for the negative ones
+fn float_order(number: Float) -> Int {
+  if number < 0.0 { return 0 - (0.0 - number).to_bits().to_int() }
+  return number.to_bits().to_int()
+}
+
 /// A UUID with its hyphens, stored in lower case.
 pub fn uuid(name: view String) -> Field { return field(name, Kind.Uuid, 36) }
 
@@ -117,6 +141,12 @@ fn canonical(spec: view Field, value: view String) -> Result<String, String> {
       }
     }
     Kind.Decimal => { return formats.decimal(value, spec.digits, spec.places) }
+    Kind.Float => {
+      match finite(value) {
+        Some(number) => { return Ok("{number}") }
+        None => { return Err("enter a number") }
+      }
+    }
     Kind.Uuid => {
       match formats.uuid(value) {
         Some(found) => { return Ok(move found) }
@@ -281,6 +311,14 @@ impl Row {
     return result
   }
 
+  /// The value of a float, decimal or whole number field; 0.0 when empty or not a number.
+  fn float(view self, name: view String) -> Float {
+    match finite(self.text(name)) {
+      Some(number) => { return number }
+      None => { return 0.0 }
+    }
+  }
+
   fn flag(view self, name: view String) -> Bool { return self.text(name).eq("true") }
 
   /// The rows `name` reaches from this one, as `Query.prefetch_related(name)` brought them; empty for a relation
@@ -304,11 +342,15 @@ impl Row {
 struct Stored { id: Int, values: List<String> }
 
 /// `junction` marks the link table of a many-to-many relation: its rows go with the rows they link.
-struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int, junction: Bool, indexes: List<Index>, together: List<String> }
+struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int, junction: Bool, indexes: List<Index>, together: List<String>, searches: List<String>, composite: List<Composite> }
 
 /// The ids, in order, of the rows holding each value of one column; for an ordered index, also the rows sorted
 /// by value and then id.
-struct Index { column: Int, ids: Map<String, List<Int>>, ordered: Bool, sorted: List<Entry>, decimal: Bool }
+struct Index { column: Int, ids: Map<String, List<Int>>, ordered: Bool, sorted: List<Entry>, numeric: Int }
+
+/// The rows sorted by the values of several columns (see `AddIndex`), so that those holding given values in the
+/// first of them are found together.
+struct Composite { columns: List<Int>, sorted: List<Entry> }
 
 struct Entry { value: String, id: Int }
 
@@ -333,6 +375,7 @@ struct Planned { values: List<String>, names: List<String>, id: Int, next_id: In
 
 derive Clone for Stored
 derive Clone for Index
+derive Clone for Composite
 derive Clone for Model
 derive Clone for State
 
@@ -390,6 +433,11 @@ pub enum Op {
   AddUnique(String, String),
   /// (model, fields) as given to `AddUnique`.
   RemoveUnique(String, String),
+  /// (model, fields separated by commas), as `Meta.indexes`: a query with exact values for the fields, or for the
+  /// first of them in this order, reads only the rows holding them.
+  AddIndex(String, String),
+  /// (model, fields) as given to `AddIndex`.
+  RemoveIndex(String, String),
 }
 
 /// Migrations are applied in order, once, and remembered by name.
@@ -702,6 +750,7 @@ fn table_of(model: view Model) -> Result<orm.Table, String> {
       Kind.Date => { column = orm.date(name) }
       Kind.DateTime => { column = orm.datetime(name) }
       Kind.Decimal => { column = orm.decimal(name, spec.digits, spec.places) }
+      Kind.Float => { column = orm.float(name) }
       _ => {}
     }
     // `db` checks the values; SQL only keeps them
@@ -976,10 +1025,25 @@ fn index_of(model: view Model, column: Int) -> Int {
   return -1
 }
 
+// how the values of a field are compared: 0 as `compare` does, 1 as decimals, 2 as floats
+fn numeric_of(kind: view Kind) -> Int {
+  match kind {
+    Kind.Decimal => { return 1 }
+    Kind.Float => { return 2 }
+    _ => { return 0 }
+  }
+}
+
 // What a value is ordered by. Those of a decimal column all have its places, so as whole numbers of the smallest
-// unit they order as numbers.
-fn sort_key(value: view String, decimal: Bool) -> String {
-  if !decimal { return value.clone() }
+// unit they order as numbers; a float orders as its `float_order`.
+fn sort_key(value: view String, numeric: Int) -> String {
+  if numeric == 0 { return value.clone() }
+  if numeric == 2 {
+    match finite(value) {
+      Some(number) => { return "{float_order(number)}" }
+      None => { return value.clone() }
+    }
+  }
   match formats.scaled(value) {
     Some(number) => { return "{number}" }
     None => { return value.clone() }
@@ -1003,7 +1067,7 @@ fn place_of(sorted: view List<Entry>, value: view String, id: Int) -> Int {
 
 fn index_add(index: mut Index, value: view String, id: Int) {
   if index.ordered {
-    let key = sort_key(value, index.decimal)
+    let key = sort_key(value, index.numeric)
     index.sorted.insert(place_of(index.sorted, key, id), Entry { value: key.clone(), id: id })
   }
   hash_add(index, value, id)
@@ -1011,7 +1075,7 @@ fn index_add(index: mut Index, value: view String, id: Int) {
 
 fn index_remove(index: mut Index, value: view String, id: Int) {
   if index.ordered {
-    var at = place_of(index.sorted, sort_key(value, index.decimal), id)
+    var at = place_of(index.sorted, sort_key(value, index.numeric), id)
     if at < index.sorted.len() && index.sorted.at(at).id == id { let _ = index.sorted.remove(at) }
   }
   hash_remove(index, value, id)
@@ -1046,6 +1110,26 @@ fn hash_remove(index: mut Index, value: view String, id: Int) {
   if ids.is_empty() { let _ = index.ids.remove(value) } else { index.ids.vals.set(at, move ids) }
 }
 
+// the values of the columns, each ended by a NUL: what starts with the key of the first of them holds those
+fn search_key(values: view List<String>, columns: view List<Int>) -> String {
+  var key = String.new()
+  for i in 0..columns.len() {
+    key.push_str(values.at(columns.at(i)))
+    key.push_byte(0)
+  }
+  return move key
+}
+
+fn composite_add(index: mut Composite, values: view List<String>, id: Int) {
+  let key = search_key(values, index.columns)
+  index.sorted.insert(place_of(index.sorted, key, id), Entry { value: key.clone(), id: id })
+}
+
+fn composite_remove(index: mut Composite, values: view List<String>, id: Int) {
+  let at = place_of(index.sorted, search_key(values, index.columns), id)
+  if at < index.sorted.len() && index.sorted.at(at).id == id { let _ = index.sorted.remove(at) }
+}
+
 // rebuild every index: after a change of schema or of many rows at once
 fn reindex(state: mut State) {
   for m in 0..state.models.len() {
@@ -1053,17 +1137,28 @@ fn reindex(state: mut State) {
     for f in 0..state.models.at(m).fields.len() {
       let spec = state.models.at(m).fields.at(f)
       if !spec.unique && !spec.index && !state.models.at(m).junction { continue }
-      var index = Index { column: f, ids: Map<String, List<Int>>.new(), ordered: spec.ordered, sorted: List<Entry>.new(), decimal: spec.kind == Kind.Decimal }
+      var index = Index { column: f, ids: Map<String, List<Int>>.new(), ordered: spec.ordered, sorted: List<Entry>.new(), numeric: numeric_of(spec.kind) }
       for r in 0..state.models.at(m).rows.len() {
         let value = state.models.at(m).rows.at(r).values.at(f).clone()
         let id = state.models.at(m).rows.at(r).id
         hash_add(index, value, id)
-        if spec.ordered { index.sorted.push(Entry { value: sort_key(value, index.decimal), id: id }) }
+        if spec.ordered { index.sorted.push(Entry { value: sort_key(value, index.numeric), id: id }) }
       }
       if spec.ordered { sort.stable_by(index.sorted, compare_entries) }
       indexes.push(move index)
     }
     state.models[m].indexes = move indexes
+    var composite = List<Composite>.new()
+    for g in 0..state.models.at(m).searches.len() {
+      var made = Composite { columns: group_columns(state.models.at(m), state.models.at(m).searches.at(g)), sorted: List<Entry>.new() }
+      for r in 0..state.models.at(m).rows.len() {
+        let key = search_key(state.models.at(m).rows.at(r).values, made.columns)
+        made.sorted.push(Entry { value: key.clone(), id: state.models.at(m).rows.at(r).id })
+      }
+      sort.stable_by(made.sorted, compare_entries)
+      composite.push(move made)
+    }
+    state.models[m].composite = move composite
   }
 }
 
@@ -1264,7 +1359,7 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
     Op.CreateModel(name, fields) => {
       if !valid_name(name) { return Err("invalid model name '{name}'") }
       if model_index(state, name) >= 0 { return Err("model '{name}' already exists") }
-      state.models.push(Model { name: name.clone(), fields: List<Field>.new(), rows: List<Stored>.new(), next_id: 1, junction: false, indexes: List<Index>.new(), together: List<String>.new() })
+      state.models.push(Model { name: name.clone(), fields: List<Field>.new(), rows: List<Stored>.new(), next_id: 1, junction: false, indexes: List<Index>.new(), together: List<String>.new(), searches: List<String>.new(), composite: List<Composite>.new() })
       let at = state.models.len() - 1
       for i in 0..fields.len() {
         let spec = fields.at(i).clone()
@@ -1282,7 +1377,7 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       var fields = List<Field>.new()
       fields.push(reference("source", owner))
       fields.push(reference("target", target))
-      state.models.push(Model { name: link.clone(), fields: move fields, rows: List<Stored>.new(), next_id: 1, junction: true, indexes: List<Index>.new(), together: List<String>.new() })
+      state.models.push(Model { name: link.clone(), fields: move fields, rows: List<Stored>.new(), next_id: 1, junction: true, indexes: List<Index>.new(), together: List<String>.new(), searches: List<String>.new(), composite: List<Composite>.new() })
     }
     Op.DeleteModel(name) => {
       let at = model_index(state, name)
@@ -1345,6 +1440,10 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
         let group = state.models.at(at).together.at(i)
         if together_names(group).contains(old) { return Err("field '{name}.{old}' is in the unique group '{group}'") }
       }
+      for i in 0..state.models.at(at).searches.len() {
+        let group = state.models.at(at).searches.at(i)
+        if together_names(group).contains(old) { return Err("field '{name}.{old}' is in the index '{group}'") }
+      }
       let _ = state.models[at].fields.remove(column)
       for r in 0..state.models.at(at).rows.len() { let _ = state.models[at].rows[r].values.remove(column) }
     }
@@ -1359,6 +1458,11 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
         var names = together_names(state.models.at(at).together.at(i))
         for k in 0..names.len() { if names.at(k).eq(old) { names[k] = fresh.clone() } }
         state.models[at].together[i] = names.join(",")
+      }
+      for i in 0..state.models.at(at).searches.len() {
+        var names = together_names(state.models.at(at).searches.at(i))
+        for k in 0..names.len() { if names.at(k).eq(old) { names[k] = fresh.clone() } }
+        state.models[at].searches[i] = names.join(",")
       }
     }
     Op.AlterField(name, changed) => {
@@ -1416,6 +1520,29 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       }
       if kept.len() == state.models.at(at).together.len() { return Err("'{name}' has no unique group '{group}'") }
       state.models[at].together = move kept
+    }
+    Op.AddIndex(name, fields) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let names = together_names(fields)
+      for i in 0..names.len() {
+        if field_index(state.models.at(at).fields, names.at(i)) < 0 { return Err("unknown field '{name}.{names.at(i)}'") }
+        for k in 0..i { if names.at(k).eq(names.at(i)) { return Err("'{name}': '{names.at(i)}' is twice in an index") } }
+      }
+      let group = names.join(",")
+      if state.models.at(at).searches.contains(group) { return Err("'{name}' already has the index '{group}'") }
+      state.models[at].searches.push(move group)
+    }
+    Op.RemoveIndex(name, fields) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let group = together_names(fields).join(",")
+      var kept = List<String>.new()
+      for i in 0..state.models.at(at).searches.len() {
+        if !state.models.at(at).searches.at(i).eq(group) { kept.push(state.models.at(at).searches.at(i).clone()) }
+      }
+      if kept.len() == state.models.at(at).searches.len() { return Err("'{name}' has no index '{group}'") }
+      state.models[at].searches = move kept
     }
   }
   reindex(state)
@@ -1497,6 +1624,7 @@ fn invert(state: view State, op: view Op, undo: mut List<Op>) -> Result<Bool, St
         undo.push(Op.CreateRelation(owner.clone(), String.from(model.name.slice(owner.len() + 1, model.name.len())), model.fields.at(1).target.clone()))
       } else {
         for i in 0..model.together.len() { undo.push(Op.AddUnique(name.clone(), model.together.at(i).clone())) }
+        for i in 0..model.searches.len() { undo.push(Op.AddIndex(name.clone(), model.searches.at(i).clone())) }
         undo.push(Op.CreateModel(name.clone(), model.fields.clone()))
       }
     }
@@ -1520,6 +1648,8 @@ fn invert(state: view State, op: view Op, undo: mut List<Op>) -> Result<Bool, St
     Op.Transform(name, _) => { return Err("the data change of '{name}' (Transform) cannot be undone") }
     Op.AddUnique(name, fields) => { undo.push(Op.RemoveUnique(name.clone(), fields.clone())) }
     Op.RemoveUnique(name, fields) => { undo.push(Op.AddUnique(name.clone(), fields.clone())) }
+    Op.AddIndex(name, fields) => { undo.push(Op.RemoveIndex(name.clone(), fields.clone())) }
+    Op.RemoveIndex(name, fields) => { undo.push(Op.AddIndex(name.clone(), fields.clone())) }
   }
   return Ok(true)
 }
@@ -1541,6 +1671,7 @@ fn kind_name(kind: view Kind) -> Text {
     Kind.Decimal => { return "decimal" }
     Kind.Uuid => { return "uuid" }
     Kind.Json => { return "json" }
+    Kind.Float => { return "float" }
   }
 }
 
@@ -1558,6 +1689,7 @@ fn kind_named(name: view String) -> Option<Kind> {
   if name.eq("decimal") { return Some(Kind.Decimal) }
   if name.eq("uuid") { return Some(Kind.Uuid) }
   if name.eq("json") { return Some(Kind.Json) }
+  if name.eq("float") { return Some(Kind.Float) }
   return None
 }
 
@@ -1605,6 +1737,7 @@ fn encode(state: view State) -> String {
     entry.put_bool("junction", model.junction)
     entry.put("fields", json.Value.Arr(move fields))
     if !model.together.is_empty() { entry.put("together", strings(model.together)) }
+    if !model.searches.is_empty() { entry.put("indexes", strings(model.searches)) }
     entry.put("rows", json.Value.Arr(move rows))
     models.push(entry.value())
   }
@@ -1665,9 +1798,10 @@ fn decode(source: view String) -> Result<State, String> {
   let models = items(root, "models")?
   for m in 0..models.len() {
     let entry = models.at(m)
-    var model = Model { name: string_of(entry, "name")?, fields: List<Field>.new(), rows: List<Stored>.new(), next_id: int_of(entry, "next_id")?, junction: json.get_bool(entry, "junction").unwrap_or(false), indexes: List<Index>.new(), together: List<String>.new() }
+    var model = Model { name: string_of(entry, "name")?, fields: List<Field>.new(), rows: List<Stored>.new(), next_id: int_of(entry, "next_id")?, junction: json.get_bool(entry, "junction").unwrap_or(false), indexes: List<Index>.new(), together: List<String>.new(), searches: List<String>.new(), composite: List<Composite>.new() }
     // absent from files written before there were any
     if json.get(entry, "together").is_some() { model.together = string_items(entry, "together")? }
+    if json.get(entry, "indexes").is_some() { model.searches = string_items(entry, "indexes")? }
     let fields = items(entry, "fields")?
     for f in 0..fields.len() {
       let item = fields.at(f)
@@ -1689,6 +1823,9 @@ fn decode(source: view String) -> Result<State, String> {
       spec.places = json.get_int(item, "places").unwrap_or(0)
       spec.stamp = json.get_int(item, "stamp").unwrap_or(0)
       model.fields.push(move spec)
+    }
+    for g in 0..model.searches.len() {
+      if group_columns(model, model.searches.at(g)).contains(-1) { return Err("damaged database file: an index over an unknown field") }
     }
     let rows = items(entry, "rows")?
     for r in 0..rows.len() {
@@ -1722,7 +1859,7 @@ fn same_schema(a: view State, b: view State) -> Bool {
   for m in 0..a.models.len() {
     let left = a.models.at(m)
     let right = b.models.at(m)
-    if !left.name.eq(right.name) || left.fields.len() != right.fields.len() || !left.together.join(";").eq(right.together.join(";")) { return false }
+    if !left.name.eq(right.name) || left.fields.len() != right.fields.len() || !left.together.join(";").eq(right.together.join(";")) || !left.searches.join(";").eq(right.searches.join(";")) { return false }
     for f in 0..left.fields.len() {
       let kind = String.from(kind_name(left.fields.at(f).kind))
       if !left.fields.at(f).name.eq(right.fields.at(f).name) || !kind.eq(String.from(kind_name(right.fields.at(f).kind))) { return false }
@@ -1845,6 +1982,10 @@ fn remove_row(state: mut State, at: Int, id: Int) {
     let value = state.models.at(at).rows.at(slot).values.at(state.models.at(at).indexes.at(i).column).clone()
     index_remove(state.models[at].indexes[i], value, id)
   }
+  for i in 0..state.models.at(at).composite.len() {
+    let old = state.models.at(at).rows.at(slot).values.clone()
+    composite_remove(state.models[at].composite[i], old, id)
+  }
   let _ = state.models[at].rows.remove(slot)
 }
 
@@ -1858,6 +1999,13 @@ fn put_row(state: mut State, at: Int, id: Int, values: view List<String>) {
       index_remove(state.models[at].indexes[i], old, id)
     }
     index_add(state.models[at].indexes[i], values.at(column), id)
+  }
+  for i in 0..state.models.at(at).composite.len() {
+    if slot >= 0 {
+      let old = state.models.at(at).rows.at(slot).values.clone()
+      composite_remove(state.models[at].composite[i], old, id)
+    }
+    composite_add(state.models[at].composite[i], values, id)
   }
   if slot >= 0 { state.models[at].rows[slot].values = values.clone() } else {
     state.models[at].rows.push(Stored { id: id, values: values.clone() })
@@ -2089,6 +2237,16 @@ impl Database {
     while next.applied.len() > keep { let _ = next.applied.remove(next.applied.len() - 1) }
     let _ = publish(self.core, next)?
     return Ok(done - keep)
+  }
+
+  /// The indexes of `AddIndex` of a model, each as "a,b".
+  fn indexes(view self, model: view String) -> List<String> {
+    catch_up(self.core)
+    return self.core.get().state.with(|state| {
+      let at = model_index(state, model)
+      if at < 0 { return List<String>.new() }
+      return state.models.at(at).searches.clone()
+    })
   }
 
   /// The groups of `AddUnique` of a model, each as "a,b".
@@ -3170,6 +3328,27 @@ impl Query {
     }
   }
 
+  /// The sum of a float field (whole and decimal numbers work too); empty values are left out.
+  fn sum_float(view self, field_name: view String) -> Result<Float, String> {
+    let numbers = self.floats(field_name)?
+    var total = 0.0
+    for i in 0..numbers.len() { total = total + numbers.at(i) }
+    return Ok(total)
+  }
+
+  fn floats(view self, field_name: view String) -> Result<List<Float>, String> {
+    let texts = self.column(field_name)?
+    var out = List<Float>.new()
+    for i in 0..texts.len() {
+      if texts.at(i).is_empty() { continue }
+      match finite(texts.at(i)) {
+        Some(number) => { out.push(number) }
+        None => { return Err("{self.model}: '{field_name}' is not a number") }
+      }
+    }
+    return Ok(move out)
+  }
+
   // the integers of a column; empty values are left out, as SQL leaves out NULL
   fn numbers(view self, field_name: view String) -> Result<List<Int>, String> {
     let texts = self.column(field_name)?
@@ -3216,10 +3395,10 @@ impl Query {
 
   /// The mean; None when no row has a value.
   fn average(view self, field_name: view String) -> Result<Option<Float>, String> {
-    let numbers = self.numbers(field_name)?
+    let numbers = self.floats(field_name)?
     if numbers.is_empty() { return Ok(None) }
     var total = 0.0
-    for i in 0..numbers.len() { total = total + numbers.at(i).to_float() }
+    for i in 0..numbers.len() { total = total + numbers.at(i) }
     return Ok(Some(total / numbers.len().to_float()))
   }
 
@@ -3282,10 +3461,22 @@ impl Group {
 
   /// The mean; None when no row of the group has a value.
   fn average(view self, field_name: view String) -> Result<Option<Float>, String> {
-    let numbers = group_numbers(self.rows, field_name)?
+    var numbers = List<Float>.new()
+    for i in 0..self.rows.len() {
+      var value = "{self.rows.at(i).id}"
+      if !field_name.eq("id") {
+        if !self.rows.at(i).names.contains(field_name) { return Err("the rows have no '{field_name}'") }
+        value = self.rows.at(i).text(field_name)
+      }
+      if value.is_empty() { continue }
+      match finite(value) {
+        Some(number) => { numbers.push(number) }
+        None => { return Err("'{field_name}' is not a number") }
+      }
+    }
     if numbers.is_empty() { return Ok(None) }
     var total = 0.0
-    for i in 0..numbers.len() { total = total + numbers.at(i).to_float() }
+    for i in 0..numbers.len() { total = total + numbers.at(i) }
     return Ok(Some(total / numbers.len().to_float()))
   }
 }
@@ -3473,6 +3664,12 @@ fn comparable(spec: view Field, value: view String) -> String {
       }
     }
     Kind.Uuid => { written = value.to_lower() }
+    Kind.Float => {
+      match finite(value) {
+        Some(number) => { written = "{number}" }
+        None => {}
+      }
+    }
     _ => {}
   }
   return move written
@@ -3505,7 +3702,7 @@ fn compare(a: view String, b: view String) -> Int {
 // rows are added in id order and the sort is stable
 fn compare_entries(a: view Entry, b: view Entry) -> Int { return compare(a.value, b.value) }
 
-fn satisfies(found: view String, lookup: view String, wanted: view String, decimal: Bool) -> Bool {
+fn satisfies(found: view String, lookup: view String, wanted: view String, numeric: Int) -> Bool {
   if lookup.eq("exact") { return found.eq(wanted) }
   if lookup.eq("ne") { return !found.eq(wanted) }
   if lookup.eq("iexact") { return found.to_lower().eq(wanted.to_lower()) }
@@ -3522,7 +3719,17 @@ fn satisfies(found: view String, lookup: view String, wanted: view String, decim
   }
   if found.is_empty() { return false }
   var order = 0
-  if decimal {
+  if numeric == 2 {
+    let left = match finite(found) {
+      Some(number) => { number }
+      None => { return false }
+    }
+    let right = match finite(wanted) {
+      Some(number) => { number }
+      None => { return false }
+    }
+    if left < right { order = -1 } else if left > right { order = 1 }
+  } else if numeric == 1 {
     match formats.compare_numbers(found, wanted) {
       Some(result) => { order = result }
       None => { return false }
@@ -3536,7 +3743,7 @@ fn satisfies(found: view String, lookup: view String, wanted: view String, decim
   return order <= 0
 }
 
-struct Test { path: List<String>, lookup: String, value: String, negated: Bool, group: Int, decimal: Bool }
+struct Test { path: List<String>, lookup: String, value: String, negated: Bool, group: Int, numeric: Int }
 
 fn note_at(notes: view List<Note>, name: view String) -> Int {
   for i in 0..notes.len() {
@@ -3608,7 +3815,7 @@ fn passes(state: view State, at: Int, slot: Int, test: view Test, notes: view Li
     matched = empty == test.value.eq("true")
   } else {
     for i in 0..found.len() {
-      if satisfies(found.at(i), test.lookup, test.value, test.decimal) { matched = true }
+      if satisfies(found.at(i), test.lookup, test.value, test.numeric) { matched = true }
     }
   }
   return Ok(matched != test.negated)
@@ -3713,6 +3920,52 @@ fn ordered_over(model: view Model, path: view List<String>) -> Int {
 
 // the rows an exact or range condition can be narrowed to with an index, in id order; None to read them all
 fn narrow(model: view Model, tests: view List<Test>) -> Option<List<Int>> {
+  // the composite index with the most of its first fields given
+  var best = -1
+  var prefix = String.new()
+  var most = 0
+  for c in 0..model.composite.len() {
+    var key = String.new()
+    var given = 0
+    for k in 0..model.composite.at(c).columns.len() {
+      let name = model.fields.at(model.composite.at(c).columns.at(k)).name.clone()
+      var found = false
+      for i in 0..tests.len() {
+        let test = tests.at(i)
+        if test.group != 0 || test.negated || test.path.len() != 1 || !test.lookup.eq("exact") || !test.path.at(0).eq(name) { continue }
+        key.push_str(test.value)
+        key.push_byte(0)
+        found = true
+        break
+      }
+      if !found { break }
+      given = given + 1
+    }
+    if given > most {
+      best = c
+      most = given
+      prefix = move key
+    }
+  }
+  // one field alone is better served by the index of that field
+  if most == 1 {
+    for i in 0..tests.len() {
+      let test = tests.at(i)
+      if test.group != 0 || test.negated || test.path.len() != 1 || !test.lookup.eq("exact") { continue }
+      let column = field_index(model.fields, test.path.at(0))
+      if column >= 0 && index_of(model, column) >= 0 { return Some(ids_with(model, column, test.value)) }
+    }
+  }
+  if best >= 0 {
+    var ids = List<Int>.new()
+    var k = place_of(model.composite.at(best).sorted, prefix, 0)
+    while k < model.composite.at(best).sorted.len() && model.composite.at(best).sorted.at(k).value.starts_with(prefix) {
+      ids.push(model.composite.at(best).sorted.at(k).id)
+      k = k + 1
+    }
+    sort.stable(ids)
+    return Some(move ids)
+  }
   for i in 0..tests.len() {
     let test = tests.at(i)
     if test.group != 0 || test.negated || test.path.len() != 1 || !test.lookup.eq("exact") { continue }
@@ -3727,11 +3980,14 @@ fn narrow(model: view Model, tests: view List<Test>) -> Option<List<Int>> {
     let at = ordered_over(model, test.path)
     if at < 0 { continue }
     var wanted = test.value.clone()
-    if model.indexes.at(at).decimal {
+    if model.indexes.at(at).numeric == 2 {
+      if finite(test.value).is_none() { continue }
+      wanted = sort_key(test.value, 2)
+    } else if model.indexes.at(at).numeric == 1 {
       // only a value with no more places than the column has one scaled form
       let places = model.fields.at(model.indexes.at(at).column).places
       match formats.decimal(test.value, 18, places) {
-        Ok(fixed) => { wanted = sort_key(fixed, true) }
+        Ok(fixed) => { wanted = sort_key(fixed, 1) }
         Err(_) => { continue }
       }
     }
@@ -3805,24 +4061,24 @@ fn sort_keys(state: view State, at: Int, slot: Int, orders: view List<List<Strin
   for i in 0..orders.len() {
     var found = List<String>.new()
     let _ = values_of(state, at, slot, orders.at(i), notes, found)?
-    var decimal = false
+    var numeric = 0
     if orders.at(i).len() == 1 && note_at(notes, orders.at(i).at(0)) >= 0 {
       let note = notes.at(note_at(notes, orders.at(i).at(0)))
       if !note.kind.eq("count") {
         var over = split_path(note.path)
         over.push(note.field.clone())
         match leaf_field(state, at, over, 0) {
-          Some(spec) => { decimal = spec.kind == Kind.Decimal }
+          Some(spec) => { numeric = numeric_of(spec.kind) }
           None => {}
         }
       }
     } else {
       match leaf_field(state, at, orders.at(i), 0) {
-        Some(spec) => { decimal = spec.kind == Kind.Decimal }
+        Some(spec) => { numeric = numeric_of(spec.kind) }
         None => {}
       }
     }
-    if found.is_empty() { keys.push(String.new()) } else { keys.push(sort_key(found.at(0), decimal)) }
+    if found.is_empty() { keys.push(String.new()) } else { keys.push(sort_key(found.at(0), numeric)) }
   }
   return Ok(move keys)
 }
@@ -3847,7 +4103,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
     if !(path.len() == 1 && note_at(query.notes, path.at(0)) >= 0) { let _ = check_path(state, at, path, 0)? }
     if clause.group > groups { groups = clause.group }
     var value = clause.value.clone()
-    var decimal = false
+    var numeric = 0
     var target: Option<Field> = None
     let noted = if path.len() == 1 { note_at(query.notes, path.at(0)) } else { -1 }
     if noted >= 0 {
@@ -3856,7 +4112,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
         var over = split_path(query.notes.at(noted).path)
         over.push(query.notes.at(noted).field.clone())
         match leaf_field(state, at, over, 0) {
-          Some(spec) => { if spec.kind == Kind.Decimal { target = Some(spec.clone()) } }
+          Some(spec) => { if numeric_of(spec.kind) != 0 { target = Some(spec.clone()) } }
           None => {}
         }
       }
@@ -3865,7 +4121,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
     }
     match target {
       Some(spec) => {
-        decimal = spec.kind == Kind.Decimal
+        numeric = numeric_of(spec.kind)
         if lookup.eq("in") {
           var items = List<String>.new()
           let parts = clause.value.split(",")
@@ -3877,7 +4133,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
       }
       None => {}
     }
-    tests.push(Test { path: move path, lookup: move lookup, value: move value, negated: clause.negated, group: clause.group, decimal: decimal })
+    tests.push(Test { path: move path, lookup: move lookup, value: move value, negated: clause.negated, group: clause.group, numeric: numeric })
   }
   var orders = List<List<String>>.new()
   var descending = List<Bool>.new()
@@ -4101,4 +4357,49 @@ fn merge_sort(items: view List<Sorted>, descending: view List<Bool>) -> List<Sor
     width = width * 2
   }
   return move from
+}
+
+// the ids an index narrows the exact conditions to; -1 when every row would be read
+fn narrowed(data: view Database, model: view String, wanted: view List<(String, String)>) -> Int {
+  var tests = List<Test>.new()
+  for i in 0..wanted.len() {
+    var path = List<String>.new()
+    path.push(wanted.at(i).0.clone())
+    tests.push(Test { path: move path, lookup: String.from("exact"), value: wanted.at(i).1.clone(), negated: false, group: 0, numeric: 0 })
+  }
+  return data.core.get().state.with(|state| {
+    match narrow(state.models.at(model_index(state, model)), tests) {
+      Some(ids) => { return ids.len() }
+      None => { return -1 }
+    }
+  })
+}
+
+test "a composite index reads only the rows holding its first fields" {
+  var fields = List<Field>.new()
+  fields.push(text("city"))
+  fields.push(text("name"))
+  var ops = List<Op>.new()
+  ops.push(Op.CreateModel(String.from("item"), move fields))
+  ops.push(Op.AddIndex(String.from("item"), String.from("city,name")))
+  var steps = List<Migration>.new()
+  steps.push(migration("0001_first", move ops))
+  let data = test_database()
+  assert(data.migrate(steps).is_ok())
+  let cities: [Text; 4] = ["Cali", "Cali", "Pasto", "Calima"]
+  let people: [Text; 4] = ["ana", "bea", "ana", "ana"]
+  for i in 0..4 {
+    var pairs = List<(String, String)>.new()
+    pairs.push((String.from("city"), String.from(cities.at(i))))
+    pairs.push((String.from("name"), String.from(people.at(i))))
+    assert(data.insert("item", pairs).is_ok())
+  }
+  var wanted = List<(String, String)>.new()
+  wanted.push((String.from("name"), String.from("ana")))
+  // the second field alone is not the start of the index
+  assert(narrowed(data, "item", wanted) == -1)
+  wanted.push((String.from("city"), String.from("Cali")))
+  assert(narrowed(data, "item", wanted) == 1)
+  let _ = wanted.remove(0)
+  assert(narrowed(data, "item", wanted) == 2)
 }

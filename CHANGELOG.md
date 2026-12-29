@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `db`: field type `float` (`db.float`, `Row.float`, `Query.sum_float`); it filters, orders and indexes as a
+  number. `Query.average` and `Group.average` also take float and decimal fields. A file with such a field cannot
+  be opened by 1.4.
+- `db`: search indexes over one or several fields (`Op.AddIndex`, `Op.RemoveIndex`, `Database.indexes`,
+  `migrations.Models.index`). A query with exact values for the first fields of an index reads only those rows.
+  A file that has one loses it if a 1.4 release writes it.
+- Mail: `Message.attach` sends files, and a subject with accents or other non-ASCII text goes encoded (RFC 2047).
+
 ## 1.4.0
 
 - `db`: unique groups (`Op.AddUnique`, `Op.RemoveUnique`, `Database.uniques`, `migrations.Models.unique_together`).

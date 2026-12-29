@@ -1,0 +1,212 @@
+// Float fields and the search indexes of `Op.AddIndex`.
+import db
+import migrations
+import portability
+import std.fs
+
+fn row(name: view String, price: view String, city: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from("name"), name.clone()))
+  out.push((String.from("price"), price.clone()))
+  out.push((String.from("city"), city.clone()))
+  return move out
+}
+
+fn first() -> db.Migration {
+  var item = List<db.Field>.new()
+  item.push(db.text("name"))
+  item.push(db.float("price").optional().ordered_index())
+  item.push(db.text("city").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("item"), move item))
+  return db.migration("0001_first", move ops)
+}
+
+fn second() -> db.Migration {
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.AddIndex(String.from("item"), String.from("city, name")))
+  return db.migration("0002_second", move ops)
+}
+
+fn third() -> db.Migration {
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.RenameField(String.from("item"), String.from("city"), String.from("town")))
+  return db.migration("0003_third", move ops)
+}
+
+fn plan(steps: Int) -> List<db.Migration> {
+  var out = List<db.Migration>.new()
+  out.push(first())
+  if steps > 1 { out.push(second()) }
+  if steps > 2 { out.push(third()) }
+  return move out
+}
+
+fn filled(data: view db.Database) {
+  assert(data.insert("item", row("a", "10", "Cali")).is_ok())
+  assert(data.insert("item", row("b", "-2.50", "Cali")).is_ok())
+  assert(data.insert("item", row("c", "9.5", "Pasto")).is_ok())
+  assert(data.insert("item", row("d", "-30", "Cali")).is_ok())
+}
+
+fn names(found: view Result<List<db.Row>, String>) -> String {
+  match found {
+    Ok(rows) => {
+      var out = String.new()
+      for i in 0..rows.len() { out.push_str(rows.at(i).text("name")) }
+      return move out
+    }
+    Err(problem) => { return problem.clone() }
+  }
+}
+
+test "a float is stored in one form and refuses what is not a finite number" {
+  let data = db.test_database()
+  assert(data.migrate(plan(1)).is_ok())
+  assert(data.insert("item", row("a", "1.50", "")).is_ok())
+  match data.get("item", 1) {
+    Some(found) => {
+      assert(found.text("price").eq("1.5"))
+      assert(found.float("price") == 1.5)
+    }
+    None => { assert(false) }
+  }
+  assert(data.insert("item", row("b", "x", "")).is_err())
+  assert(data.insert("item", row("b", "nan", "")).is_err())
+  assert(data.insert("item", row("b", "inf", "")).is_err())
+  assert(data.insert("item", row("b", "1e999", "")).is_err())
+}
+
+test "floats filter, order and add up as numbers, with and without an index" {
+  let data = db.test_database()
+  assert(data.migrate(plan(1)).is_ok())
+  filled(data)
+  assert(names(data.query("item").order_by("price").all()).eq("dbca"))
+  assert(names(data.query("item").order_by("-price").all()).eq("acbd"))
+  assert(names(data.query("item").filter("price__gt", "-2.5").order_by("price").all()).eq("ca"))
+  assert(names(data.query("item").filter("price__lte", "-2.5").all()).eq("bd"))
+  assert(names(data.query("item").filter("price", "10.00").all()).eq("a"))
+  // without the ordered index in the lead
+  assert(names(data.query("item").filter("city", "Cali").filter("price__lt", "0").order_by("price").all()).eq("db"))
+  assert(names(data.query("item").exclude("price__gt", "0").order_by("-name").all()).eq("db"))
+  match data.query("item").sum_float("price") {
+    Ok(total) => { assert(total == -13.0) }
+    Err(_) => { assert(false) }
+  }
+  match data.query("item").average("price") {
+    Ok(mean) => { assert(mean.unwrap_or(0.0) == -3.25) }
+    Err(_) => { assert(false) }
+  }
+  match data.query("item").group_by("city") {
+    Ok(groups) => {
+      match groups.at(0).average("price") {
+        Ok(mean) => { assert(mean.unwrap_or(0.0) == -7.5) }
+        Err(_) => { assert(false) }
+      }
+    }
+    Err(_) => { assert(false) }
+  }
+}
+
+fn write_file(file: view String) {
+  let data = db.open(file).unwrap()
+  assert(data.migrate(plan(2)).is_ok())
+  assert(data.insert("item", row("a", "1e300", "Cali")).is_ok())
+  assert(data.insert("item", row("b", "", "Cali")).is_ok())
+}
+
+fn read_file(file: view String) {
+  let data = db.open(file).unwrap()
+  let fields = data.fields("item")
+  assert(fields.at(1).kind == db.Kind.Float)
+  assert(data.indexes("item").join(";").eq("city,name"))
+  assert(names(data.query("item").filter("city", "Cali").filter("name", "a").all()).eq("a"))
+  assert(data.get("item", 1).unwrap().text("price").eq("1e300"))
+  let exported = portability.export_json(data, "item")
+  assert(exported.contains("1e300") && exported.contains("null"))
+  let read = portability.parse_json("[{{\"price\": 2.5}}]").unwrap()
+  let first_record = read.at(0).clone()
+  assert(first_record.at(0).1.eq("2.5"))
+}
+
+fn write_sql(sql: view String) {
+  let data = db.open_sql(sql).unwrap()
+  assert(data.migrate(plan(2)).is_ok())
+  assert(data.insert("item", row("a", "0.1", "Cali")).is_ok())
+  assert(data.insert("item", row("b", "", "Cali")).is_ok())
+}
+
+test "a float survives the file, the sql mirror and a json export" {
+  let file = "float_field.db"
+  let sql = "float_field.sqlite"
+  for target in [file, sql] {
+    let _ = fs.remove_file(target)
+  }
+  write_file(file)
+  read_file(file)
+  write_sql(sql)
+  let again = db.open_sql(sql).unwrap()
+  assert(again.get("item", 1).unwrap().text("price").eq("0.1"))
+  assert(again.get("item", 2).unwrap().text("price").eq(""))
+  assert(again.indexes("item").join(";").eq("city,name"))
+  for target in [file, sql, "float_field.db.wal", "float_field.db.owner", "float_field.db.lock", "float_field.sqlite.lock", "float_field.sqlite.owner"] {
+    let _ = fs.remove_file(target)
+  }
+}
+
+test "an index is checked, follows writes and renames, and is taken back" {
+  let data = db.test_database()
+  assert(data.migrate(plan(2)).is_ok())
+  filled(data)
+  assert(data.indexes("item").join(";").eq("city,name"))
+  assert(names(data.query("item").filter("city", "Cali").all()).eq("abd"))
+  assert(names(data.query("item").filter("city", "Cali").filter("name", "b").all()).eq("b"))
+  assert(data.update("item", 2, row("b", "1", "Pasto")).is_ok())
+  assert(data.delete("item", 4).is_ok())
+  assert(names(data.query("item").filter("city", "Cali").all()).eq("a"))
+  assert(names(data.query("item").filter("city", "Pasto").all()).eq("bc"))
+  assert(names(data.query("item").filter("city", "Pasto").filter("name", "b").all()).eq("b"))
+  assert(data.migrate(plan(3)).is_ok())
+  assert(data.indexes("item").join(";").eq("town,name"))
+  assert(names(data.query("item").filter("town", "Pasto").all()).eq("bc"))
+  assert(data.migrate_back(plan(3), "0001_first").is_ok())
+  assert(data.indexes("item").is_empty())
+}
+
+fn refused(op: db.Op) -> Bool {
+  let data = db.test_database()
+  var steps = plan(2)
+  var ops = List<db.Op>.new()
+  ops.push(move op)
+  steps.push(db.migration("0003_bad", move ops))
+  return data.migrate(steps).is_err()
+}
+
+test "an index over unknown or repeated fields, or a field of an index, is refused" {
+  assert(refused(db.Op.AddIndex(String.from("item"), String.from("nothing"))))
+  assert(refused(db.Op.AddIndex(String.from("item"), String.from("name,name"))))
+  assert(refused(db.Op.AddIndex(String.from("item"), String.from("city,name"))))
+  assert(refused(db.Op.AddIndex(String.from("nothing"), String.from("name"))))
+  assert(refused(db.Op.RemoveIndex(String.from("item"), String.from("name"))))
+  assert(refused(db.Op.RemoveField(String.from("item"), String.from("city"))))
+}
+
+test "makemigrations writes new and removed indexes and float fields" {
+  var item = List<db.Field>.new()
+  item.push(db.text("name"))
+  item.push(db.float("price").optional().ordered_index())
+  item.push(db.text("city").optional())
+  item.push(db.float("tax").optional())
+  var wanted = migrations.models()
+  wanted.model("item", move item)
+  wanted.index("item", "price,name")
+  match migrations.make(plan(2), wanted, "next") {
+    Ok(found) => {
+      let draft = found.unwrap()
+      assert(draft.source.contains("db.float(\"tax\").optional()"))
+      assert(draft.source.contains("db.Op.RemoveIndex(String.from(\"item\"), String.from(\"city,name\"))"))
+      assert(draft.source.contains("db.Op.AddIndex(String.from(\"item\"), String.from(\"price,name\"))"))
+    }
+    Err(_) => { assert(false) }
+  }
+}

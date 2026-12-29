@@ -1,6 +1,7 @@
 import cache
 import i18n
 import mail
+import std.base64
 import tasks
 import uploads
 import std.http.server
@@ -312,4 +313,58 @@ test "uploads are checked by size, extension and content" {
   assert(uploads.check(part("a.html", "GIF89a"), rules).is_err())
   assert(uploads.check(part("gif", "GIF89a"), rules).is_err())
   assert(uploads.check(part("a.gif", ""), rules).is_err())
+}
+
+test "a subject with accents goes as encoded words of whole characters" {
+  var subject = String.new()
+  for _ in 0..20 { subject.push_str("año ñ ") }
+  let wire = mail.render(mail.message("a@b.co", "c@d.co", subject, "hola")).unwrap()
+  let header = String.from(wire.slice(wire.find("Subject: ") + 9, wire.find("\r\nMIME-Version")))
+  let lines = header.split("\r\n ")
+  assert(lines.len() > 2)
+  var read = String.new()
+  for i in 0..lines.len() {
+    let word = lines.at(i).clone()
+    assert(word.len() <= 75 && word.starts_with("=?UTF-8?B?") && word.ends_with("?="))
+    let bytes = base64.decode(String.from(word.slice(10, word.len() - 2))).unwrap()
+    // a word starts with a whole character
+    assert(bytes.byte(0) < 128 || bytes.byte(0) >= 192)
+    read.push_str(bytes)
+  }
+  assert(read.eq(subject))
+  assert(mail.render(mail.message("a@b.co", "c@d.co", "Order 1", "hola")).unwrap().contains("Subject: Order 1\r\n"))
+}
+
+test "attachments go base64 in a mixed message, named with accents" {
+  var message = mail.message("a@b.co", "c@d.co", "Files", "hola")
+  var data = String.new()
+  for i in 0..200 { data.push_byte(i % 128) }
+  message.attach("informe.bin", "application/octet-stream", data)
+  message.attach("año.txt", "text/plain", "uno")
+  let wire = mail.render(message).unwrap()
+  assert(wire.contains("Content-Type: multipart/mixed; boundary="))
+  assert(wire.contains("Content-Type: text/plain; charset=utf-8\r\n\r\nhola\r\n--"))
+  assert(wire.contains("Content-Disposition: attachment; filename=\"informe.bin\"\r\n\r\n"))
+  assert(wire.contains("filename=\"a_o.txt\";\r\n filename*=UTF-8''a%C3%B1o.txt\r\n\r\ndW5v\r\n"))
+  let start = wire.find("filename=\"informe.bin\"\r\n\r\n") + 26
+  let rest = String.from(wire.slice(start, wire.len()))
+  let block = String.from(rest.slice(0, rest.find("--")))
+  let lines = block.trim().split("\r\n")
+  assert(lines.len() == 4 && lines.at(0).len() == 76)
+  assert(base64.decode(String.from(block.trim().replace("\r\n", ""))).unwrap().eq(data))
+}
+
+test "an attachment cannot add headers or name a path" {
+  let names: [Text; 4] = ["", "a\r\nBcc: x@y.co", "a\"b", "../a"]
+  for i in 0..4 {
+    var message = mail.message("a@b.co", "c@d.co", "s", "t")
+    message.attach(String.from(names.at(i)), "text/plain", "x")
+    assert(mail.render(message).is_err())
+  }
+  let types: [Text; 4] = ["text", "text/plain\r\nBcc: x@y.co", "text/", "a/b/c"]
+  for i in 0..4 {
+    var message = mail.message("a@b.co", "c@d.co", "s", "t")
+    message.attach("a.txt", String.from(types.at(i)), "x")
+    assert(mail.render(message).is_err())
+  }
 }

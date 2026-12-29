@@ -129,6 +129,9 @@ pub fn control(spec: view db.Field, current: view String, options: view List<(St
       }
       return "<input id=\"{name}\" type=\"number\" step=\"{step}\" name=\"{name}\" value=\"{template.escape(current)}\"{required}>"
     }
+    db.Kind.Float => {
+      return "<input id=\"{name}\" type=\"number\" step=\"any\" name=\"{name}\" value=\"{template.escape(current)}\"{required}>"
+    }
     db.Kind.Json => {
       return "<textarea id=\"{name}\" name=\"{name}\" rows=\"8\"{required}>{template.escape(current)}</textarea>"
     }

@@ -45,7 +45,7 @@ fn users_on_sql(file: view String) -> Result<Int, String> {
 `autoadmin`, and `db.open_sql` keeps those in `std.sql`. To move the data:
 
 1. Declare the same models in a `db` plan (`accounts.migration()` is the model `users`), with the same model and
-   column names. A `float` column has no field of its own in `db`: use `decimal`.
+   column names. A `float` column is a `db.float` field.
 2. Open and migrate both, the old store with its old plan, and the new database in a new file.
 3. `database.import_sql(store)`.
 

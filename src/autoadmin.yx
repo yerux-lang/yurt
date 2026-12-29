@@ -1,6 +1,7 @@
 // The admin generated from the models: index, searchable lists and add, change and delete forms,
 // guarded by the permissions "<model>.view", ".add", ".change" and ".delete".
 import std.http.server
+import std.text as stext
 import std.sort
 import std.time
 import std.validation
@@ -216,6 +217,23 @@ fn compare_cells(a: view Cell, b: view Cell) -> Int {
 // numbers sort by value, text without regard to case
 fn sort_key(spec: view db.Field, text: view String) -> String {
   match spec.kind {
+    db.Kind.Float => {
+      match stext.parse_float(text) {
+        Ok(number) => {
+          var sign = "1"
+          var magnitude = if number < 0.0 { 0.0 - number } else { number }
+          var bits = magnitude.to_bits().to_int()
+          if number < 0.0 {
+            sign = "0"
+            bits = 9223372036854775807 - bits
+          }
+          var padded = "{bits}"
+          while padded.len() < 19 { padded = "0{padded}" }
+          return "{sign}{padded}"
+        }
+        Err(_) => {}
+      }
+    }
     db.Kind.Integer => {
       var number = 0
       if text.parse_int(number) {

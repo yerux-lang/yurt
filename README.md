@@ -254,6 +254,7 @@ relation once for all the rows of the query, and `row.related(name)` gives them.
 
 ```yerux
 item.push(db.decimal("price", 10, 2))          // exact: stored and read as "12.50"
+item.push(db.float("weight").optional())       // binary floating point; row.float("weight")
 item.push(db.date("day").optional())           // "2026-03-01"
 item.push(db.datetime("made").auto_now_add())  // "2026-03-01 09:05:00", UTC; auto_now() on every save
 item.push(db.uuid("code").distinct())
@@ -262,6 +263,7 @@ item.push(db.json_data("extra").optional())
 
 Values are checked and written in one form, so filters and `order_by` compare dates in time order and decimals as
 numbers (`price__gt` of "9.9" finds "10.50"). Add decimals with `sum_decimal` or `annotate_sum`, which are exact.
+A `float` refuses infinities and NaN and compares as a number; add it with `sum_float`.
 There are no time zones: a moment is UTC, and an offset is refused. A decimal takes at most 18 digits.
 
 ### Create, update and delete views
@@ -335,6 +337,10 @@ snapshot.
 `db.Op.AddUnique("task", "title,owner")` is `unique_together`: no two rows may hold the same values in all of those
 fields, and every write and migration checks it (a row with one of them empty collides with none).
 `models.unique_together("task", "title,owner")` declares it for `makemigrations`.
+
+`db.Op.AddIndex("task", "owner,title")` is an entry of `Meta.indexes`: a query with exact values for `owner`, or
+for `owner` and `title`, reads only the rows holding them (a value for `title` alone does not use it).
+`models.index("task", "owner,title")` declares it. For one field, `.indexed()` and `.ordered_index()` also work.
 
 `database.migrate_back(plan, "0001_first")` undoes the migrations after that one (`""` for all), newest first, all or
 none; the command is `migrateback NAME|zero`. What a migration dropped comes back empty, and a data migration
@@ -462,7 +468,7 @@ links are never served or collected.
 
 | Module | What it does |
 |---|---|
-| `yurt.mail` | `mailer(Backend.Console / Files(dir) / Memory / Smtp(ip, port) / SmtpTls(ip, port, name, ca_file) / SmtpAuth(ip, port, name, ca_file, user, password)).send(message(from, to, subject, text))`. `SmtpAuth` verifies TLS and sends credentials only inside the encrypted connection. `SmtpAuthInsecure` is the explicit opt-in for clear-text authentication; `Smtp` remains unauthenticated. |
+| `yurt.mail` | `mailer(Backend.Console / Files(dir) / Memory / Smtp(ip, port) / SmtpTls(ip, port, name, ca_file) / SmtpAuth(ip, port, name, ca_file, user, password)).send(message(from, to, subject, text))`. `SmtpAuth` verifies TLS and sends credentials only inside the encrypted connection. `SmtpAuthInsecure` is the explicit opt-in for clear-text authentication; `Smtp` remains unauthenticated. `message.attach(name, media_type, bytes)` adds a file; accents in the subject and in file names are encoded. |
 | `yurt.tasks` | `queue(attempts, retry_ms)`, `enqueue`, `enqueue_in`; implement `tasks.Worker` and call `run_due`, or `run` on a thread inside `scope`. The queue is lost on restart. |
 | `yurt.cache` | `cache(max_entries)` with `get`, `set(key, value, ttl_ms)`, `add`, `incr`, `decr`, `has_key`, `touch`, `get_many`, `set_many`, `delete_many`, `delete`, `clear`. |
 | `yurt.i18n` | `catalog(fallback)`, `load(lang, json)`, `text`, `format`, `plural`, `negotiate(accept_language)`. |
@@ -564,14 +570,14 @@ included. See [models on std.sql](docs/SQL.md).
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters (`str`, `int`, `slug`, `uuid`, `path`), function and class views, JSON list and detail, create/update/delete generic views | includes, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, `prefetch_related`, `get_or_create`, `bulk_create`, date, datetime, decimal, UUID and JSON fields, aggregates, grouping and annotations, one-to-one, `cascade`/`set_null`, bulk `update`, `increment` and `delete`, data checks when a field changes, `RenameModel`, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields and `unique_together`, backwards migrations, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | composite indexes for lookups, floats, other backends, time zones, rename detection (`RenameModel` and `RenameField` exist, but `makemigrations` does not infer them) |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, `prefetch_related`, `get_or_create`, `bulk_create`, date, datetime, decimal, float, UUID and JSON fields, aggregates, grouping and annotations, one-to-one, `cascade`/`set_null`, bulk `update`, `increment` and `delete`, data checks when a field changes, `RenameModel`, hash, ordered and composite indexes, cursor pagination, write-ahead log with crash recovery, unique fields and `unique_together`, backwards migrations, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | ranges and ordering on composite indexes, other backends, time zones, rename detection (`RenameModel` and `RenameField` exist, but `makemigrations` does not infer them) |
 | Forms | form classes, field controls, errors, CSRF, forms from models with many-to-many, formsets, reusable validators, uploads | custom widgets, file model fields |
 | Templates | inheritance, loops, conditions, escaping, built-in filters (`upper`, `lower`, `title`, `capitalize`, `trim`, `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`, `date`, `slugify`, `safe`), `with`, filters and tags of your own | context processors |
 | Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, password validators, path rules | per-object permissions, remember me, other user models |
 | Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts, history, CSV/JSON import and export | inlines, date hierarchy |
 | Commands | migrate, migrateback, makemigrations, showmigrations, check, createsuperuser, changepassword, clearsessions, dumpdata, loaddata, flush, collectstatic, startproject, startapp, runserver, commands of your own; tests are `yerux test` | shell (Yerux is compiled), sqlmigrate (no SQL) |
 | Middleware and security | hooks, security headers, signed sessions, allowed hosts, HTTPS redirect, conditional GET (`ETag`/304) | gzip |
-| Mail | console, file, memory, SMTP, verified TLS, authentication, HTML alternative | attachments |
+| Mail | console, file, memory, SMTP, verified TLS, authentication, HTML alternative, attachments, subjects with accents | accents in sender and recipient names, inline images |
 | Tasks | in-memory and persistent queues, delays, retries, leases | results, scheduling |
 | REST (DRF) | serializers, viewsets, router, filters, search, ordering, page and cursor pagination, permissions, ownership, throttling, tokens, OpenAPI, browsable pages | custom serializer fields, nested writes, versioning, renderers |
 | Channels | WebSocket consumers, groups, publishing from views | several processes (channel layers), binary messages |

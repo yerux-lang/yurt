@@ -385,12 +385,14 @@ fn stored(spec: view db.Field, value: view json.Value) -> Option<String> {
         db.Kind.Integer => { return Some("{number}") }
         db.Kind.Reference => { return Some("{number}") }
         db.Kind.Decimal => { return Some("{number}") }
+        db.Kind.Float => { return Some("{number}") }
         _ => { return None }
       }
     }
     json.Value.Float(number) => {
       match spec.kind {
         db.Kind.Decimal => { return Some("{number}") }
+        db.Kind.Float => { return Some("{number}") }
         _ => { return None }
       }
     }
@@ -736,6 +738,7 @@ fn kind_schema(spec: view db.Field) -> json.Value {
   match spec.kind {
     db.Kind.Boolean => { out.put_str("type", "boolean") }
     db.Kind.Integer => { out.put_str("type", "integer") }
+    db.Kind.Float => { out.put_str("type", "number") }
     db.Kind.Reference => {
       out.put_str("type", "integer")
       out.put_str("description", "id of a {spec.target}")

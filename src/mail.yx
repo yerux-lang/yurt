@@ -7,12 +7,24 @@ import std.path
 import std.time
 import std.tls
 
-pub struct Message { from: String, to: List<String>, subject: String, text: String, html: String }
+pub struct Message { from: String, to: List<String>, subject: String, text: String, html: String, attachments: List<Attachment> }
+
+struct Attachment { name: String, media_type: String, data: String }
+
+derive Clone for Attachment
 
 pub fn message(from: view String, to: view String, subject: view String, text: view String) -> Message {
   var recipients = List<String>.new()
   recipients.push(to.clone())
-  return Message { from: from.clone(), to: move recipients, subject: subject.clone(), text: text.clone(), html: String.new() }
+  return Message { from: from.clone(), to: move recipients, subject: subject.clone(), text: text.clone(), html: String.new(), attachments: List<Attachment>.new() }
+}
+
+impl Message {
+  /// Add a file to the message, as `EmailMessage.attach`: `data` are its bytes, `media_type` its type
+  /// ("application/pdf"). The name may have accents. `render` refuses a name or type that could add headers.
+  fn attach(mut self, name: view String, media_type: view String, data: view String) {
+    self.attachments.push(Attachment { name: name.clone(), media_type: media_type.clone(), data: data.clone() })
+  }
 }
 
 pub enum Backend {
@@ -74,6 +86,90 @@ fn crlf(text: view String) -> String {
   return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
 }
 
+fn plain_ascii(value: view String) -> Bool {
+  for i in 0..value.len() { if value.byte(i) >= 128 { return false } }
+  return true
+}
+
+// A header text that is not ASCII, as encoded words (RFC 2047) of whole characters, one to a line.
+fn encoded_words(value: view String) -> String {
+  if plain_ascii(value) { return value.clone() }
+  var words = List<String>.new()
+  var start = 0
+  while start < value.len() {
+    // at most 45 bytes, so that a word stays within 75 characters; never cut inside a character
+    var end = start + 45
+    if end >= value.len() { end = value.len() } else {
+      while end > start + 1 && value.byte(end) >= 128 && value.byte(end) < 192 { end = end - 1 }
+    }
+    words.push("=?UTF-8?B?{base64.encode(String.from(value.slice(start, end)))}?=")
+    start = end
+  }
+  return words.join("\r\n ")
+}
+
+// base64 in lines of 76 characters
+fn base64_lines(data: view String) -> String {
+  let encoded = base64.encode(data)
+  var out = String.new()
+  var start = 0
+  while start < encoded.len() {
+    var end = start + 76
+    if end > encoded.len() { end = encoded.len() }
+    out.push_str(encoded.slice(start, end))
+    out.push_str("\r\n")
+    start = end
+  }
+  return move out
+}
+
+// the parameters that name a file: a name with other than ASCII goes percent encoded too (RFC 2231)
+fn file_name(name: view String) -> String {
+  if plain_ascii(name) { return "filename=\"{name}\"" }
+  let hexadecimal = String.from("0123456789ABCDEF")
+  var fallback = String.new()
+  var encoded = String.new()
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 {
+      encoded.push_byte(b)
+    } else {
+      encoded.push_byte(37)
+      encoded.push_byte(hexadecimal.byte(b.to_int() / 16))
+      encoded.push_byte(hexadecimal.byte(b.to_int() % 16))
+    }
+    if b < 128 { fallback.push_byte(b) } else if b >= 192 { fallback.push_byte(95) }
+  }
+  return "filename=\"{fallback}\";\r\n filename*=UTF-8''{encoded}"
+}
+
+fn safe_name(name: view String) -> Bool {
+  if name.is_empty() || name.len() > 200 || !one_line(name) { return false }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if b == 9 || b == 34 || b == 92 || b == 47 { return false }
+  }
+  return true
+}
+
+// "type/subtype", nothing else
+fn safe_type(value: view String) -> Bool {
+  let slash = value.find("/")
+  if slash <= 0 || slash + 1 == value.len() || value.len() > 100 { return false }
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 43 || (b == 47 && i == slash)) { return false }
+  }
+  return true
+}
+
+fn boundary_text() -> Result<String, String> {
+  match crypto.random_hex(16) {
+    Ok(value) => { return Ok(move value) }
+    Err(_) => { return Err("no random bytes for the boundary") }
+  }
+}
+
 /// The message as it goes on the wire. Refuses addresses and subjects that could add headers.
 pub fn render(mail: view Message) -> Result<String, String> {
   if !address(mail.from) { return Err("invalid sender address") }
@@ -82,19 +178,30 @@ pub fn render(mail: view Message) -> Result<String, String> {
     if !address(mail.to.at(i)) { return Err("invalid recipient address") }
   }
   if !one_line(mail.subject) { return Err("the subject has a line break or a control character") }
-  var out = "Date: {date()}\r\nFrom: {mail.from}\r\nTo: {mail.to.join(", ")}\r\nSubject: {mail.subject}\r\nMIME-Version: 1.0\r\n"
-  let plain = "Content-Type: text/plain; charset=utf-8\r\n\r\n{crlf(mail.text)}\r\n"
-  if mail.html.is_empty() {
-    out.push_str(plain)
+  for i in 0..mail.attachments.len() {
+    if !safe_name(mail.attachments.at(i).name) { return Err("an attachment has a name that is empty, too long or has a path, quote or control character") }
+    if !safe_type(mail.attachments.at(i).media_type) { return Err("an attachment has an invalid media type") }
+  }
+  var out = "Date: {date()}\r\nFrom: {mail.from}\r\nTo: {mail.to.join(", ")}\r\nSubject: {encoded_words(mail.subject)}\r\nMIME-Version: 1.0\r\n"
+  var content = "Content-Type: text/plain; charset=utf-8\r\n\r\n{crlf(mail.text)}\r\n"
+  if !mail.html.is_empty() {
+    let boundary = boundary_text()?
+    let text_part = move content
+    content = "Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{text_part}"
+    content.push_str("--{boundary}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{crlf(mail.html)}\r\n--{boundary}--\r\n")
+  }
+  if mail.attachments.is_empty() {
+    out.push_str(content)
     return Ok(move out)
   }
-  let boundary = match crypto.random_hex(16) {
-    Ok(value) => { move value }
-    Err(_) => { return Err("no random bytes for the boundary") }
+  let boundary = boundary_text()?
+  out.push_str("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{content}")
+  for i in 0..mail.attachments.len() {
+    let file = mail.attachments.at(i).clone()
+    out.push_str("--{boundary}\r\nContent-Type: {file.media_type}\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; {file_name(file.name)}\r\n\r\n")
+    out.push_str(base64_lines(file.data))
   }
-  out.push_str("Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n")
-  out.push_str("--{boundary}\r\n{plain}")
-  out.push_str("--{boundary}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{crlf(mail.html)}\r\n--{boundary}--\r\n")
+  out.push_str("--{boundary}--\r\n")
   return Ok(move out)
 }
 

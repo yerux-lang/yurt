@@ -347,3 +347,16 @@ test "forms give each type its input" {
   assert(forms.control(db.decimal("p", 8, 2), "1.00", none).contains("step=\"0.01\""))
   assert(forms.control(db.json_data("j"), "[1]", none).starts_with("<textarea"))
 }
+
+test "a float field has a number input that takes any step" {
+  var fields = List<db.Field>.new()
+  fields.push(db.float("price"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("thing"), move fields))
+  var plan = List<db.Migration>.new()
+  plan.push(db.migration("0001_thing", move ops))
+  let database = db.test_database()
+  assert(database.migrate(plan).is_ok())
+  let html = forms.model_form(database, "thing", List<String>.new(), List<(String, String)>.new(), validation.new(), "t", "/p/")
+  assert(html.contains("type=\"number\" step=\"any\" name=\"price\""))
+}

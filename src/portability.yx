@@ -76,6 +76,9 @@ pub fn export_json(database: view db.Database, model: view String) -> String {
         db.Kind.Boolean => { item.put_bool(spec.name, text.eq("true")) }
         db.Kind.Integer => { if text.parse_int(number) { item.put_int(spec.name, number) } else { item.put(spec.name, json.Value.Null) } }
         db.Kind.Reference => { if text.parse_int(number) { item.put_int(spec.name, number) } else { item.put(spec.name, json.Value.Null) } }
+        db.Kind.Float => {
+          if text.is_empty() { item.put(spec.name, json.Value.Null) } else { item.put(spec.name, json.Value.Float(rows.at(r).float(spec.name))) }
+        }
         _ => { item.put_str(spec.name, text) }
       }
     }
@@ -120,6 +123,7 @@ pub fn parse_json(source: view String) -> Result<List<List<(String, String)>>, S
               match members.at(m).value {
                 json.Value.Str(text) => { pairs.push((move key, String.from(text))) }
                 json.Value.Int(number) => { pairs.push((move key, "{number}")) }
+                json.Value.Float(number) => { pairs.push((move key, "{number}")) }
                 json.Value.Bool(flag) => { pairs.push((move key, "{flag}")) }
                 json.Value.Null => { pairs.push((move key, String.new())) }
                 _ => { return Err("record {i + 1}: '{key}' is not a simple value") }

@@ -2,7 +2,7 @@
 ^(filelock|wal): 
 : Auth\.fn session_(end|id|new|store_value|value)\(
 : Database\.fn (add_link|apply_plan|drop_link|links_changed|compact_if_old)\(
-: Query\.fn (clause|copy)\(
+: Query\.fn (clause|copy|floats)\(
 : Hub\.fn (enter|quit|leave|take)\(
 : Templates\.fn find\(
 ^formats: 

@@ -5,11 +5,11 @@ struct Declared { name: String, fields: List<db.Field> }
 
 derive Clone for Declared
 
-pub struct Models { items: List<Declared>, relations: List < (String, String, String) >, groups: List < (String, String) > }
+pub struct Models { items: List<Declared>, relations: List < (String, String, String) >, groups: List < (String, String) >, indexes: List < (String, String) > }
 
 /// Declare every model of the application here. "users" may be left to `accounts.migration()`.
 pub fn models() -> Models {
-  return Models { items: List<Declared>.new(), relations: List < (String, String, String) >.new(), groups: List < (String, String) >.new() }
+  return Models { items: List<Declared>.new(), relations: List < (String, String, String) >.new(), groups: List < (String, String) >.new(), indexes: List < (String, String) >.new() }
 }
 
 impl Models {
@@ -20,6 +20,11 @@ impl Models {
   /// A unique group, as `db.Op.AddUnique(model, "a,b")`: write the fields without spaces.
   fn unique_together(mut self, model: view String, fields: view String) {
     self.groups.push((model.clone(), fields.clone()))
+  }
+
+  /// A search index, as `db.Op.AddIndex(model, "a,b")`: write the fields without spaces.
+  fn index(mut self, model: view String, fields: view String) {
+    self.indexes.push((model.clone(), fields.clone()))
   }
 
   /// A many-to-many relation, as `db.Op.CreateRelation(owner, name, target)`.
@@ -58,6 +63,7 @@ fn kind_word(kind: view db.Kind) -> Text {
     db.Kind.Decimal => { return "decimal" }
     db.Kind.Uuid => { return "uuid" }
     db.Kind.Json => { return "json_data" }
+    db.Kind.Float => { return "float" }
   }
 }
 
@@ -77,6 +83,7 @@ fn plain(spec: view db.Field) -> db.Field {
     db.Kind.Decimal => { return db.decimal(spec.name, spec.digits, spec.places) }
     db.Kind.Uuid => { return db.uuid(spec.name) }
     db.Kind.Json => { return db.json_data(spec.name) }
+    db.Kind.Float => { return db.float(spec.name) }
   }
 }
 
@@ -216,6 +223,18 @@ pub fn make(plan: view List<db.Migration>, wanted: view Models, label: view Stri
     }
   }
 
+  // and indexes
+  for i in 0..existing.len() {
+    let name = existing.at(i).clone()
+    if declared(wanted, name) < 0 { continue }
+    let indexes = built.indexes(name)
+    for g in 0..indexes.len() {
+      if grouped(wanted.indexes, name, indexes.at(g)) { continue }
+      changes.push("remove index {name}({indexes.at(g)})")
+      body.push_str("  ops.push(db.Op.RemoveIndex({owned(name)}, {owned(indexes.at(g))}))\n")
+    }
+  }
+
   // relations that go away, before the models they join
   for i in 0..relations.len() {
     let old = relations.at(i)
@@ -284,6 +303,13 @@ pub fn make(plan: view List<db.Migration>, wanted: view Models, label: view Stri
     if existing.contains(group.0) && built.uniques(group.0).contains(group.1) { continue }
     changes.push("add unique {group.0}({group.1})")
     body.push_str("  ops.push(db.Op.AddUnique({owned(group.0)}, {owned(group.1)}))\n")
+  }
+
+  for i in 0..wanted.indexes.len() {
+    let group = wanted.indexes.at(i)
+    if existing.contains(group.0) && built.indexes(group.0).contains(group.1) { continue }
+    changes.push("add index {group.0}({group.1})")
+    body.push_str("  ops.push(db.Op.AddIndex({owned(group.0)}, {owned(group.1)}))\n")
   }
 
   for i in 0..wanted.relations.len() {
