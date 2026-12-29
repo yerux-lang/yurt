@@ -5,16 +5,21 @@ struct Declared { name: String, fields: List<db.Field> }
 
 derive Clone for Declared
 
-pub struct Models { items: List<Declared>, relations: List < (String, String, String) > }
+pub struct Models { items: List<Declared>, relations: List < (String, String, String) >, groups: List < (String, String) > }
 
 /// Declare every model of the application here. "users" may be left to `accounts.migration()`.
 pub fn models() -> Models {
-  return Models { items: List<Declared>.new(), relations: List < (String, String, String) >.new() }
+  return Models { items: List<Declared>.new(), relations: List < (String, String, String) >.new(), groups: List < (String, String) >.new() }
 }
 
 impl Models {
   fn model(mut self, name: view String, fields: List<db.Field>) {
     self.items.push(Declared { name: name.clone(), fields: move fields })
+  }
+
+  /// A unique group, as `db.Op.AddUnique(model, "a,b")`: write the fields without spaces.
+  fn unique_together(mut self, model: view String, fields: view String) {
+    self.groups.push((model.clone(), fields.clone()))
   }
 
   /// A many-to-many relation, as `db.Op.CreateRelation(owner, name, target)`.
@@ -139,6 +144,13 @@ fn related(list: view List < (String, String, String) >, owner: view String, nam
   return false
 }
 
+fn grouped(list: view List < (String, String) >, model: view String, fields: view String) -> Bool {
+  for i in 0..list.len() {
+    if list.at(i).0.eq(model) && list.at(i).1.eq(fields) { return true }
+  }
+  return false
+}
+
 // new models, referenced ones first
 fn creation_order(wanted: view Models, existing: view List<String>) -> Result<List<Int>, String> {
   var order = List<Int>.new()
@@ -191,6 +203,18 @@ pub fn make(plan: view List<db.Migration>, wanted: view Models, label: view Stri
   var changes = List<String>.new()
   var body = String.new()
   var counter = 0
+
+  // unique groups that go away, before the fields they use
+  for i in 0..existing.len() {
+    let name = existing.at(i).clone()
+    if declared(wanted, name) < 0 { continue }
+    let groups = built.uniques(name)
+    for g in 0..groups.len() {
+      if grouped(wanted.groups, name, groups.at(g)) { continue }
+      changes.push("remove unique {name}({groups.at(g)})")
+      body.push_str("  ops.push(db.Op.RemoveUnique({owned(name)}, {owned(groups.at(g))}))\n")
+    }
+  }
 
   // relations that go away, before the models they join
   for i in 0..relations.len() {
@@ -252,6 +276,14 @@ pub fn make(plan: view List<db.Migration>, wanted: view Models, label: view Stri
     if added && removed {
       body.push_str("  // if a field of {item.name} was renamed, use db.Op.RenameField to keep its values\n")
     }
+  }
+
+  // after the fields they use exist
+  for i in 0..wanted.groups.len() {
+    let group = wanted.groups.at(i)
+    if existing.contains(group.0) && built.uniques(group.0).contains(group.1) { continue }
+    changes.push("add unique {group.0}({group.1})")
+    body.push_str("  ops.push(db.Op.AddUnique({owned(group.0)}, {owned(group.1)}))\n")
   }
 
   for i in 0..wanted.relations.len() {

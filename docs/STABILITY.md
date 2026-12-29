@@ -20,7 +20,8 @@ or change anything listed below, and a major release says how to move ([migratio
 ## What it does not cover
 
 - The module `sqlitedb` and `db.open_stored` with its types, which are experimental.
-- The modules `sqlorm`, `sqladmin`, `sqlaccounts`, `sqlforms` and `sqlrest`, which are experimental ([models on std.sql](SQL.md)).
+- The modules `sqlorm`, `sqladmin`, `sqlaccounts`, `sqlforms` and `sqlrest`, which are experimental; the models of
+  their own that they offer are deprecated in favour of `db` ([models on std.sql](SQL.md)).
 - The modules `wal`, `filelock`, `formats` and `scaffold`, and the names listed in `tools/internal`: public only so that
   the modules of the library can call them.
 - Any other field of a public type.

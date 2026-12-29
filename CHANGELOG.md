@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `db`: unique groups (`Op.AddUnique`, `Op.RemoveUnique`, `Database.uniques`, `migrations.Models.unique_together`).
+  A file that has one loses it if a 1.3 release writes it.
+- `db`: `Database.migrate_back` and the command `migrateback NAME|zero`.
+- `db`: `Database.import_sql(store)` moves the rows of `sqlorm` models into `db`, ids included.
+- Deprecated: the models of their own in `sqlorm`, `sqlaccounts`, `sqlforms`, `sqlrest` and `sqladmin`; use `db`
+  with `db.open_sql`.
+- Mail: a refused `AUTH` no longer puts the server's text, which may repeat the password, in the error; other
+  replies are cut to 200 printable bytes. A NUL in the user name or password and control characters in a subject
+  are refused. A failed `QUIT` after the message was accepted no longer reports a failure (which led to sending
+  it twice).
 ## 1.3.0
 
 Needs Yerux 3.11.0 or newer.

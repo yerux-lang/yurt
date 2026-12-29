@@ -1,0 +1,208 @@
+// What `sqlorm` had and `db` now has: unique groups, migrations backwards, and the way over for its data.
+import db
+import manage
+import migrations
+import sqlorm as orm
+import std.fs
+
+fn pairs(a: view String, av: view String, b: view String, bv: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((a.clone(), av.clone()))
+  out.push((b.clone(), bv.clone()))
+  return move out
+}
+
+fn one(name: view String, value: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((name.clone(), value.clone()))
+  return move out
+}
+
+fn first() -> db.Migration {
+  var task = List<db.Field>.new()
+  task.push(db.text("title"))
+  task.push(db.text("owner").optional())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("task"), move task))
+  return db.migration("0001_first", move ops)
+}
+
+fn second() -> db.Migration {
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.AddUnique(String.from("task"), String.from("title, owner")))
+  ops.push(db.Op.AddField(String.from("task"), db.text("note").optional()))
+  ops.push(db.Op.RenameField(String.from("task"), String.from("title"), String.from("name")))
+  return db.migration("0002_second", move ops)
+}
+
+fn plan(steps: Int) -> List<db.Migration> {
+  var out = List<db.Migration>.new()
+  out.push(first())
+  if steps > 1 { out.push(second()) }
+  return move out
+}
+
+test "a unique group is checked on every write and by the migration that adds it" {
+  let data = db.test_database()
+  assert(data.migrate(plan(1)).is_ok())
+  assert(data.insert("task", pairs("title", "a", "owner", "ann")).is_ok())
+  assert(data.insert("task", pairs("title", "a", "owner", "ann")).is_ok())
+  match data.migrate(plan(2)) {
+    Ok(_) => { panic("a repeated group was accepted") }
+    Err(problem) => { assert(problem.contains("repeats the values of 'title,owner'")) }
+  }
+  assert(data.delete("task", 2).unwrap() && data.migrate(plan(2)).unwrap() == 1)
+  let groups = data.uniques("task")
+  assert(groups.at(0).eq("name,owner"))
+  assert(data.insert("task", pairs("name", "a", "owner", "ann")).is_err())
+  let other = data.insert("task", pairs("name", "a", "owner", "bo")).unwrap()
+  assert(data.update("task", other, pairs("name", "a", "owner", "ann")).is_err())
+  assert(data.update("task", other, pairs("name", "a", "owner", "bo")).is_ok())
+  // an empty value collides with none
+  assert(data.insert("task", pairs("name", "x", "owner", "")).is_ok())
+  assert(data.insert("task", pairs("name", "x", "owner", "")).is_ok())
+  var gone = List<db.Migration>.new()
+  gone.push(first())
+  gone.push(second())
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.RemoveField(String.from("task"), String.from("owner")))
+  gone.push(db.migration("0003_owner", move ops))
+  assert(data.migrate(gone).is_err())
+}
+
+// the file is closed when this returns
+fn write_group(file: view String) -> Bool {
+  let data = db.open(file).unwrap()
+  assert(data.migrate(plan(2)).is_ok())
+  return data.insert("task", pairs("name", "a", "owner", "ann")).is_ok()
+}
+
+test "a unique group is kept in the file" {
+  let file = "unify_group.db"
+  let _ = fs.remove_file(file)
+  assert(write_group(file))
+  let again = db.open(file).unwrap()
+  assert(again.insert("task", pairs("name", "a", "owner", "ann")).is_err())
+  let _ = fs.remove_file(file)
+  let _ = fs.remove_file("{file}.wal")
+  let _ = fs.remove_file("{file}.owner")
+}
+
+test "migrations are undone, newest first, and keep the data that survives" {
+  let data = db.test_database()
+  assert(data.migrate(plan(2)).is_ok())
+  assert(data.insert("task", pairs("name", "a", "owner", "ann")).is_ok())
+  assert(data.migrate_back(plan(2), "nope").is_err())
+  assert(data.migrate_back(plan(2), "0001_first").unwrap() == 1)
+  assert(data.applied().len() == 1 && data.uniques("task").is_empty() && data.fields("task").len() == 2)
+  assert(data.get("task", 1).unwrap().text("title").eq("a"))
+  assert(data.migrate(plan(2)).unwrap() == 1 && data.get("task", 1).unwrap().text("name").eq("a"))
+  assert(manage.run(data, plan(2), words("migrateback", "zero")) == 0)
+  assert(data.applied().is_empty() && data.models().is_empty())
+}
+
+fn words(a: view String, b: view String) -> List<String> {
+  var out = List<String>.new()
+  out.push(a.clone())
+  out.push(b.clone())
+  return move out
+}
+
+test "a data migration and a required field without a default stop the way back, changing nothing" {
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.RemoveField(String.from("task"), String.from("title")))
+  var steps = plan(1)
+  steps.push(db.migration("0002_drop", move ops))
+  let data = db.test_database()
+  assert(data.migrate(plan(1)).is_ok())
+  assert(data.insert("task", pairs("title", "a", "owner", "ann")).is_ok())
+  assert(data.migrate(steps).is_ok())
+  assert(data.migrate_back(steps, "0001_first").is_err())
+  assert(data.applied().len() == 2 && data.fields("task").len() == 1)
+
+  var change = List<db.Op>.new()
+  change.push(db.Op.Transform(String.from("task"), |row| { return List<(String, String)>.new() }))
+  var other = plan(1)
+  other.push(db.migration("0002_data", move change))
+  let kept = db.test_database()
+  assert(kept.migrate(other).is_ok())
+  match kept.migrate_back(other, "") {
+    Ok(_) => { panic("a data migration was undone") }
+    Err(problem) => { assert(problem.contains("Transform")) }
+  }
+  assert(kept.applied().len() == 2)
+}
+
+test "makemigrations writes and drops unique groups" {
+  var wanted = migrations.models()
+  var task = List<db.Field>.new()
+  task.push(db.text("title"))
+  task.push(db.text("owner").optional())
+  wanted.model("task", move task)
+  wanted.unique_together("task", "title,owner")
+  let draft = migrations.make(plan(1), wanted, "group").unwrap().unwrap()
+  assert(draft.source.contains("db.Op.AddUnique(String.from(\"task\"), String.from(\"title,owner\"))"))
+  var bare = migrations.models()
+  var same = List<db.Field>.new()
+  same.push(db.text("name"))
+  same.push(db.text("owner").optional())
+  same.push(db.text("note").optional())
+  bare.model("task", move same)
+  let back = migrations.make(plan(2), bare, "ungroup").unwrap().unwrap()
+  assert(back.source.contains("db.Op.RemoveUnique(String.from(\"task\"), String.from(\"name,owner\"))"))
+}
+
+fn old_plan() -> List<orm.Migration> {
+  var author = List<orm.Column>.new()
+  author.push(orm.text("name").distinct())
+  var book = List<orm.Column>.new()
+  book.push(orm.text("title"))
+  book.push(orm.reference("author", "author"))
+  book.push(orm.boolean("lent"))
+  var ops = List<orm.Op>.new()
+  ops.push(orm.Op.CreateModel(String.from("author"), move author))
+  ops.push(orm.Op.CreateModel(String.from("book"), move book))
+  var out = List<orm.Migration>.new()
+  out.push(orm.migration("0001_initial", move ops))
+  return move out
+}
+
+fn new_plan() -> List<db.Migration> {
+  var author = List<db.Field>.new()
+  author.push(db.text("name").distinct())
+  var book = List<db.Field>.new()
+  book.push(db.text("title"))
+  book.push(db.reference("author", "author"))
+  book.push(db.boolean("lent"))
+  book.push(db.text("shelf").with_default("none"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("author"), move author))
+  ops.push(db.Op.CreateModel(String.from("book"), move book))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("0001_initial", move ops))
+  return move out
+}
+
+test "the rows of a sqlorm store move into db with their ids" {
+  let file = "unify_import.sqlorm"
+  let _ = fs.remove_file(file)
+  var store = orm.open(file).unwrap()
+  assert(store.migrate(old_plan()).is_ok())
+  let gone = store.insert("author", one("name", "Old")).unwrap()
+  assert(store.delete("author", gone).unwrap())
+  let ann = store.insert("author", one("name", "Ann")).unwrap()
+  var book = pairs("title", "First", "author", "{ann}")
+  book.push((String.from("lent"), String.from("true")))
+  assert(store.insert("book", book).is_ok())
+  let data = db.test_database()
+  assert(data.migrate(new_plan()).is_ok())
+  assert(data.import_sql(store).unwrap() == 2)
+  let found = data.get("author", ann).unwrap()
+  assert(found.text("name").eq("Ann") && data.get("author", gone).is_none())
+  let moved = data.first("book", "title", "First").unwrap()
+  assert(moved.int("author") == ann && moved.flag("lent") && moved.text("shelf").eq("none"))
+  // only into empty models
+  assert(data.import_sql(store).is_err())
+  assert(data.insert("author", one("name", "New")).unwrap() == ann + 1)
+  let _ = fs.remove_file(file)
+}

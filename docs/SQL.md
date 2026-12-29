@@ -38,7 +38,26 @@ fn users_on_sql(file: view String) -> Result<Int, String> {
   `target.load_dump(source.dump())`.
 - `db.open`, `db.open_shared` and `db.memory` work as before.
 
-`sqlaccounts`, `sqlforms`, `sqlrest` and `sqladmin`, below, are for models declared with `sqlorm` itself.
+## Moving from `sqlorm`'s own models to `db`
+
+`sqlaccounts`, `sqlforms`, `sqlrest`, `sqladmin` and models declared with `sqlorm` itself, all described below, are
+**deprecated**: they get fixes, no features. Everything they do is in `db`, `accounts`, `forms`, `rest` and
+`autoadmin`, and `db.open_sql` keeps those in `std.sql`. To move the data:
+
+1. Declare the same models in a `db` plan (`accounts.migration()` is the model `users`), with the same model and
+   column names. A `float` column has no field of its own in `db`: use `decimal`.
+2. Open and migrate both, the old store with its old plan, and the new database in a new file.
+3. `database.import_sql(store)`.
+
+The import keeps every id, so references still point at their rows, and password hashes, so nobody has to choose a
+new password. It is all or none: a column the new model lacks, a model that already has rows or a value its field
+does not take stops it with nothing changed. A field only the new model has takes its default. No signals are sent.
+
+<!-- tests/unify.yx -->
+```yerux
+  assert(data.migrate(new_plan()).is_ok())
+  assert(data.import_sql(store).unwrap() == 2)
+```
 
 ## Migrations
 

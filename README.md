@@ -330,6 +330,16 @@ let moved = database.atomic(|tx| {
 discards them. Other writers wait meanwhile, so write only through `tx`. A commit rewrites the whole
 snapshot.
 
+## Unique groups and going back
+
+`db.Op.AddUnique("task", "title,owner")` is `unique_together`: no two rows may hold the same values in all of those
+fields, and every write and migration checks it (a row with one of them empty collides with none).
+`models.unique_together("task", "title,owner")` declares it for `makemigrations`.
+
+`database.migrate_back(plan, "0001_first")` undoes the migrations after that one (`""` for all), newest first, all or
+none; the command is `migrateback NAME|zero`. What a migration dropped comes back empty, and a data migration
+(`Op.Transform`) cannot be undone.
+
 ## makemigrations
 
 Say how the models should look today and get the migration that takes the plan there.
@@ -542,21 +552,24 @@ repeat. With `db.open_shared`, workers in several processes can take from one qu
 
 ## Models on `std.sql` (experimental)
 
-`sqlorm` adds models with versioned migrations, querysets and transactions over a `std.sql` database file, and
-`sqladmin` a minimal admin for them; `sqlaccounts`, `sqlforms` and
-`sqlrest` bring accounts, model forms and a JSON API to them. See [models on std.sql](docs/SQL.md), with its coverage against Django.
+There is one set of models: `db`. `db.open_sql` keeps it in `std.sql` tables, through `sqlorm`, and accounts, forms,
+REST and the admin work on it unchanged.
+
+The second set of models that `sqlorm` offered of its own, with `sqlaccounts`, `sqlforms`, `sqlrest` and
+`sqladmin`, is deprecated: it gets fixes, no features. `database.import_sql(store)` moves its rows into `db`, ids
+included. See [models on std.sql](docs/SQL.md).
 
 ## Coverage against Django
 
 | Area | Covered | Pending |
 |---|---|---|
 | URLs and views | named routes, converters (`str`, `int`, `slug`, `uuid`, `path`), function and class views, JSON list and detail, create/update/delete generic views | includes, decorators |
-| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, `prefetch_related`, `get_or_create`, `bulk_create`, date, datetime, decimal, UUID and JSON fields, aggregates, grouping and annotations, one-to-one, `cascade`/`set_null`, bulk `update`, `increment` and `delete`, data checks when a field changes, `RenameModel`, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | composite indexes, other backends, time zones, rename detection (`RenameModel` and `RenameField` exist, but `makemigrations` does not infer them) |
+| Models | migrations, validation, references, many-to-many, queries across relations, `select_related`, `prefetch_related`, `get_or_create`, `bulk_create`, date, datetime, decimal, UUID and JSON fields, aggregates, grouping and annotations, one-to-one, `cascade`/`set_null`, bulk `update`, `increment` and `delete`, data checks when a field changes, `RenameModel`, hash and ordered indexes, cursor pagination, write-ahead log with crash recovery, unique fields and `unique_together`, backwards migrations, signals (save, delete, many-to-many, migrate), transactions (nested ones act as savepoints), checksummed storage, several processes (`flock`) | composite indexes for lookups, floats, other backends, time zones, rename detection (`RenameModel` and `RenameField` exist, but `makemigrations` does not infer them) |
 | Forms | form classes, field controls, errors, CSRF, forms from models with many-to-many, formsets, reusable validators, uploads | custom widgets, file model fields |
 | Templates | inheritance, loops, conditions, escaping, built-in filters (`upper`, `lower`, `title`, `capitalize`, `trim`, `length`, `default`, `truncate`, `join`, `first`, `last`, `urlencode`, `yesno`, `pluralize`, `add`, `date`, `slugify`, `safe`), `with`, filters and tags of your own | context processors |
 | Auth | users, roles, groups, per-model permissions, login, logout, password change and reset by e-mail, login limit, password validators, path rules | per-object permissions, remember me, other user models |
 | Admin | list, search, sort, pages, add, change, delete, many-to-many, list filters, bulk actions, summary charts, history, CSV/JSON import and export | inlines, date hierarchy |
-| Commands | migrate, makemigrations, showmigrations, check, createsuperuser, changepassword, clearsessions, dumpdata, loaddata, flush, collectstatic, startproject, startapp, runserver, commands of your own; tests are `yerux test` | shell (Yerux is compiled), sqlmigrate (no SQL) |
+| Commands | migrate, migrateback, makemigrations, showmigrations, check, createsuperuser, changepassword, clearsessions, dumpdata, loaddata, flush, collectstatic, startproject, startapp, runserver, commands of your own; tests are `yerux test` | shell (Yerux is compiled), sqlmigrate (no SQL) |
 | Middleware and security | hooks, security headers, signed sessions, allowed hosts, HTTPS redirect, conditional GET (`ETag`/304) | gzip |
 | Mail | console, file, memory, SMTP, verified TLS, authentication, HTML alternative | attachments |
 | Tasks | in-memory and persistent queues, delays, retries, leases | results, scheduling |

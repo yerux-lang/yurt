@@ -11,7 +11,7 @@ import std.env
 import std.fs
 import std.validation
 
-const USAGE: Text = "commands: migrate | showmigrations | check | createsuperuser NAME | changepassword NAME | clearsessions | dumpdata [FILE] | loaddata FILE | flush --yes | collectstatic TARGET SOURCE... | startproject NAME YURT_PATH | startapp NAME"
+const USAGE: Text = "commands: migrate | migrateback NAME|zero | showmigrations | check | createsuperuser NAME | changepassword NAME | clearsessions | dumpdata [FILE] | loaddata FILE | flush --yes | collectstatic TARGET SOURCE... | startproject NAME YURT_PATH | startapp NAME"
 
 /// A command of the application, as a `BaseCommand` of Django: `run` gets the database and the arguments after
 /// the name.
@@ -197,6 +197,14 @@ pub fn run(database: view db.Database, plan: view List<db.Migration>, args: view
     }
   }
   if command.eq("migrate") && args.len() == 1 { return migrate(database, plan) }
+  if command.eq("migrateback") && args.len() == 2 {
+    var target = args.at(1).clone()
+    if target.eq("zero") { target = String.new() }
+    match database.migrate_back(plan, target) {
+      Ok(count) => { print("undid {count} migrations"); return 0 }
+      Err(problem) => { print(problem); return 1 }
+    }
+  }
   if command.eq("showmigrations") && args.len() == 1 {
     let applied = database.applied()
     for i in 0..plan.len() {

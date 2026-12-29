@@ -304,7 +304,7 @@ impl Row {
 struct Stored { id: Int, values: List<String> }
 
 /// `junction` marks the link table of a many-to-many relation: its rows go with the rows they link.
-struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int, junction: Bool, indexes: List<Index> }
+struct Model { name: String, fields: List<Field>, rows: List<Stored>, next_id: Int, junction: Bool, indexes: List<Index>, together: List<String> }
 
 /// The ids, in order, of the rows holding each value of one column; for an ordered index, also the rows sorted
 /// by value and then id.
@@ -385,6 +385,11 @@ pub enum Op {
   /// Rewrite every row of a model: return the (field, value) pairs to change. A value its field does not take
   /// (checked as `AlterField` does, passwords excepted) fails the migration.
   Transform(String, shared fn(view Row) -> List < (String, String) >),
+  /// (model, fields separated by commas), as `unique_together`: no two rows may hold the same values in all of
+  /// them. A row with one of them empty collides with none, as NULL does not.
+  AddUnique(String, String),
+  /// (model, fields) as given to `AddUnique`.
+  RemoveUnique(String, String),
 }
 
 /// Migrations are applied in order, once, and remembered by name.
@@ -1259,7 +1264,7 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
     Op.CreateModel(name, fields) => {
       if !valid_name(name) { return Err("invalid model name '{name}'") }
       if model_index(state, name) >= 0 { return Err("model '{name}' already exists") }
-      state.models.push(Model { name: name.clone(), fields: List<Field>.new(), rows: List<Stored>.new(), next_id: 1, junction: false, indexes: List<Index>.new() })
+      state.models.push(Model { name: name.clone(), fields: List<Field>.new(), rows: List<Stored>.new(), next_id: 1, junction: false, indexes: List<Index>.new(), together: List<String>.new() })
       let at = state.models.len() - 1
       for i in 0..fields.len() {
         let spec = fields.at(i).clone()
@@ -1277,7 +1282,7 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       var fields = List<Field>.new()
       fields.push(reference("source", owner))
       fields.push(reference("target", target))
-      state.models.push(Model { name: link.clone(), fields: move fields, rows: List<Stored>.new(), next_id: 1, junction: true, indexes: List<Index>.new() })
+      state.models.push(Model { name: link.clone(), fields: move fields, rows: List<Stored>.new(), next_id: 1, junction: true, indexes: List<Index>.new(), together: List<String>.new() })
     }
     Op.DeleteModel(name) => {
       let at = model_index(state, name)
@@ -1336,6 +1341,10 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       if at < 0 { return Err("unknown model '{name}'") }
       let column = field_index(state.models.at(at).fields, old)
       if column < 0 { return Err("unknown field '{name}.{old}'") }
+      for i in 0..state.models.at(at).together.len() {
+        let group = state.models.at(at).together.at(i)
+        if together_names(group).contains(old) { return Err("field '{name}.{old}' is in the unique group '{group}'") }
+      }
       let _ = state.models[at].fields.remove(column)
       for r in 0..state.models.at(at).rows.len() { let _ = state.models[at].rows[r].values.remove(column) }
     }
@@ -1346,6 +1355,11 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
       if column < 0 { return Err("unknown field '{name}.{old}'") }
       if !valid_name(fresh) || field_index(state.models.at(at).fields, fresh) >= 0 { return Err("cannot rename to '{fresh}'") }
       state.models[at].fields[column].name = fresh.clone()
+      for i in 0..state.models.at(at).together.len() {
+        var names = together_names(state.models.at(at).together.at(i))
+        for k in 0..names.len() { if names.at(k).eq(old) { names[k] = fresh.clone() } }
+        state.models[at].together[i] = names.join(",")
+      }
     }
     Op.AlterField(name, changed) => {
       let at = model_index(state, name)
@@ -1379,8 +1393,134 @@ fn apply_op(state: mut State, op: view Op) -> Result<Bool, String> {
         let _ = check_value_of(state, at, rows.at(i), columns.at(i), spec)?
       }
     }
+    Op.AddUnique(name, fields) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let names = together_names(fields)
+      if names.len() < 2 { return Err("'{name}': a unique group takes two fields or more (for one, use distinct)") }
+      for i in 0..names.len() {
+        if field_index(state.models.at(at).fields, names.at(i)) < 0 { return Err("unknown field '{name}.{names.at(i)}'") }
+        for k in 0..i { if names.at(k).eq(names.at(i)) { return Err("'{name}': '{names.at(i)}' is twice in a unique group") } }
+      }
+      let group = names.join(",")
+      if state.models.at(at).together.contains(group) { return Err("'{name}' already has the unique group '{group}'") }
+      state.models[at].together.push(move group)
+    }
+    Op.RemoveUnique(name, fields) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let group = together_names(fields).join(",")
+      var kept = List<String>.new()
+      for i in 0..state.models.at(at).together.len() {
+        if !state.models.at(at).together.at(i).eq(group) { kept.push(state.models.at(at).together.at(i).clone()) }
+      }
+      if kept.len() == state.models.at(at).together.len() { return Err("'{name}' has no unique group '{group}'") }
+      state.models[at].together = move kept
+    }
   }
   reindex(state)
+  // whatever the operation wrote has to keep the groups unique
+  for m in 0..state.models.len() { let _ = check_together(state.models.at(m))? }
+  return Ok(true)
+}
+
+fn together_names(fields: view String) -> List<String> {
+  let parts = fields.split(",")
+  var out = List<String>.new()
+  for i in 0..parts.len() { out.push(String.from(parts.at(i).trim())) }
+  return move out
+}
+
+// the values of a group as one key, "" when one of them is empty
+fn group_key(values: view List<String>, columns: view List<Int>) -> String {
+  var picked = List<String>.new()
+  for i in 0..columns.len() {
+    if values.at(columns.at(i)).is_empty() { return String.new() }
+    picked.push(values.at(columns.at(i)).clone())
+  }
+  return json.to_string(strings(picked))
+}
+
+fn group_columns(model: view Model, group: view String) -> List<Int> {
+  let names = together_names(group)
+  var out = List<Int>.new()
+  for i in 0..names.len() { out.push(field_index(model.fields, names.at(i))) }
+  return move out
+}
+
+fn check_together(model: view Model) -> Result<Bool, String> {
+  for g in 0..model.together.len() {
+    let group = model.together.at(g)
+    let columns = group_columns(model, group)
+    var seen = Map<String, Int>.new()
+    for r in 0..model.rows.len() {
+      let key = group_key(model.rows.at(r).values, columns)
+      if key.is_empty() { continue }
+      if seen.find(key) >= 0 { return Err("{model.name}: row {model.rows.at(r).id} repeats the values of '{group}'") }
+      seen.insert(move key, model.rows.at(r).id)
+    }
+  }
+  return Ok(true)
+}
+
+// the same for one row about to be written as `id` (0 when new)
+fn check_row_together(model: view Model, values: view List<String>, id: Int, errors: mut validation.Errors) {
+  for g in 0..model.together.len() {
+    let group = model.together.at(g)
+    let columns = group_columns(model, group)
+    let key = group_key(values, columns)
+    if key.is_empty() { continue }
+    let holders = ids_with(model, columns.at(0), values.at(columns.at(0)))
+    for i in 0..holders.len() {
+      if holders.at(i) == id { continue }
+      let slot = row_index(model, holders.at(i))
+      if group_key(model.rows.at(slot).values, columns).eq(key) {
+        let first = model.fields.at(columns.at(0)).name.clone()
+        validation.add(errors, first, "already taken together with the rest of {group}")
+        break
+      }
+    }
+  }
+}
+
+// the operations that take `op` back from `state`, the schema before it; the last pushed runs first
+fn invert(state: view State, op: view Op, undo: mut List<Op>) -> Result<Bool, String> {
+  match op {
+    Op.CreateModel(name, _) => { undo.push(Op.DeleteModel(name.clone())) }
+    Op.CreateRelation(owner, name, _) => { undo.push(Op.DeleteModel("{owner}_{name}")) }
+    Op.DeleteModel(name) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let model = state.models.at(at)
+      if model.junction {
+        let owner = model.fields.at(0).target.clone()
+        undo.push(Op.CreateRelation(owner.clone(), String.from(model.name.slice(owner.len() + 1, model.name.len())), model.fields.at(1).target.clone()))
+      } else {
+        for i in 0..model.together.len() { undo.push(Op.AddUnique(name.clone(), model.together.at(i).clone())) }
+        undo.push(Op.CreateModel(name.clone(), model.fields.clone()))
+      }
+    }
+    Op.RenameModel(old, fresh) => { undo.push(Op.RenameModel(fresh.clone(), old.clone())) }
+    Op.AddField(name, added) => { undo.push(Op.RemoveField(name.clone(), added.name.clone())) }
+    Op.RemoveField(name, old) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let column = field_index(state.models.at(at).fields, old)
+      if column < 0 { return Err("unknown field '{name}.{old}'") }
+      undo.push(Op.AddField(name.clone(), state.models.at(at).fields.at(column).clone()))
+    }
+    Op.RenameField(name, old, fresh) => { undo.push(Op.RenameField(name.clone(), fresh.clone(), old.clone())) }
+    Op.AlterField(name, changed) => {
+      let at = model_index(state, name)
+      if at < 0 { return Err("unknown model '{name}'") }
+      let column = field_index(state.models.at(at).fields, changed.name)
+      if column < 0 { return Err("unknown field '{name}.{changed.name}'") }
+      undo.push(Op.AlterField(name.clone(), state.models.at(at).fields.at(column).clone()))
+    }
+    Op.Transform(name, _) => { return Err("the data change of '{name}' (Transform) cannot be undone") }
+    Op.AddUnique(name, fields) => { undo.push(Op.RemoveUnique(name.clone(), fields.clone())) }
+    Op.RemoveUnique(name, fields) => { undo.push(Op.AddUnique(name.clone(), fields.clone())) }
+  }
   return Ok(true)
 }
 
@@ -1464,6 +1604,7 @@ fn encode(state: view State) -> String {
     entry.put_int("next_id", model.next_id)
     entry.put_bool("junction", model.junction)
     entry.put("fields", json.Value.Arr(move fields))
+    if !model.together.is_empty() { entry.put("together", strings(model.together)) }
     entry.put("rows", json.Value.Arr(move rows))
     models.push(entry.value())
   }
@@ -1524,7 +1665,9 @@ fn decode(source: view String) -> Result<State, String> {
   let models = items(root, "models")?
   for m in 0..models.len() {
     let entry = models.at(m)
-    var model = Model { name: string_of(entry, "name")?, fields: List<Field>.new(), rows: List<Stored>.new(), next_id: int_of(entry, "next_id")?, junction: json.get_bool(entry, "junction").unwrap_or(false), indexes: List<Index>.new() }
+    var model = Model { name: string_of(entry, "name")?, fields: List<Field>.new(), rows: List<Stored>.new(), next_id: int_of(entry, "next_id")?, junction: json.get_bool(entry, "junction").unwrap_or(false), indexes: List<Index>.new(), together: List<String>.new() }
+    // absent from files written before there were any
+    if json.get(entry, "together").is_some() { model.together = string_items(entry, "together")? }
     let fields = items(entry, "fields")?
     for f in 0..fields.len() {
       let item = fields.at(f)
@@ -1579,7 +1722,7 @@ fn same_schema(a: view State, b: view State) -> Bool {
   for m in 0..a.models.len() {
     let left = a.models.at(m)
     let right = b.models.at(m)
-    if !left.name.eq(right.name) || left.fields.len() != right.fields.len() { return false }
+    if !left.name.eq(right.name) || left.fields.len() != right.fields.len() || !left.together.join(";").eq(right.together.join(";")) { return false }
     for f in 0..left.fields.len() {
       let kind = String.from(kind_name(left.fields.at(f).kind))
       if !left.fields.at(f).name.eq(right.fields.at(f).name) || !kind.eq(String.from(kind_name(right.fields.at(f).kind))) { return false }
@@ -1898,6 +2041,112 @@ impl Database {
     }
     let _ = publish(self.core, next)?
     return Ok(plan.len() - done)
+  }
+
+  /// Undo the applied migrations that come after `target` in the plan ("" undoes them all), newest first, all or
+  /// none: how many were undone. The inverse of each operation is worked out from the schema before it, so what an
+  /// operation dropped comes back empty: the rows of a deleted model and the values of a removed field are lost, and
+  /// a removed field that is required and has no default cannot come back while the model has rows. A `Transform`
+  /// has no inverse: a plan cannot be taken back past one.
+  fn migrate_back(view self, plan: view List<Migration>, target: view String) -> Result<Int, String> {
+    if !enter(self.core) { return Err("the database is busy") }
+    defer leave(self.core)
+    var next = snapshot(self.core)
+    if next.applied.len() > plan.len() { return Err("the database has migrations this program does not know") }
+    var keep = -1
+    if target.is_empty() { keep = 0 }
+    for i in 0..next.applied.len() {
+      if !next.applied.at(i).eq(plan.at(i).name) {
+        return Err("migration {i + 1} is '{next.applied.at(i)}' in the database and '{plan.at(i).name}' in the program")
+      }
+      if next.applied.at(i).eq(target) { keep = i + 1 }
+    }
+    if keep < 0 { return Err("'{target}' is not an applied migration") }
+    let done = next.applied.len()
+    if keep == done { return Ok(0) }
+    var schema = empty_state()
+    var undo = List<Op>.new()
+    for i in 0..done {
+      let step = plan.at(i)
+      for j in 0..step.ops.len() {
+        if i >= keep {
+          match invert(schema, step.ops.at(j), undo) {
+            Ok(_) => {}
+            Err(problem) => { return Err("migration {step.name}: {problem}") }
+          }
+        }
+        let _ = apply_op(schema, step.ops.at(j))?
+      }
+    }
+    var at = undo.len()
+    while at > 0 {
+      at = at - 1
+      match apply_op(next, undo.at(at)) {
+        Ok(_) => {}
+        Err(problem) => { return Err("cannot undo: {problem}") }
+      }
+    }
+    while next.applied.len() > keep { let _ = next.applied.remove(next.applied.len() - 1) }
+    let _ = publish(self.core, next)?
+    return Ok(done - keep)
+  }
+
+  /// The groups of `AddUnique` of a model, each as "a,b".
+  fn uniques(view self, model: view String) -> List<String> {
+    catch_up(self.core)
+    return self.core.get().state.with(|state| {
+      let at = model_index(state, model)
+      if at < 0 { return List<String>.new() }
+      return state.models.at(at).together.clone()
+    })
+  }
+
+  /// Bring in the rows of a `sqlorm` store (the models of `sqlaccounts`, `sqlforms` and `sqlrest`) into models of
+  /// the same names and fields, keeping their ids; all or none. Migrate both first. Every model of `source` needs
+  /// an empty model here with all of its columns; a field the source does not have takes its default. Each value
+  /// is checked as a migration checks it (password hashes are kept as they are). No signals are sent. Returns the
+  /// number of rows.
+  fn import_sql(view self, source: mut orm.Store) -> Result<Int, String> {
+    if !enter(self.core) { return Err("the database is busy") }
+    defer leave(self.core)
+    var next = snapshot(self.core)
+    var total = 0
+    var filled = List<Int>.new()
+    for m in 0..source.models.len() {
+      let name = source.models.at(m).name.clone()
+      let at = model_index(next, name)
+      if at < 0 { return Err("no model '{name}' to import into") }
+      if !next.models.at(at).rows.is_empty() { return Err("'{name}' already has rows") }
+      for c in 0..source.models.at(m).columns.len() {
+        let column = source.models.at(m).columns.at(c).name.clone()
+        if field_index(next.models.at(at).fields, column) < 0 { return Err("'{name}' has no field '{column}'") }
+      }
+      let records = source.all(orm.query(name).order_by("id"))?
+      for r in 0..records.len() {
+        var values = List<String>.new()
+        for f in 0..next.models.at(at).fields.len() {
+          let spec = next.models.at(at).fields.at(f)
+          if records.at(r).names.contains(spec.name) { values.push(records.at(r).text(spec.name)) } else { values.push(spec.initial.clone()) }
+        }
+        let id = records.at(r).id
+        next.models[at].rows.push(Stored { id: id, values: move values })
+        if next.models.at(at).next_id <= id { next.models[at].next_id = id + 1 }
+      }
+      total = total + records.len()
+      filled.push(at)
+    }
+    // once all are in, so that references between them resolve
+    reindex(next)
+    for k in 0..filled.len() {
+      let at = filled.at(k)
+      for c in 0..next.models.at(at).fields.len() {
+        let spec = next.models.at(at).fields.at(c).clone()
+        let _ = check_stored(next, at, c, spec)?
+      }
+      let _ = check_together(next.models.at(at))?
+    }
+    let _ = publish(self.core, next)?
+    return Ok(total)
   }
 
   /// The whole database as JSON, password hashes included.
@@ -2438,6 +2687,7 @@ fn plan_write(state: view State, model: view String, id: Int, pairs: view List<(
       }
     }
   }
+  if validation.is_empty(errors) { check_row_together(state.models.at(at), values, id, errors) }
   if !validation.is_empty(errors) { return Err(move errors) }
   var chosen = id
   if slot < 0 { chosen = state.models.at(at).next_id }

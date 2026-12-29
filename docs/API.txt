@@ -118,10 +118,12 @@ db: Database.fn flush(view self) -> Result<Int, String>
 db: Database.fn get(view self, model: view String, id: Int) -> Option<Row>
 db: Database.fn get_or_create(view self, model: view String, lookup: view List<(String, String)>, defaults: view List<(String, String)>) -> Result<Saved, String>
 db: Database.fn handle(view self) -> Database
+db: Database.fn import_sql(view self, source: mut orm.Store) -> Result<Int, String>
 db: Database.fn insert(view self, model: view String, pairs: view List < (String, String) >) -> Result<Int, validation.Errors>
 db: Database.fn link(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, validation.Errors>
 db: Database.fn load_dump(view self, source: view String) -> Result<Int, String>
 db: Database.fn migrate(view self, plan: view List<Migration>) -> Result<Int, String>
+db: Database.fn migrate_back(view self, plan: view List<Migration>, target: view String) -> Result<Int, String>
 db: Database.fn models(view self) -> List<String>
 db: Database.fn on(view self, signal: Signal, model: view String, run: shared fn(view Event) -> Option<String>)
 db: Database.fn query(view self, model: view String) -> Query
@@ -130,6 +132,7 @@ db: Database.fn relations(view self) -> List<(String, String, String)>
 db: Database.fn set_related(view self, owner: view String, name: view String, id: Int, targets: view List<Int>) -> Result<Bool, String>
 db: Database.fn sql_query(view self, wanted: view orm.Query) -> Result<List<orm.Record>, String>
 db: Database.fn sync_commits(view self, on: Bool)
+db: Database.fn uniques(view self, model: view String) -> List<String>
 db: Database.fn unlink(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String>
 db: Database.fn update(view self, model: view String, id: Int, pairs: view List < (String, String) >) -> Result<Int, validation.Errors>
 db: Database.fn update_or_create(view self, model: view String, lookup: view List<(String, String)>, defaults: view List<(String, String)>) -> Result<Saved, String>
@@ -148,11 +151,13 @@ db: Group.fn count(view self) -> Int
 db: Group.fn sum(view self, field_name: view String) -> Result<Int, String>
 db: Kind = Text, LongText, Integer, Boolean, Email, Choice, Reference, Password, Date, DateTime, Decimal, Uuid, Json
 db: Op.AddField(String, Field)
+db: Op.AddUnique(String, String)
 db: Op.AlterField(String, Field)
 db: Op.CreateModel(String, List<Field>)
 db: Op.CreateRelation(String, String, String)
 db: Op.DeleteModel(String)
 db: Op.RemoveField(String, String)
+db: Op.RemoveUnique(String, String)
 db: Op.RenameField(String, String, String)
 db: Op.RenameModel(String, String)
 db: Op.Transform(String, shared fn(view Row) -> List < (String, String) >)
@@ -336,6 +341,7 @@ messages: struct Batch
 messages: struct Message
 migrations: Models.fn model(mut self, name: view String, fields: List<db.Field>)
 migrations: Models.fn relation(mut self, owner: view String, name: view String, target: view String)
+migrations: Models.fn unique_together(mut self, model: view String, fields: view String)
 migrations: fn make(plan: view List<db.Migration>, wanted: view Models, label: view String) -> Result<Option<Draft>, String>
 migrations: fn models() -> Models
 migrations: struct Draft
