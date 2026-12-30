@@ -16,6 +16,9 @@
 - Templates: tags `cycle`, `firstof`, `csrf_token`, `comment` and `verbatim`. A tag of your own called
   `cycle`, `firstof` or `csrf_token` still wins; `empty`, `comment` and `verbatim` can no longer be the name
   of a tag or filter of your own.
+- `db`: lookups `range`, `year`, `month`, `day`, `istartswith` and `iendswith`; `Query.exists`, `last`,
+  `latest`, `earliest`, `in_bulk`, `values_list` and `distinct_values`.
+- `edit.object_or_404` and `edit.list_or_404`.
 
 ## 1.5.0
 

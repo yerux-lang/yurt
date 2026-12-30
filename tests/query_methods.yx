@@ -1,0 +1,98 @@
+// mode: run
+// Lookups by range, by part of a day and ignoring case, and the query methods beside `all` and `first`.
+import db
+import edit
+
+fn plan() -> List<db.Migration> {
+  var event = List<db.Field>.new()
+  event.push(db.text("name"))
+  event.push(db.integer("seats"))
+  event.push(db.date("day"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("event"), move event))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("methods_0001", move ops))
+  return move out
+}
+
+fn row(name: view String, seats: view String, day: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from("name"), name.clone()))
+  out.push((String.from("seats"), seats.clone()))
+  out.push((String.from("day"), day.clone()))
+  return move out
+}
+
+fn filled() -> db.Database {
+  let database = db.test_database()
+  let _ = database.migrate(plan()).unwrap()
+  assert(database.insert("event", row("Alpha", "10", "2025-12-31")).is_ok())
+  assert(database.insert("event", row("beta", "30", "2026-03-05")).is_ok())
+  assert(database.insert("event", row("Gamma", "20", "2026-03-20")).is_ok())
+  assert(database.insert("event", row("Delta", "30", "2027-01-05")).is_ok())
+  return database.handle()
+}
+
+fn names(query: view db.Query) -> String { return query.values("name").unwrap().join(",") }
+
+test "ranges, parts of a day and either case" {
+  let all = filled().query("event")
+  assert(names(all.filter("seats__range", "10,20")).eq("Alpha,Gamma"))
+  assert(names(all.exclude("seats__range", "10,20")).eq("beta,Delta"))
+  assert(names(all.filter("day__range", "2026-01-01,2026-12-31")).eq("beta,Gamma"))
+  assert(names(all.filter("day__year", "2026")).eq("beta,Gamma"))
+  assert(names(all.filter("day__month", "3")).eq("beta,Gamma"))
+  assert(names(all.filter("day__day", "5")).eq("beta,Delta"))
+  assert(names(all.filter("name__istartswith", "B")).eq("beta"))
+  assert(names(all.filter("name__iendswith", "MA")).eq("Gamma"))
+  assert(names(all.filter("name__year", "2026")).eq(""))
+  assert(names(all.filter("seats__range", "10")).eq(""))
+}
+
+test "exists, last, latest and earliest" {
+  let all = filled().query("event")
+  assert(all.filter("seats", "20").exists().unwrap())
+  assert(!all.filter("seats", "21").exists().unwrap())
+  assert(all.filter("nothing", "1").exists().is_err())
+  assert(all.order_by("name").last().unwrap().unwrap().text("name").eq("beta"))
+  assert(all.filter("seats", "99").last().unwrap().is_none())
+  assert(all.order_by("name").latest("day").unwrap().unwrap().text("name").eq("Delta"))
+  assert(all.order_by("-day").earliest("day").unwrap().unwrap().text("name").eq("Alpha"))
+}
+
+test "several columns, different values and chosen ids" {
+  let all = filled().query("event")
+  let lines = all.order_by("seats").values_list("name, seats").unwrap()
+  assert(lines.len() == 4)
+  assert(lines.at(1).join(":").eq("Gamma:20"))
+  assert(all.values_list("name,nothing").is_err())
+  assert(all.distinct_values("seats").unwrap().join(",").eq("10,30,20"))
+  var ids = List<Int>.new()
+  ids.push(3)
+  ids.push(1)
+  ids.push(9)
+  let found = all.in_bulk(ids).unwrap()
+  assert(found.len() == 2)
+  assert(found.at(0).text("name").eq("Alpha"))
+}
+
+test "an object or the answer 404" {
+  let all = filled().query("event")
+  match edit.object_or_404(all.filter("name", "beta")) {
+    Ok(found) => { assert(found.int("seats") == 30) }
+    Err(_) => { assert(false) }
+  }
+  match edit.object_or_404(all.filter("name", "none")) {
+    Ok(_) => { assert(false) }
+    Err(answer) => { assert(answer.status == 404) }
+  }
+  match edit.object_or_404(all.filter("seats", "30")) {
+    Ok(_) => { assert(false) }
+    Err(answer) => { assert(answer.status == 500) }
+  }
+  assert(edit.list_or_404(all.filter("seats", "30")).is_ok())
+  match edit.list_or_404(all.filter("seats", "99")) {
+    Ok(_) => { assert(false) }
+    Err(answer) => { assert(answer.status == 404) }
+  }
+}
