@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fixed: `{% if n > 3 %}`, `<`, `<=`, `>=` and `'x' not in list` gave a wrong branch without any error: the
+- Fixed: `{% if n > 3 %}`, `<`, `<=`, `>=`, `'x' not in list` and decimal literals such as `1.5` gave a wrong branch without any error: the
   expression was read as a missing name or as a text. Templates now compare numbers and texts and test
   membership with `in` and `not in`. A comparison with a missing value is false; a number against something
   else is an error of the template.

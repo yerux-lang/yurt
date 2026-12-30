@@ -68,3 +68,9 @@ test "comment, verbatim, firstof and csrf_token" {
   assert(page("{{% firstof missing '<b>' %}}").eq("&lt;b&gt;"))
   assert(page("{{% csrf_token %}}").eq("<input type=\"hidden\" name=\"csrf_token\" value=\"a&#34;b\">"))
 }
+
+test "a decimal literal is a number" {
+  assert(yes("n > 4.5").eq("yes"))
+  assert(yes("n < 4.5").eq("no"))
+  assert(yes("-1.5 < 0").eq("yes"))
+}
