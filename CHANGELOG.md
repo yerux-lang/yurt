@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fixed: `{% if n > 3 %}`, `<`, `<=`, `>=` and `'x' not in list` gave a wrong branch without any error: the
+  expression was read as a missing name or as a text. Templates now compare numbers and texts and test
+  membership with `in` and `not in`. A comparison with a missing value is false; a number against something
+  else is an error of the template.
+- Templates: `{% for %}` takes `{% empty %}` (or `{% else %}`); `loop.index0`, `revindex`, `revindex0`,
+  `length` and `parent`, also as `forloop.counter`, `counter0`, `revcounter` and `parentloop`.
+- Templates: tags `cycle`, `firstof`, `csrf_token`, `comment` and `verbatim`. A tag of your own called
+  `cycle`, `firstof` or `csrf_token` still wins; `empty`, `comment` and `verbatim` can no longer be the name
+  of a tag or filter of your own.
+
 ## 1.5.0
 
 - `db`: field type `float` (`db.float`, `Row.float`, `Query.sum_float`); it filters, orders and indexes as a

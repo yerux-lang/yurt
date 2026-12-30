@@ -1,0 +1,70 @@
+// mode: run
+// Comparisons, membership, `for` with an empty branch and the built-in tags of the templates.
+import std.json
+import templates
+
+fn page(source: view String) -> String {
+  var pages = templates.registry()
+  pages.add("t", source)
+  var data = json.record()
+  data.put_int("n", 5)
+  data.put_str("name", "ada")
+  data.put_str("day", "2026-03-01")
+  data.put("tags", json.parse("[\"new\",\"sale\"]").unwrap())
+  data.put("none", json.parse("[]").unwrap())
+  data.put("rows", json.parse("[[1,2],[3]]").unwrap())
+  data.put_str("csrf_token", "a\"b")
+  match templates.render(pages, "t", data.value()) {
+    Ok(text) => { return text }
+    Err(problem) => { return "error: {problem}" }
+  }
+}
+
+fn yes(condition: view String) -> String { return page("{{% if {condition} %}}yes{{% else %}}no{{% endif %}}") }
+
+test "numbers and texts are compared" {
+  assert(yes("n > 3").eq("yes"))
+  assert(yes("n < 3").eq("no"))
+  assert(yes("n >= 5").eq("yes"))
+  assert(yes("n <= 4").eq("no"))
+  assert(yes("tags|length > 1").eq("yes"))
+  assert(yes("not n > 3").eq("no"))
+  assert(yes("day < '2026-04-01'").eq("yes"))
+  assert(yes("missing > 3").eq("no"))
+  assert(yes("missing < 3").eq("no"))
+  assert(yes("name > 3").starts_with("error: "))
+}
+
+test "membership in lists and texts" {
+  assert(yes("'new' in tags").eq("yes"))
+  assert(yes("'old' in tags").eq("no"))
+  assert(yes("'old' not in tags").eq("yes"))
+  assert(yes("'da' in name").eq("yes"))
+  assert(yes("'x' in name").eq("no"))
+  assert(yes("not 'new' in tags").eq("no"))
+  assert(yes("n > 3 and 'sale' in tags").eq("yes"))
+}
+
+test "a for over nothing writes its empty branch" {
+  assert(page("{{% for x in none %}}a{{% empty %}}nothing{{% endfor %}}").eq("nothing"))
+  assert(page("{{% for x in missing %}}a{{% else %}}nothing{{% endfor %}}").eq("nothing"))
+  assert(page("{{% for x in tags %}}{{{{ x }}}};{{% empty %}}nothing{{% endfor %}}").eq("new;sale;"))
+}
+
+test "the loop knows where it is, and its parent" {
+  assert(page("{{% for t in tags %}}{{{{ loop.index0 }}}}{{{{ loop.revindex }}}}{{{{ loop.length }}}} {{% endfor %}}").eq("022 112 "))
+  assert(page("{{% for t in tags %}}{{{{ forloop.counter }}}}{{{{ forloop.revcounter0 }}}} {{% endfor %}}").eq("11 20 "))
+  assert(page("{{% for r in rows %}}{{% for c in r %}}{{{{ loop.parent.index }}}}.{{{{ forloop.parentloop.counter0 }}}} {{% endfor %}}{{% endfor %}}").eq("1.0 1.0 2.1 "))
+  assert(page("{{% for t in tags %}}{{% cycle 'odd' name %}} {{% endfor %}}").eq("odd ada "))
+  assert(page("{{% cycle 'a' %}}").starts_with("error: "))
+}
+
+test "comment, verbatim, firstof and csrf_token" {
+  assert(page("a{{% comment %}}{{% nonsense %}}{{{{ n }}}}{{% endcomment %}}b").eq("ab"))
+  assert(page("a{{% comment %}}b").starts_with("error: "))
+  assert(page("{{% verbatim %}}{{{{ n }}}} {{% if x %}}{{% endverbatim %}}!").eq("{{{{ n }}}} {{% if x %}}!"))
+  assert(page("{{% verbatim %}}x").starts_with("error: "))
+  assert(page("{{% firstof missing none name %}}").eq("ada"))
+  assert(page("{{% firstof missing '<b>' %}}").eq("&lt;b&gt;"))
+  assert(page("{{% csrf_token %}}").eq("<input type=\"hidden\" name=\"csrf_token\" value=\"a&#34;b\">"))
+}
