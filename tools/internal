@@ -10,3 +10,4 @@
 ^rest: fn handle\(
 ^db: (fn open_stored|struct (Change|Commit|Image))
 ^sqlorm: Store\.fn (forward|prepare)\(
+^expressions: 

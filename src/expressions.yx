@@ -1,0 +1,437 @@
+// The expressions of the templates, read as a whole: what is not understood is an error, never an empty value.
+//
+// kinds: "int" "float" "str" "bool" "none" "name" (text), "attr" (text, [object]), "index" ([object, key]),
+// "slice" ([object, from, to]), "call" ([callee, arguments..]), "kw" (text, [value]), "list" (items),
+// "dict" (key, value, ..), "filter" (text, [input, arguments..]), "test" (text, [subject, arguments..]),
+// "not", "neg", "and", "or", "bin" (text), "cmp" (text), "concat" (parts), "cond" ([value, condition, other?])
+
+pub struct Expr { kind: String, text: String, args: List<Expr> }
+
+// kinds: 0 name, 1 number, 2 text, 3 sign, 4 end
+struct Token { kind: Int, text: String }
+
+struct Reader { tokens: List<Token>, at: Int, depth: Int, django: Bool }
+
+fn node(kind: view String, text: view String) -> Expr {
+  return Expr { kind: String.from(kind), text: String.from(text), args: List<Expr>.new() }
+}
+
+fn around(kind: view String, text: view String, first: Expr) -> Expr {
+  var out = node(kind, text)
+  out.args.push(move first)
+  return move out
+}
+
+fn pair(kind: view String, text: view String, left: Expr, right: Expr) -> Expr {
+  var out = around(kind, text, move left)
+  out.args.push(move right)
+  return move out
+}
+
+fn letter(b: Int) -> Bool { return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95 || b >= 128 }
+
+fn digit(b: Int) -> Bool { return b >= 48 && b <= 57 }
+
+/// Whether `text` can be the name of a variable.
+pub fn is_identifier(text: view String) -> Bool {
+  if text.is_empty() || !letter(text.byte(0)) { return false }
+  for i in 1..text.len() {
+    if !letter(text.byte(i)) && !digit(text.byte(i)) { return false }
+  }
+  return !(text.eq("true") || text.eq("false") || text.eq("none") || text.eq("True") || text.eq("False") || text.eq("None") || text.eq("and") || text.eq("or") || text.eq("not") || text.eq("in") || text.eq("is") || text.eq("if") || text.eq("else"))
+}
+
+fn tokens_of(e: view String) -> Result<List<Token>, String> {
+  var out = List<Token>.new()
+  var i = 0
+  while i < e.len() {
+    let b = e.byte(i)
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      i = i + 1
+      continue
+    }
+    var end = i + 1
+    if letter(b) {
+      while end < e.len() && (letter(e.byte(end)) || digit(e.byte(end))) { end = end + 1 }
+      out.push(Token { kind: 0, text: String.from(e.slice(i, end)) })
+    } else if digit(b) {
+      while end < e.len() && digit(e.byte(end)) { end = end + 1 }
+      // after a `.` it is a position, as in `rows.0.1`
+      let position = !out.is_empty() && out.at(out.len() - 1).text.eq(".")
+      if !position && end + 1 < e.len() && e.byte(end) == 46 && digit(e.byte(end + 1)) {
+        end = end + 1
+        while end < e.len() && digit(e.byte(end)) { end = end + 1 }
+      }
+      if end < e.len() && letter(e.byte(end)) { return Err("`{e}`: `{e.slice(i, end + 1)}` is not a number") }
+      out.push(Token { kind: 1, text: String.from(e.slice(i, end)) })
+    } else if b == 34 || b == 39 {
+      var value = String.new()
+      var closed = false
+      while end < e.len() {
+        var c = e.byte(end)
+        if c == b {
+          closed = true
+          end = end + 1
+          break
+        }
+        if c == 92 && end + 1 < e.len() {
+          let next = e.byte(end + 1)
+          if next == 34 || next == 39 || next == 92 { c = next end = end + 1 } else if next == 110 { c = 10 end = end + 1 } else if next == 116 { c = 9 end = end + 1 }
+        }
+        value.push_byte(c)
+        end = end + 1
+      }
+      if !closed { return Err("`{e}`: a text is not closed") }
+      out.push(Token { kind: 2, text: move value })
+    } else {
+      if i + 1 < e.len() {
+        let next = e.byte(i + 1)
+        if (next == 61 && (b == 61 || b == 33 || b == 60 || b == 62)) || (b == 42 && next == 42) || (b == 47 && next == 47) { end = i + 2 }
+      }
+      let sign = String.from(e.slice(i, end))
+      if end == i + 1 && !String.from("+-*/%~<>=|.,:()[]{{}}").contains(sign) { return Err("`{e}`: `{sign}` is not understood") }
+      out.push(Token { kind: 3, text: move sign })
+    }
+    i = end
+  }
+  out.push(Token { kind: 4, text: String.new() })
+  return Ok(move out)
+}
+
+impl Reader {
+  // the sign or word `text` comes next
+  fn next_is(view self, text: view String) -> Bool {
+    let token = self.tokens.at(self.at)
+    return (token.kind == 3 || token.kind == 0) && token.text.eq(text)
+  }
+
+  fn after_is(view self, text: view String) -> Bool {
+    if self.at + 1 >= self.tokens.len() { return false }
+    let token = self.tokens.at(self.at + 1)
+    return (token.kind == 3 || token.kind == 0) && token.text.eq(text)
+  }
+
+  fn take(mut self, text: view String) -> Bool {
+    if !self.next_is(text) { return false }
+    self.at = self.at + 1
+    return true
+  }
+
+  fn advance(mut self) -> String {
+    let out = self.tokens.at(self.at).text.clone()
+    if self.at + 1 < self.tokens.len() { self.at = self.at + 1 }
+    return move out
+  }
+
+  fn need(mut self, text: view String) -> Result<Bool, String> {
+    if !self.take(text) { return Err("`{text}` is missing") }
+    return Ok(true)
+  }
+
+  fn name(mut self) -> Result<String, String> {
+    if self.tokens.at(self.at).kind != 0 { return Err("a name is missing") }
+    return Ok(self.advance())
+  }
+
+  fn whole(mut self) -> Result<Expr, String> {
+    self.depth = self.depth + 1
+    if self.depth > 40 { return Err("the expression is nested too deeply") }
+    var value = self.either()?
+    if self.take("if") {
+      let condition = self.either()?
+      value = pair("cond", "", move value, move condition)
+      if self.take("else") {
+        let other = self.whole()?
+        value.args.push(move other)
+      }
+    }
+    self.depth = self.depth - 1
+    return Ok(move value)
+  }
+
+  fn either(mut self) -> Result<Expr, String> {
+    var left = self.both()?
+    var count = 0
+    while self.take("or") {
+      let right = self.both()?
+      left = pair("or", "", move left, move right)
+      count = count + 1
+      if count > 200 { return Err("too many `or`") }
+    }
+    return Ok(move left)
+  }
+
+  fn both(mut self) -> Result<Expr, String> {
+    var left = self.negation()?
+    var count = 0
+    while self.take("and") {
+      let right = self.negation()?
+      left = pair("and", "", move left, move right)
+      count = count + 1
+      if count > 200 { return Err("too many `and`") }
+    }
+    return Ok(move left)
+  }
+
+  fn negation(mut self) -> Result<Expr, String> {
+    var count = 0
+    while self.take("not") {
+      count = count + 1
+      if count > 40 { return Err("too many `not`") }
+    }
+    var value = self.compared()?
+    for _i in 0..count { value = around("not", "", move value) }
+    return Ok(move value)
+  }
+
+  // the comparison sign that comes next, or ""
+  fn comparison_sign(mut self) -> String {
+    let signs = ["==", "!=", "<=", ">=", "<", ">", "in"]
+    for i in 0..signs.len() {
+      if self.take(signs[i]) { return String.from(signs[i]) }
+    }
+    if self.next_is("not") && self.after_is("in") {
+      self.at = self.at + 2
+      return String.from("not in")
+    }
+    return String.new()
+  }
+
+  fn compared(mut self) -> Result<Expr, String> {
+    var left = self.joined()?
+    var compared = false
+    while true {
+      if self.take("is") {
+        let negated = self.take("not")
+        var test = around("test", "", move left)
+        test.text = self.name()?
+        if self.take("(") {
+          self.arguments(")", test.args)?
+        }
+        left = move test
+        if negated { left = around("not", "", move left) }
+        continue
+      }
+      let sign = self.comparison_sign()
+      if sign.is_empty() { break }
+      if compared { return Err("comparisons cannot be chained: join them with `and`") }
+      compared = true
+      let right = self.joined()?
+      left = pair("cmp", sign, move left, move right)
+    }
+    return Ok(move left)
+  }
+
+  fn joined(mut self) -> Result<Expr, String> {
+    let first = self.sum()?
+    if !self.next_is("~") { return Ok(move first) }
+    var out = around("concat", "", move first)
+    while self.take("~") {
+      let part = self.sum()?
+      out.args.push(move part)
+    }
+    return Ok(move out)
+  }
+
+  fn sum(mut self) -> Result<Expr, String> {
+    var left = self.product()?
+    var count = 0
+    while self.next_is("+") || self.next_is("-") {
+      let sign = self.advance()
+      let right = self.product()?
+      left = pair("bin", sign, move left, move right)
+      count = count + 1
+      if count > 200 { return Err("the sum is too long") }
+    }
+    return Ok(move left)
+  }
+
+  fn product(mut self) -> Result<Expr, String> {
+    var left = self.power()?
+    var count = 0
+    while self.next_is("*") || self.next_is("/") || self.next_is("//") || self.next_is("%") {
+      let sign = self.advance()
+      let right = self.power()?
+      left = pair("bin", sign, move left, move right)
+      count = count + 1
+      if count > 200 { return Err("the product is too long") }
+    }
+    return Ok(move left)
+  }
+
+  fn power(mut self) -> Result<Expr, String> {
+    var left = self.unary(true)?
+    var count = 0
+    while self.take("**") {
+      let right = self.unary(true)?
+      left = pair("bin", "**", move left, move right)
+      count = count + 1
+      if count > 8 { return Err("too many `**`") }
+    }
+    return Ok(move left)
+  }
+
+  // `-x`, then the filters, which bind before any arithmetic
+  fn unary(mut self, filtering: Bool) -> Result<Expr, String> {
+    var minus = 0
+    while self.take("-") {
+      minus = minus + 1
+      if minus > 8 { return Err("too many `-`") }
+    }
+    var value = self.postfix()?
+    for _i in 0..minus {
+      if value.kind.eq("int") || value.kind.eq("float") {
+        value.text = if value.text.starts_with("-") { String.from(value.text.slice(1, value.text.len())) } else { "-{value.text}" }
+      } else {
+        value = around("neg", "", move value)
+      }
+    }
+    if !filtering { return Ok(move value) }
+    var count = 0
+    while self.take("|") {
+      var filter = around("filter", "", move value)
+      filter.text = self.name()?
+      if self.django {
+        if self.next_is("(") { return Err("write the value of a filter as `{filter.text}:value`") }
+        if self.take(":") {
+          let argument = self.unary(false)?
+          filter.args.push(move argument)
+        }
+      } else if self.take("(") {
+        self.arguments(")", filter.args)?
+      } else if self.next_is(":") { return Err("write the values of a filter as `{filter.text}(value)`") }
+      value = move filter
+      count = count + 1
+      if count > 100 { return Err("too many filters") }
+    }
+    return Ok(move value)
+  }
+
+  // `a, b)`: the values up to `close`, some of them `name=value`
+  fn arguments(mut self, close: view String, out: mut List<Expr>) -> Result<Bool, String> {
+    while !self.take(close) {
+      if self.tokens.at(self.at).kind == 0 && self.after_is("=") {
+        var named = node("kw", self.advance())
+        self.need("=")?
+        let value = self.whole()?
+        named.args.push(move value)
+        out.push(move named)
+      } else {
+        let value = self.whole()?
+        out.push(move value)
+      }
+      if !self.take(",") {
+        self.need(close)?
+        break
+      }
+    }
+    return Ok(true)
+  }
+
+  fn postfix(mut self) -> Result<Expr, String> {
+    var value = self.primary()?
+    var count = 0
+    while true {
+      if self.take(".") {
+        let kind = self.tokens.at(self.at).kind
+        if kind != 0 && kind != 1 { return Err("a name is missing after `.`") }
+        value = around("attr", self.advance(), move value)
+      } else if self.take("[") {
+        var from = node("none", "")
+        if !self.next_is(":") { from = self.whole()? }
+        if self.take(":") {
+          var to = node("none", "")
+          if !self.next_is("]") { to = self.whole()? }
+          self.need("]")?
+          value = pair("slice", "", move value, move from)
+          value.args.push(move to)
+        } else {
+          self.need("]")?
+          value = pair("index", "", move value, move from)
+        }
+      } else if self.take("(") {
+        value = around("call", "", move value)
+        self.arguments(")", value.args)?
+      } else { break }
+      count = count + 1
+      if count > 100 { return Err("the expression is too long") }
+    }
+    return Ok(move value)
+  }
+
+  fn primary(mut self) -> Result<Expr, String> {
+    let kind = self.tokens.at(self.at).kind
+    if kind == 1 {
+      let text = self.advance()
+      return Ok(node(if text.contains(".") { "float" } else { "int" }, text))
+    }
+    if kind == 2 { return Ok(node("str", self.advance())) }
+    if kind == 0 {
+      let word = self.advance()
+      if word.eq("true") || word.eq("True") { return Ok(node("bool", "true")) }
+      if word.eq("false") || word.eq("False") { return Ok(node("bool", "false")) }
+      if word.eq("none") || word.eq("None") { return Ok(node("none", "")) }
+      if !is_identifier(word) { return Err("`{word}` is out of place") }
+      return Ok(node("name", word))
+    }
+    if self.take("(") {
+      if self.take(")") { return Ok(node("list", "")) }
+      let first = self.whole()?
+      if self.take(")") { return Ok(move first) }
+      // a tuple is a list
+      self.need(",")?
+      var out = around("list", "", move first)
+      self.arguments(")", out.args)?
+      return Ok(move out)
+    }
+    if self.take("[") {
+      var out = node("list", "")
+      self.arguments("]", out.args)?
+      return Ok(move out)
+    }
+    if self.take("{{") {
+      var out = node("dict", "")
+      while !self.take("}}") {
+        let key = self.whole()?
+        self.need(":")?
+        let value = self.whole()?
+        out.args.push(move key)
+        out.args.push(move value)
+        if !self.take(",") {
+          self.need("}}")?
+          break
+        }
+      }
+      return Ok(move out)
+    }
+    if kind == 4 { return Err("a value is missing") }
+    return Err("`{self.tokens.at(self.at).text}` is out of place")
+  }
+
+  fn all(mut self, tuple: Bool) -> Result<Expr, String> {
+    var value = self.whole()?
+    // `a, b` of `set a, b = 1, 2`
+    if tuple && self.next_is(",") {
+      var out = around("list", "", move value)
+      while self.take(",") {
+        if self.tokens.at(self.at).kind == 4 { break }
+        let part = self.whole()?
+        out.args.push(move part)
+      }
+      value = move out
+    }
+    if self.tokens.at(self.at).kind != 4 { return Err("`{self.tokens.at(self.at).text}` is out of place") }
+    return Ok(move value)
+  }
+}
+
+/// The tree of the expression `e`. `django` writes the argument of a filter as `name:value`; `tuple` allows
+/// values separated by commas.
+pub fn parse(e: view String, django: Bool, tuple: Bool) -> Result<Expr, String> {
+  if e.len() > 4000 { return Err("an expression is longer than 4000 bytes") }
+  var reader = Reader { tokens: tokens_of(e)?, at: 0, depth: 0, django: django }
+  match reader.all(tuple) {
+    Ok(found) => { return Ok(move found) }
+    Err(problem) => { return Err("`{e}`: {problem}") }
+  }
+}

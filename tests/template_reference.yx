@@ -1,0 +1,124 @@
+// Each construct of the reference syntax gives the right result or an error: never an empty or a wrong page
+// that says nothing.
+import std.io
+import std.json
+import template_engine as engine
+
+fn page(source: view String) -> String {
+  var all = engine.templates()
+  all.add("page", source)
+  let data = json.parse("{{\"s\":\"ada <b>\",\"w\":\"Hello World\",\"n\":7,\"neg\":-7,\"f\":2.5,\"xs\":[1,2,3],\"e\":[],\"names\":[\"b\",\"A\",\"c\"],\"d\":{{\"a\":1,\"b\":2}},\"rows\":[[1,\"x\"],[2,\"y\"]],\"u\":\"<i>\",\"t\":true,\"nil\":null,\"users\":[{{\"name\":\"ann\",\"age\":30}},{{\"name\":\"bo\",\"age\":5}}]}}").unwrap()
+  match engine.render(all, "page", move data, List<engine.Link>.new()) {
+    Ok(made) => { return "={made}" }
+    Err(problem) => { return "error: {problem}" }
+  }
+}
+
+// `wanted` is the page, or None for an error
+fn check(source: view String, wanted: view String, fails: Bool) -> Int {
+  let made = page(source)
+  if fails {
+    if made.starts_with("error: ") { return 0 }
+  } else {
+    let expected = "={wanted}"
+    if made.eq(expected) { return 0 }
+  }
+  print("{source}  ->  {made}")
+  return 1
+}
+
+test "reference syntax, group 1" {
+  var wrong = 0
+  wrong = wrong + check("{{{{ s.upper() }}}}", "ADA &lt;B&gt;", false)
+  wrong = wrong + check("{{{{ w.lower() }}}}", "hello world", false)
+  wrong = wrong + check("{{{{ w.replace('o','0') }}}}", "Hell0 W0rld", false)
+  wrong = wrong + check("{{% if w.startswith('He') %}}y{{% endif %}}", "y", false)
+  wrong = wrong + check("{{{{ '-'.join(w.split()) }}}}", "Hello-World", false)
+  wrong = wrong + check("{{{{ d.get('a') }}}}{{{{ d.get('z', 'n') }}}}", "1n", false)
+  wrong = wrong + check("{{{{ missing.upper() }}}}", "", true)
+  wrong = wrong + check("{{{{ s.nope() }}}}", "", true)
+  wrong = wrong + check("{{{{ n.upper() }}}}", "", true)
+  wrong = wrong + check("{{{{ foo() }}}}", "", true)
+  wrong = wrong + check("{{{{ }}}}", "", true)
+  wrong = wrong + check("{{{{ n n }}}}", "", true)
+  wrong = wrong + check("{{{{ n + }}}}", "", true)
+  wrong = wrong + check("{{{{ (n }}}}", "", true)
+  wrong = wrong + check("{{{{ n? }}}}", "", true)
+  wrong = wrong + check("{{{{ 'abc }}}}", "", true)
+  wrong = wrong + check("{{{{ n = 2 }}}}", "", true)
+  wrong = wrong + check("{{{{ s|nope }}}}", "", true)
+  wrong = wrong + check("{{{{ s|upper(1) }}}}", "", true)
+  wrong = wrong + check("{{% if %}}x{{% endif %}}", "", true)
+  assert(wrong == 0)
+}
+
+test "reference syntax, group 2" {
+  var wrong = 0
+  wrong = wrong + check("{{% if n = 7 %}}x{{% endif %}}", "", true)
+  wrong = wrong + check("{{% if t %}}a{{% else if n %}}b{{% endif %}}", "", true)
+  wrong = wrong + check("{{% bogus %}}", "", true)
+  wrong = wrong + check("{{% if t %}}a", "", true)
+  wrong = wrong + check("{{% endif %}}", "", true)
+  wrong = wrong + check("{{% block a b %}}{{% endblock %}}", "", true)
+  wrong = wrong + check("{{{{ d.a }}}}{{{{ d['b'] }}}}{{{{ xs.0 }}}}{{{{ rows.1.1 }}}}", "121y", false)
+  wrong = wrong + check("{{{{ missing }}}}|{{{{ missing.x }}}}|{{{{ d.z }}}}", "||", false)
+  wrong = wrong + check("{{{{ (t) }}}}{{% if (e or xs) and n %}}y{{% endif %}}", "truey", false)
+  wrong = wrong + check("{{% if nil == none %}}y{{% endif %}}", "y", false)
+  wrong = wrong + check("{{% if 'z' not in names %}}y{{% endif %}}", "y", false)
+  wrong = wrong + check("{{% if not n == 1 %}}y{{% endif %}}", "y", false)
+  wrong = wrong + check("{{% for x in xs %}}{{{{ x }}}}{{% endfor %}}", "123", false)
+  wrong = wrong + check("{{% for k, v in d.items() %}}{{{{ k }}}}={{{{ v }}}};{{% endfor %}}", "a=1;b=2;", false)
+  wrong = wrong + check("{{% for a, b in rows %}}{{{{ a }}}}{{{{ b }}}}{{% endfor %}}", "1x2y", false)
+  wrong = wrong + check("{{% for k in d %}}{{{{ k }}}}{{% endfor %}}", "ab", false)
+  wrong = wrong + check("{{% for c in 'né' %}}[{{{{ c }}}}]{{% endfor %}}", "[n][é]", false)
+  wrong = wrong + check("{{% for x in n %}}{{{{ x }}}}{{% endfor %}}", "", true)
+  wrong = wrong + check("{{% for a, b in xs %}}{{% endfor %}}", "", true)
+  wrong = wrong + check("{{% for 1 in xs %}}{{% endfor %}}", "", true)
+  assert(wrong == 0)
+}
+
+test "reference syntax, group 3" {
+  var wrong = 0
+  wrong = wrong + check("{{% for x in xs %}}{{{{ loop.indx }}}}{{% endfor %}}", "", true)
+  wrong = wrong + check("{{% for x in xs recursive %}}{{% endfor %}}", "", true)
+  wrong = wrong + check("{{% for x in e %}}a{{% else %}}none{{% endfor %}}", "none", false)
+  wrong = wrong + check("{{% with a=1, b=s %}}{{{{ a }}}}{{{{ b }}}}{{% endwith %}}", "1ada &lt;b&gt;", false)
+  wrong = wrong + check("{{{{ u }}}}", "&lt;i&gt;", false)
+  wrong = wrong + check("{{{{ u|safe }}}}", "<i>", false)
+  wrong = wrong + check("{{{{ u|escape|safe }}}}", "&lt;i&gt;", false)
+  wrong = wrong + check("{{{{ s.upper }}}}", "ADA &lt;B&gt;", false)
+  wrong = wrong + check("{{% for k, v in d.items %}}{{{{ k }}}}{{{{ v }}}}{{% endfor %}}", "a1b2", false)
+  wrong = wrong + check("{{% for x in xs reversed %}}{{{{ x }}}}{{% endfor %}}", "321", false)
+  wrong = wrong + check("{{% if nil is None %}}y{{% endif %}}{{% if n is not None %}}y{{% endif %}}", "yy", false)
+  wrong = wrong + check("{{% if n is 7 %}}y{{% endif %}}", "", true)
+  wrong = wrong + check("{{% with a=1 b=n %}}{{{{ a }}}}{{{{ b }}}}{{% endwith %}}", "17", false)
+  wrong = wrong + check("{{% with n as m %}}{{{{ m }}}}{{% endwith %}}", "7", false)
+  wrong = wrong + check("{{{{ n + 1 }}}}", "", true)
+  wrong = wrong + check("{{{{ {{'a': 1}} }}}}", "", true)
+  wrong = wrong + check("{{{{ xs[0:1] }}}}", "", true)
+  wrong = wrong + check("{{% set a, b = 1, 2 %}}", "", true)
+  wrong = wrong + check("{{{{ block.super }}}}", "", true)
+  wrong = wrong + check("{{{{ n|upper:'x' }}}}", "", true)
+  assert(wrong == 0)
+}
+
+test "reference syntax, group 4" {
+  var wrong = 0
+  wrong = wrong + check("{{{{ missing|default:'d' }}}}{{{{ xs|join:'-' }}}}{{{{ n|add:3 }}}}", "d1-2-310", false)
+  wrong = wrong + check("{{{{ n|add:-3 }}}}", "4", false)
+  wrong = wrong + check("{{{{ w|join:'.'|slice:':3' }}}}", "H.e", false)
+  wrong = wrong + check("{{% cycle 'a' 'b' as c %}}", "", true)
+  wrong = wrong + check("{{{{ xs|join('-') }}}}", "", true)
+  wrong = wrong + check("{{% include 'none' %}}", "", true)
+  wrong = wrong + check("{{% url 'x' %}}", "", true)
+  wrong = wrong + check("{{% load static %}}", "", true)
+  wrong = wrong + check("{{{{ u|linebreaksbr }}}}", "&lt;i&gt;", false)
+  wrong = wrong + check("{{{{ t and u|safe }}}}", "&lt;i&gt;", false)
+  wrong = wrong + check("{{{{ u|default:'x'|safe }}}}", "<i>", false)
+  wrong = wrong + check("{{{{ u|force_escape|safe }}}}", "&lt;i&gt;", false)
+  wrong = wrong + check("{{{{ u if t else 'x'|safe }}}}", "&lt;i&gt;", false)
+  wrong = wrong + check("{{{{ u ~ '<br>'|safe }}}}", "&lt;i&gt;<br>", false)
+  wrong = wrong + check("{{% firstof nil u %}}", "&lt;i&gt;", false)
+  wrong = wrong + check("{{{{ u.upper }}}}", "&lt;I&gt;", false)
+  assert(wrong == 0)
+}

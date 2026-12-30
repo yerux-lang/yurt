@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fixed: whatever a template did not understand drew nothing or something else without any error, such as
+  `{{ s.upper }}`, `{% for k, v in d.items %}`, `{% for x in xs reversed %}`, `{% if x is None %}`,
+  `{% if (a or b) and c %}`, `{% with a=1 b=2 %}`, `{{ block.super }}` or `{{ n + 1 }}`. Expressions are now read as
+  a whole: they work or the page is an error. A filter given a value it does not take is an error too.
+- Fixed: `{{ a and b|safe }}` and `{{ a|force_escape|safe }}` wrote user text without escaping it.
+
 - Templates: filters `floatformat`, `filesizeformat`, `truncatewords`, `wordcount`, `capfirst`, `cut`,
   `default_if_none`, `divisibleby`, `striptags`, `slice:'from:to'`, `linebreaks`, `linebreaksbr` and
   `json_script:'id'`. The last three write markup and escape what they are given, only as the last step of a
