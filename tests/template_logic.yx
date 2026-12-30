@@ -74,3 +74,58 @@ test "a decimal literal is a number" {
   assert(yes("n < 4.5").eq("no"))
   assert(yes("-1.5 < 0").eq("yes"))
 }
+
+fn draw(source: view String, data: view String) -> String {
+  var pages = templates.registry()
+  pages.add("t", source)
+  match templates.render(pages, "t", json.parse(data).unwrap()) {
+    Ok(text) => { return text }
+    Err(problem) => { return "error: {problem}" }
+  }
+}
+
+fn number(value: view String, filter: view String) -> String { return draw("{{{{ v|{filter} }}}}", "{{\"v\":\"{value}\"}}") }
+
+test "floatformat rounds on the digits" {
+  assert(number("34.23234", "floatformat").eq("34.2"))
+  assert(number("34.00000", "floatformat").eq("34"))
+  assert(number("34.26", "floatformat").eq("34.3"))
+  assert(number("34", "floatformat:2").eq("34.00"))
+  assert(number("12.505", "floatformat:2").eq("12.51"))
+  assert(number("9.999", "floatformat:2").eq("10.00"))
+  assert(number("34.00000", "floatformat:-3").eq("34"))
+  assert(number("34.2", "floatformat:-3").eq("34.200"))
+  assert(number("-0.04", "floatformat").eq("0.0"))
+  assert(number("-1.25", "floatformat").eq("-1.3"))
+  assert(number(".5", "floatformat:0").eq("1"))
+  assert(number("abc", "floatformat").eq(""))
+}
+
+test "sizes, words and slices" {
+  assert(number("1", "filesizeformat").eq("1 byte"))
+  assert(number("999", "filesizeformat").eq("999 bytes"))
+  assert(number("1536", "filesizeformat").eq("1.5 KB"))
+  assert(number("1048576", "filesizeformat").eq("1.0 MB"))
+  assert(number("one two  three", "wordcount").eq("3"))
+  assert(number("one two  three", "truncatewords:2").eq("one two ..."))
+  assert(number("one two", "truncatewords:5").eq("one two"))
+  assert(number("a b a", "cut:' '").eq("aba"))
+  assert(number("hELLO", "capfirst").eq("HELLO"))
+  assert(number("9", "divisibleby:3").eq("true"))
+  assert(number("<b>hi</b> a<br>", "striptags").eq("hi a"))
+  assert(number("abcdef", "slice:':3'").eq("abc"))
+  assert(number("abcdef", "slice:'-2:'").eq("ef"))
+  assert(draw("{{{{ xs|slice:'1:'|join:'+' }}}}", "{{\"xs\":[1,2,3]}}").eq("2+3"))
+  assert(draw("{{{{ a|default_if_none:'-' }}}}|{{{{ b|default_if_none:'-' }}}}", "{{\"b\":\"\"}}").eq("-|"))
+}
+
+test "filters that write markup escape what they are given" {
+  let data = "{{\"t\":\"<b>\\nx\\n\\ny\",\"j\":{{\"a\":\"</script>&\"}}}}"
+  assert(draw("{{{{ t|linebreaksbr }}}}", data).eq("&lt;b&gt;<br>x<br><br>y"))
+  assert(draw("{{{{ t|linebreaks }}}}", data).eq("<p>&lt;b&gt;<br>x</p>\n\n<p>y</p>"))
+  assert(draw("{{{{ j|json_script:'d\"' }}}}", data).eq("<script id=\"d&#34;\" type=\"application/json\">{{\"a\":\"\\u003c/script\\u003e\\u0026\"}}</script>"))
+  // only as the last step of a plain chain: anything else is escaped again
+  assert(draw("{{{{ t|linebreaksbr|upper }}}}", data).starts_with("&amp;LT;B"))
+  assert(draw("{{{{ t or t|linebreaksbr }}}}", data).starts_with("&lt;b&gt;"))
+  assert(!draw("{{{{ t == t|linebreaksbr }}}}", data).contains("<"))
+}

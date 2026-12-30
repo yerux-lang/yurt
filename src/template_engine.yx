@@ -7,6 +7,7 @@
 //   {% for x in xs %} {% cycle 'odd' 'even' %} .. {% empty %} none {% endfor %}   `loop.index0`, `forloop.counter`
 //   {% firstof nick name 'anonymous' %}   {% csrf_token %}   {% comment %} .. {% endcomment %}
 //   {% verbatim %} {{ left as it is }} {% endverbatim %}
+//   filters also: `floatformat`, `filesizeformat`, `linebreaks`, `json_script:'id'`, `truncatewords`, `slice:':3'`
 //   {% with total=order.total %} .. {% endwith %}      filters `date:'d/m/Y H:i'` and `slugify` too
 //   {% extends 'base.html' %}   {% block content %} .. {% endblock %}   {% include 'nav.html' %}   {# comment #}
 //
@@ -797,7 +798,252 @@ fn filtered(env: view Scope, value: view json.Value, step: view String) -> Resul
     let format = if given { shown(argument) } else { String.from("Y-m-d") }
     return Ok(string_value(formatted(text, format)))
   }
+  if name.eq("capfirst") {
+    if text.is_empty() { return Ok(string_value("")) }
+    let head = first_letters(text, 1)
+    return Ok(string_value("{head.to_upper()}{text.slice(head.len(), text.len())}"))
+  }
+  if name.eq("default_if_none") {
+    if !given { return Err("the default_if_none filter takes a value") }
+    match value { Null => { return Ok(move argument) } _ => { return Ok(value.clone()) } }
+  }
+  if name.eq("floatformat") {
+    var places = -1
+    if given && (!shown(argument).parse_int(places) || places < -20 || places > 20) { return Err("floatformat takes a number of decimals, from -20 to 20") }
+    return Ok(string_value(decimals(text, places)))
+  }
+  if name.eq("filesizeformat") {
+    var bytes = 0
+    if !text.parse_int(bytes) { bytes = 0 }
+    return Ok(string_value(file_size(bytes)))
+  }
+  if name.eq("truncatewords") {
+    var most = 0
+    if !given || !shown(argument).parse_int(most) || most < 0 { return Err("the truncatewords filter takes a number of words") }
+    let all = words_of(text)
+    if all.len() <= most { return Ok(string_value(all.join(" "))) }
+    var out = String.new()
+    for i in 0..most {
+      if i > 0 { out.push_str(" ") }
+      out.push_str(all.at(i))
+    }
+    out.push_str(" ...")
+    return Ok(json.Value.Str(move out))
+  }
+  if name.eq("wordcount") { return Ok(json.Value.Int(words_of(text).len())) }
+  if name.eq("cut") {
+    if !given || shown(argument).is_empty() { return Err("the cut filter takes the text to remove: cut:' '") }
+    return Ok(string_value(text.replace(shown(argument), "")))
+  }
+  if name.eq("divisibleby") {
+    var number = 0
+    var by = 0
+    if !text.parse_int(number) || !given || !shown(argument).parse_int(by) || by == 0 { return Err("divisibleby takes whole numbers, not 0") }
+    return Ok(json.Value.Bool(number % by == 0))
+  }
+  if name.eq("striptags") { return Ok(string_value(without_tags(text))) }
+  if name.eq("slice") {
+    if !given { return Err("the slice filter takes 'from:to'") }
+    return sliced(value, shown(argument))
+  }
+  // these three write markup: what they are given is escaped here (see `writes_markup`)
+  if name.eq("linebreaksbr") { return Ok(string_value(escape(text.replace("\r\n", "\n")).replace("\n", "<br>"))) }
+  if name.eq("linebreaks") {
+    let parts = text.replace("\r\n", "\n").split("\n\n")
+    var out = String.new()
+    for i in 0..parts.len() {
+      let part = String.from(parts.at(i).trim())
+      if part.is_empty() { continue }
+      if !out.is_empty() { out.push_str("\n\n") }
+      out.push_str("<p>{escape(part).replace("\n", "<br>")}</p>")
+    }
+    return Ok(json.Value.Str(move out))
+  }
+  if name.eq("json_script") {
+    if !given || shown(argument).is_empty() { return Err("json_script takes the id of the element: json_script:'data'") }
+    // nothing inside can end the element or open a comment
+    let body = json.to_string(value).replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    return Ok(string_value("<script id=\"{escape(shown(argument))}\" type=\"application/json\">{body}</script>"))
+  }
   return Err("unknown filter: {name}")
+}
+
+fn words_of(text: view String) -> List<String> {
+  var out = List<String>.new()
+  var from = -1
+  for i in 0..text.len() + 1 {
+    var space = i == text.len()
+    if !space {
+      let b = text.byte(i)
+      space = b == 32 || b == 9 || b == 10 || b == 13
+    }
+    if space {
+      if from >= 0 { out.push(String.from(text.slice(from, i))) }
+      from = -1
+    } else if from < 0 { from = i }
+  }
+  return move out
+}
+
+// the text without what stands between `<` and `>`; the rest is escaped as any text
+fn without_tags(text: view String) -> String {
+  var out = String.new()
+  var inside = false
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b == 60 { inside = true } else if b == 62 && inside { inside = false } else if !inside { out.push_byte(b) }
+  }
+  return move out
+}
+
+// `value` with `places` decimals, rounded half up on its digits; a negative `places` leaves out the decimals of a
+// value that has none. What is not a plain number gives an empty text
+fn decimals(value: view String, places: Int) -> String {
+  let clean = String.from(value.trim())
+  var from = 0
+  let negative = clean.starts_with("-")
+  if negative { from = 1 }
+  var digits = String.new()
+  var point = -1
+  for i in from..clean.len() {
+    let b = clean.byte(i)
+    if b >= 48 && b <= 57 { digits.push_byte(b) } else if b == 46 && point < 0 { point = digits.len() } else { return String.new() }
+  }
+  if digits.is_empty() { return String.new() }
+  if point < 0 { point = digits.len() }
+  var kept = places
+  if kept < 0 { kept = 0 - kept }
+  // whether the value given has no fraction
+  var whole = true
+  for i in point..digits.len() { if digits.byte(i) != 48 { whole = false break } }
+  // the digits up to the last one kept, then one up when the next says so
+  var up = point + kept < digits.len() && digits.byte(point + kept) >= 53
+  var turned = String.new()
+  var at = point + kept - 1
+  while at >= 0 {
+    var b = 48
+    if at < digits.len() { b = digits.byte(at) }
+    if up {
+      if b == 57 { b = 48 } else {
+        b = b + 1
+        up = false
+      }
+    }
+    turned.push_byte(b)
+    at = at - 1
+  }
+  if up {
+    turned.push_byte(49)
+    point = point + 1
+  }
+  var out = String.new()
+  var zero = true
+  for i in 0..turned.len() { if turned.byte(i) != 48 { zero = false break } }
+  if negative && !zero { out.push_str("-") }
+  if point == 0 { out.push_str("0") }
+  var k = turned.len() - 1
+  var written = 0
+  while k >= 0 {
+    if written == point { break }
+    out.push_byte(turned.byte(k))
+    written = written + 1
+    k = k - 1
+  }
+  if kept > 0 && !(places < 0 && whole) {
+    out.push_str(".")
+    while k >= 0 {
+      out.push_byte(turned.byte(k))
+      k = k - 1
+    }
+  }
+  return move out
+}
+
+// "1 byte", "999 bytes", "1.5 KB": units of 1024
+fn file_size(bytes: Int) -> String {
+  if bytes == 1 { return String.from("1 byte") }
+  if bytes < 1024 { return "{bytes} bytes" }
+  let names = ["KB", "MB", "GB", "TB", "PB"]
+  var size = 1024
+  var at = 0
+  while at < 4 && bytes / size >= 1024 {
+    size = size * 1024
+    at = at + 1
+  }
+  var whole = bytes / size
+  var tenth = (bytes % size * 10 + size / 2) / size
+  if tenth == 10 {
+    whole = whole + 1
+    tenth = 0
+  }
+  return "{whole}.{tenth} {names[at]}"
+}
+
+// `from:to` of a list or a text, either side left out or counted from the end when negative
+fn sliced(value: view json.Value, spec: view String) -> Result<json.Value, String> {
+  var items = List<json.Value>.new()
+  var text = String.new()
+  var length = 0
+  var is_list = false
+  match value {
+    Arr(found) => {
+      is_list = true
+      items = found.clone()
+      length = items.len()
+    }
+    _ => {
+      text = shown(value)
+      length = letters(text)
+    }
+  }
+  var from = 0
+  var to = length
+  let colon = spec.find(":")
+  var left = String.new()
+  var right = String.from(spec)
+  if colon >= 0 {
+    left = String.from(spec.slice(0, colon))
+    right = String.from(spec.slice(colon + 1, spec.len()))
+  }
+  if !left.is_empty() && !left.parse_int(from) { return Err("the slice filter takes 'from:to'") }
+  if !right.is_empty() && !right.parse_int(to) { return Err("the slice filter takes 'from:to'") }
+  if from < 0 { from = from + length }
+  if to < 0 { to = to + length }
+  if from < 0 { from = 0 }
+  if to > length { to = length }
+  if to < from { to = from }
+  if is_list {
+    var out = List<json.Value>.new()
+    for i in from..to { out.push(items.at(i).clone()) }
+    return Ok(json.Value.Arr(move out))
+  }
+  let head = first_letters(text, to)
+  let skipped = first_letters(head, from)
+  return Ok(string_value(String.from(head.slice(skipped.len(), head.len()))))
+}
+
+// whether the expression is a chain whose last filter is one of those that write markup of their own
+fn writes_markup(env: view Scope, e: view String) -> Bool {
+  let operators = [" or ", " and ", "==", "!=", "<", ">", " in "]
+  for i in 0..operators.len() {
+    if outside(e, operators[i]) >= 0 { return false }
+  }
+  if e.starts_with("not ") { return false }
+  var rest = String.from(e)
+  var filtered_once = false
+  while true {
+    let bar = outside(rest, "|")
+    if bar < 0 { break }
+    filtered_once = true
+    rest = trimmed(rest, bar + 1, rest.len())
+  }
+  if !filtered_once { return false }
+  let colon = outside(rest, ":")
+  if colon >= 0 { rest = trimmed(rest, 0, colon) }
+  for i in 0..env.extras.len() {
+    if env.extras.at(i).name.eq(rest) && env.extras.at(i).filter.is_some() { return false }
+  }
+  return rest.eq("linebreaks") || rest.eq("linebreaksbr") || rest.eq("json_script")
 }
 
 // the arguments of url_for: the endpoint, then name=expression
@@ -914,6 +1160,7 @@ fn emit(templates: view Templates, env: mut Scope, nodes: view List<Node>, block
         safe = true
         expression = trimmed(expression, 0, expression.len() - 5)
       }
+      if writes_markup(env, expression) { safe = true }
       let value = evaluate(env, expression)?
       if safe { out.push_str(shown(value)) } else { out.push_str(escape(shown(value))) }
     } else if kind == 2 {

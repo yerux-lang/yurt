@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Templates: filters `floatformat`, `filesizeformat`, `truncatewords`, `wordcount`, `capfirst`, `cut`,
+  `default_if_none`, `divisibleby`, `striptags`, `slice:'from:to'`, `linebreaks`, `linebreaksbr` and
+  `json_script:'id'`. The last three write markup and escape what they are given, only as the last step of a
+  plain chain. A filter of your own with one of these names still wins.
+
 - Fixed: `{% if n > 3 %}`, `<`, `<=`, `>=`, `'x' not in list` and decimal literals such as `1.5` gave a wrong branch without any error: the
   expression was read as a missing name or as a text. Templates now compare numbers and texts and test
   membership with `in` and `not in`. A comparison with a missing value is false; a number against something
