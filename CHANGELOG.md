@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.7.0
+
 - Fixed: whatever a template did not understand drew nothing or something else without any error, such as
   `{{ s.upper }}`, `{% for k, v in d.items %}`, `{% for x in xs reversed %}`, `{% if x is None %}`,
   `{% if (a or b) and c %}`, `{% with a=1 b=2 %}`, `{{ block.super }}` or `{{ n + 1 }}`. Expressions are now read as
