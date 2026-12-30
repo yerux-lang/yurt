@@ -13,6 +13,7 @@ import staticfiles
 import templates
 import template_engine as template
 import urls
+import std.json
 import std.http.server
 import std.net
 import std.websocket
@@ -23,13 +24,17 @@ pub struct Services { accounts: auth.Auth, templates: templates.Templates, urls:
 
 pub struct Context { route: urls.Resolution, user: Option<auth.User> }
 
+// what a view without code of the application answers
+enum Fixed { Moved(String), Page(String) }
+
 pub struct Endpoint<S> {
   method: String,
+  fixed: Option<Fixed>,
   handler: shared fn(view S, view Services, view Context, view server.Request) -> Response,
 }
 
 pub fn endpoint<S>(method: view String, handler: shared fn(view S, view Services, view Context, view server.Request) -> Response) -> Endpoint<S> {
-  return Endpoint<S> { method: method.clone(), handler: move handler }
+  return Endpoint<S> { method: method.clone(), fixed: None, handler: move handler }
 }
 
 /// The Yerux analogue of a Django class-based view: the app state implements GET and POST.
@@ -117,6 +122,24 @@ impl < S > Router<S> {
     return self.route(path, name, move methods)
   }
 
+  /// As `RedirectView`: a GET of `path` is sent to `target` (303).
+  fn redirect_view(mut self, path: view String, name: view String, target: view String) -> Result<Int, String> {
+    return self.fixed_view(path, name, Fixed.Moved(target.clone()))
+  }
+
+  /// As `TemplateView`: a GET of `path` draws `template_name`, with the parameters of the address as its data.
+  fn template_view(mut self, path: view String, name: view String, template_name: view String) -> Result<Int, String> {
+    return self.fixed_view(path, name, Fixed.Page(template_name.clone()))
+  }
+
+  fn fixed_view(mut self, path: view String, name: view String, fixed: Fixed) -> Result<Int, String> {
+    var methods = List<Endpoint<S>>.new()
+    var only = endpoint < S > ("GET", |state, services, context, request| server.empty(204))
+    only.fixed = Some(move fixed)
+    methods.push(move only)
+    return self.route(path, name, move methods)
+  }
+
   fn before_request(mut self, middleware: shared fn(view S, view server.Request, view Option<auth.User>) -> Option<Response>) {
     self.before.push(move middleware)
   }
@@ -137,6 +160,12 @@ pub struct App<S> {
   headers: security.Policy,
   /// (path prefix, permission or "" for any signed-in user)
   rules: List<(String, String)>,
+  /// a path prefix and, at the same place, the test a signed-in user must pass
+  tested: List<String>,
+  tests: List<shared fn(view auth.User) -> Bool>,
+  /// a status and, at the same place, the application's page for its plain-text refusals
+  statuses: List<Int>,
+  error_pages: List<shared fn(view S, view server.Request) -> Response>,
   /// the limit on failed passwords and the reset by e-mail
   account_options: accounts.Options,
   /// whether /accounts/ and /admin/ are served and permissions come from the database
@@ -169,6 +198,8 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
     services: Services { accounts: move sessions, templates: move pages, urls: move names, database: db.memory(), channels: channels.hub() },
     routes: move routes, roles: accounts.roles(), admin: autoadmin.site("Administration"),
     headers: security.defaults(), installed: false, assets: staticfiles.disabled(), rules: List<(String, String)>.new(),
+    tested: List<String>.new(), tests: List<shared fn(view auth.User) -> Bool>.new(),
+    statuses: List<Int>.new(), error_pages: List<shared fn(view S, view server.Request) -> Response>.new(),
     // ten wrong passwords for a name lock it for the rest of a quarter of an hour
     account_options: first_options(),
     apis: List<rest.Api>.new(), sockets: List<(String, channels.Consumer)>.new(), most_sockets: 32, moved: false, pages: false,
@@ -177,6 +208,19 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
 }
 
 fn call<S>(endpoint: view Endpoint<S>, app: view App<S>, context: view Context, request: view server.Request) -> Response {
+  match endpoint.fixed {
+    Some(fixed) => {
+      match fixed {
+        Moved(target) => { return redirect(target) }
+        Page(name) => {
+          var data = json.record()
+          for i in 0..context.route.params.len() { data.put_str(context.route.params.at(i).0, context.route.params.at(i).1) }
+          return templates.html(app.services.templates, name, data.value())
+        }
+      }
+    }
+    None => {}
+  }
   return endpoint.handler(app.state, app.services, context, request)
 }
 
@@ -261,6 +305,21 @@ fn refused<S>(app: view App<S>, req: view server.Request, user: view Option<auth
       }
     }
   }
+  for i in 0..app.tests.len() {
+    if !covered(app.tested.at(i), req.raw_path) { continue }
+    match user {
+      Some(found) => {
+        let passes = app.tests.at(i)
+        if !passes(found) { return Some(server.text(403, "not allowed")) }
+      }
+      None => {
+        if app.installed && (req.method.eq("GET") || req.method.eq("HEAD")) {
+          return Some(redirect("/accounts/login/?next={template.quote(req.raw_path)}"))
+        }
+        return Some(server.text(401, "sign in required"))
+      }
+    }
+  }
   return None
 }
 
@@ -313,6 +372,20 @@ impl < S > App<S> {
   /// Like `require_login`, and the user needs `permission`.
   fn require_permission(mut self, prefix: view String, permission: view String) {
     self.rules.push((prefix.clone(), permission.clone()))
+  }
+
+  /// As `user_passes_test`: only signed-in users for whom `test` is true reach `prefix` and what is under it.
+  fn require_test(mut self, prefix: view String, test: shared fn(view auth.User) -> Bool) {
+    self.tested.push(prefix.clone())
+    self.tests.push(move test)
+  }
+
+  /// As `handler404` and `handler500`: draw `page` in place of the plain-text answers with `status` ("no such
+  /// route", a refusal, `server.text(404, ..)` of a view). Answers in HTML, JSON or any other type are left as
+  /// they are, so the errors of an API stay. The status, and a 405's `Allow`, are kept.
+  fn error_page(mut self, status: Int, page: shared fn(view S, view server.Request) -> Response) {
+    self.statuses.push(status)
+    self.error_pages.push(move page)
   }
 
   /// Serve static files, before the routes and the request hooks.
@@ -406,6 +479,32 @@ fn refused_socket<S>(app: view App<S>, req: view server.Request, at: Int) -> Res
   return server.text(status, reason)
 }
 
+// whether the answer is one a page of the application may replace
+fn plain(answer: view Response) -> Bool {
+  for i in 0..answer.headers.len() {
+    if answer.headers.at(i).0.to_lower().eq("content-type") { return answer.headers.at(i).1.starts_with("text/plain") }
+  }
+  return true
+}
+
+fn error_page_for<S>(app: view App<S>, req: view server.Request, answer: mut Response) {
+  if answer.status < 400 || !plain(answer) { return }
+  for i in 0..app.error_pages.len() {
+    if app.statuses.at(i) != answer.status { continue }
+    let page = app.error_pages.at(i)
+    var made = page(app.state, req)
+    made.status = answer.status
+    for k in 0..answer.headers.len() {
+      let name = answer.headers.at(k).0.to_lower()
+      if name.eq("allow") || name.eq("set-cookie") || name.eq("retry-after") {
+        server.add_header(made, answer.headers.at(k).0, answer.headers.at(k).1)
+      }
+    }
+    answer = move made
+    return
+  }
+}
+
 // what the database knows about an address that has no page
 fn fall_back<S>(app: view App<S>, req: view server.Request, answer: mut Response) {
   if !(app.moved || app.pages) || !(req.method.eq("GET") || req.method.eq("HEAD")) { return }
@@ -457,6 +556,7 @@ impl < S > server.Handler for App<S> {
     if at >= 0 { return refused_socket(self, req, at) }
     var answer = serve_request(self, req)
     if answer.status == 404 { fall_back(self, req, answer) }
+    error_page_for(self, req, answer)
     for i in 0..self.routes.after.len() {
       let middleware = self.routes.after.at(self.routes.after.len() - i - 1)
       middleware(self.state, req, answer)
@@ -478,6 +578,22 @@ pub fn redirect(location: view String) -> Response {
     if location.byte(i) < 32 || location.byte(i) == 127 { target = String.from("/") }
   }
   server.add_header(answer, "Location", target)
+  return move answer
+}
+
+/// A download, as `FileResponse(as_attachment=True)`: the visitor saves `body` as `filename`. The whole body is
+/// held in memory. A name with other than plain characters is sent encoded (RFC 8187).
+pub fn attachment(filename: view String, content_type: Text, body: view String) -> Response {
+  var answer = server.response(200, content_type, body.clone())
+  var safe = String.new()
+  for i in 0..filename.len() {
+    let b = filename.byte(i)
+    if b < 32 || b >= 127 || b == 34 || b == 92 || b == 47 { safe.push_str("_") } else { safe.push_byte(b) }
+  }
+  if safe.is_empty() { safe = String.from("download") }
+  var value = "attachment; filename=\"{safe}\""
+  if !safe.eq(filename) && !filename.is_empty() { value.push_str("; filename*=UTF-8''{template.quote(filename)}") }
+  server.add_header(answer, "Content-Disposition", value)
   return move answer
 }
 

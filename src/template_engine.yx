@@ -8,13 +8,16 @@
 //   {% firstof nick name 'anonymous' %}   {% csrf_token %}   {% comment %} .. {% endcomment %}
 //   {% verbatim %} {{ left as it is }} {% endverbatim %}
 //   filters also: `floatformat`, `filesizeformat`, `linebreaks`, `json_script:'id'`, `truncatewords`, `slice:':3'`
-//   {% with total=order.total %} .. {% endwith %}      filters `date:'d/m/Y H:i'` and `slugify` too
+//   {% with total=order.total %} .. {% endwith %}      filters `date:'D j M Y, H:i'`, `timesince`, `slugify` too
+//   {% include 'row.html' with item=x only %}   {{ block.super }}   {% autoescape off %} .. {% endautoescape %}
+//   {% now 'Y' %}   `timeuntil`; moments are UTC
 //   {% extends 'base.html' %}   {% block content %} .. {% endblock %}   {% include 'nav.html' %}   {# comment #}
 //
 // A newline right after `%}` or `#}` is dropped. A missing variable prints nothing; what is not understood is an
 // error.
 import std.json
 import std.text
+import std.time
 import expressions
 import formats
 
@@ -288,7 +291,18 @@ fn parse(all: view List<Piece>, at: mut Int, depth: Int) -> Result<List<Node>, S
       continue
     }
     if word.eq("extends") { out.push(leaf(6, unquote(rest))) continue }
-    if word.eq("include") { out.push(leaf(5, unquote(rest))) continue }
+    if word.eq("include") {
+      out.push(included_node(rest)?)
+      continue
+    }
+    if word.eq("autoescape") {
+      if !rest.eq("on") && !rest.eq("off") { return Err("`autoescape` takes on or off") }
+      var node = leaf(9, rest)
+      node.body = parse(all, at, depth + 1)?
+      expect(all, at, "endautoescape")?
+      out.push(move node)
+      continue
+    }
     if word.eq("if") {
       let node = parse_if(all, at, rest, depth)?
       out.push(move node)
@@ -344,10 +358,36 @@ fn parse(all: view List<Piece>, at: mut Int, depth: Int) -> Result<List<Node>, S
   return Ok(move out)
 }
 
-// `a=expression, b=expression` around `body`, one node for each, the first outermost
-fn bindings(list: view String, body: List<Node>) -> Result<Node, String> {
-  var names = List<String>.new()
-  var values = List<String>.new()
+// `'name'`, `'name' with a=1 b=2` and `only`: the values are kept as `with` nodes beside the node
+fn included_node(written: view String) -> Result<Node, String> {
+  var rest = String.from(written)
+  var only = false
+  if rest.ends_with(" only") {
+    only = true
+    rest = trimmed(rest, 0, rest.len() - 5)
+  }
+  var list = String.new()
+  let split = outside(rest, " with ")
+  if split >= 0 {
+    list = trimmed(rest, split + 6, rest.len())
+    rest = trimmed(rest, 0, split)
+  }
+  if rest.is_empty() || outside(rest, " ") >= 0 { return Err("`include {written}`: write include 'name' with a=b only") }
+  var node = leaf(5, unquote(rest))
+  if only { node.name = String.from("only") }
+  if split >= 0 {
+    let pairs = assignments(list)?
+    for i in 0..pairs.len() {
+      var value = leaf(8, pairs.at(i).1)
+      value.name = pairs.at(i).0.clone()
+      node.orelse.push(move value)
+    }
+  }
+  return Ok(move node)
+}
+
+// the (name, expression) pairs of `a=x, b=y`
+fn assignments(list: view String) -> Result<List<(String, String)>, String> {
   // `a=x, b=y`, or `a=x b=y` as Django writes it: a part with a name and `=` starts the next one
   var parts = List<String>.new()
   var rest = String.from(list)
@@ -379,22 +419,28 @@ fn bindings(list: view String, body: List<Node>) -> Result<Node, String> {
     current.push_str(part)
   }
   if !current.is_empty() { written.push(current.clone()) }
+  var out = List<(String, String)>.new()
   for i in 0..written.len() {
     let part = written.at(i).clone()
     let equals = part.find("=")
     if equals <= 0 || !expressions.is_identifier(trimmed(part, 0, equals)) { return Err("`with` takes name=value") }
-    names.push(trimmed(part, 0, equals))
-    values.push(trimmed(part, equals + 1, part.len()))
+    out.push((trimmed(part, 0, equals), trimmed(part, equals + 1, part.len())))
   }
-  if names.is_empty() { return Err("`with` takes name=value, separated by commas") }
-  var at = names.len() - 1
-  var node = leaf(8, values.at(at))
-  node.name = names.at(at).clone()
+  if out.is_empty() { return Err("`with` takes name=value, separated by commas") }
+  return Ok(move out)
+}
+
+// `a=expression, b=expression` around `body`, one node for each, the first outermost
+fn bindings(list: view String, body: List<Node>) -> Result<Node, String> {
+  let pairs = assignments(list)?
+  var at = pairs.len() - 1
+  var node = leaf(8, pairs.at(at).1)
+  node.name = pairs.at(at).0.clone()
   node.body = move body
   while at > 0 {
     at = at - 1
-    var outer = leaf(8, values.at(at))
-    outer.name = names.at(at).clone()
+    var outer = leaf(8, pairs.at(at).1)
+    outer.name = pairs.at(at).0.clone()
     outer.body.push(move node)
     node = move outer
   }
@@ -452,7 +498,17 @@ fn parse_source(source: view String) -> Result<List<Node>, String> {
 
 // ───────────────────────── expressions ─────────────────────────
 
-struct Scope { data: json.Value, locals: List<json.Member>, links: List<Link>, extras: List<Custom> }
+struct Scope {
+  data: json.Value,
+  locals: List<json.Member>,
+  links: List<Link>,
+  extras: List<Custom>,
+  /// the bodies the block being drawn replaces, the nearest first (`block.super`)
+  above: List<List<Node>>,
+  in_block: Bool,
+  /// inside `{% autoescape off %}`
+  plain: Bool,
+}
 
 fn string_value(s: view String) -> json.Value { return json.Value.Str(String.from(s)) }
 
@@ -963,24 +1019,89 @@ fn slug(text: view String) -> String {
   return move out
 }
 
-// A stored day or moment written as `format` says: Y m d H i s, and j and n for day and month without the zero.
-// A value that is neither is left as it is.
+// A stored day or moment written with the letters of `format`, as Django names them: Y y, m n M F, d j D l, H G,
+// h g, i, s, A a. `\` writes the next character as it is, and so does any other character. A value that is
+// neither a day nor a moment is left as it is.
 fn formatted(value: view String, format: view String) -> String {
-  let full = match formats.moment(value) {
-    Some(found) => { move found }
+  match formats.moment(value) {
+    Some(full) => {
+      return written_moment(time.DateTime {
+        year: number_at(full, 0, 4), month: number_at(full, 5, 7), day: number_at(full, 8, 10),
+        hour: number_at(full, 11, 13), minute: number_at(full, 14, 16), second: number_at(full, 17, 19), nanos: 0, weekday: 0,
+      }, format)
+    }
     None => { return value.clone() }
   }
+}
+
+fn number_at(text: view String, from: Int, to: Int) -> Int {
+  var out = 0
+  for i in from..to { out = out * 10 + text.byte(i) - 48 }
+  return out
+}
+
+fn padded(number: Int) -> String { return if number < 10 { "0{number}" } else { "{number}" } }
+
+// days since 1970-01-01 of a day of the calendar
+fn days_of(year: Int, month: Int, day: Int) -> Int {
+  let y = if month <= 2 { year - 1 } else { year }
+  let era = (if y >= 0 { y } else { y - 399 }) / 400
+  let of_era = y - era * 400
+  let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+  return era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+fn written_moment(at: time.DateTime, format: view String) -> String {
+  let months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+  let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+  // 1970-01-01 was a Thursday
+  let weekday = ((days_of(at.year, at.month, at.day) + 3) % 7 + 7) % 7
+  let month = String.from(months[at.month - 1])
+  let day = String.from(days[weekday])
+  let half = if at.hour % 12 == 0 { 12 } else { at.hour % 12 }
   var out = String.new()
-  for i in 0..format.len() {
+  var i = 0
+  while i < format.len() {
     let b = format.byte(i)
-    var from = 0
-    var to = 0
-    if b == 89 { to = 4 } else if b == 109 || b == 110 { from = 5 to = 7 } else if b == 100 || b == 106 { from = 8 to = 10 } else if b == 72 { from = 11 to = 13 } else if b == 105 { from = 14 to = 16 } else if b == 115 { from = 17 to = 19 } else {
-      out.push_byte(b)
+    if b == 92 && i + 1 < format.len() {
+      out.push_byte(format.byte(i + 1))
+      i = i + 2
       continue
     }
-    if (b == 106 || b == 110) && full.byte(from) == 48 { from = from + 1 }
-    out.push_str(full.slice(from, to))
+    if b == 89 { out.push_str("{at.year}") } else if b == 121 { out.push_str(padded(at.year % 100)) } else if b == 109 { out.push_str(padded(at.month)) } else if b == 110 { out.push_str("{at.month}") } else if b == 77 { out.push_str(month.slice(0, 3)) } else if b == 70 { out.push_str(month) } else if b == 100 { out.push_str(padded(at.day)) } else if b == 106 { out.push_str("{at.day}") } else if b == 68 { out.push_str(day.slice(0, 3)) } else if b == 108 { out.push_str(day) } else if b == 72 { out.push_str(padded(at.hour)) } else if b == 71 { out.push_str("{at.hour}") } else if b == 104 { out.push_str(padded(half)) } else if b == 103 { out.push_str("{half}") } else if b == 105 { out.push_str(padded(at.minute)) } else if b == 115 { out.push_str(padded(at.second)) } else if b == 65 { out.push_str(if at.hour < 12 { "AM" } else { "PM" }) } else if b == 97 { out.push_str(if at.hour < 12 { "a.m." } else { "p.m." }) } else { out.push_byte(b) }
+    i = i + 1
+  }
+  return move out
+}
+
+// seconds since 1970 of a stored day or moment
+fn seconds_of(value: view String) -> Option<Int> {
+  match formats.moment(value) {
+    Some(full) => {
+      return Some(days_of(number_at(full, 0, 4), number_at(full, 5, 7), number_at(full, 8, 10)) * 86400 + number_at(full, 11, 13) * 3600 + number_at(full, 14, 16) * 60 + number_at(full, 17, 19))
+    }
+    None => { return None }
+  }
+}
+
+fn counted(count: Int, unit: view String) -> String {
+  let ending = if count == 1 { "" } else { "s" }
+  return "{count} {unit}{ending}"
+}
+
+// "2 days, 3 hours": the largest unit and the one after it, when that is not zero. Years are 365 days and months
+// 30. Less than a minute, or a negative span, is "0 minutes"
+fn span(seconds: Int) -> String {
+  let sizes = [31536000, 2592000, 604800, 86400, 3600, 60]
+  let names = ["year", "month", "week", "day", "hour", "minute"]
+  var at = 0
+  while at < 6 && seconds < sizes[at] { at = at + 1 }
+  if at == 6 { return String.from("0 minutes") }
+  var count = seconds / sizes[at]
+  var out = counted(count, names[at])
+  if at < 5 {
+    let next = seconds % sizes[at] / sizes[at + 1]
+    if next > 0 { out.push_str(", {counted(next, names[at + 1])}") }
   }
   return move out
 }
@@ -989,7 +1110,7 @@ fn formatted(value: view String, format: view String) -> String {
 // join, first, last, urlencode, yesno, pluralize, add and safe (which `emit` reads)
 fn filtered(env: view Scope, value: view json.Value, name: view String, given: Bool, argument: json.Value) -> Result<json.Value, String> {
   if given {
-    let taking = String.from("default truncate join yesno pluralize add date default_if_none floatformat truncatewords cut divisibleby json_script slice").split(" ")
+    let taking = String.from("default truncate join yesno pluralize add date default_if_none floatformat truncatewords cut divisibleby json_script slice timesince timeuntil").split(" ")
     var own = false
     for i in 0..env.extras.len() { if env.extras.at(i).name.eq(name) && env.extras.at(i).filter.is_some() { own = true } }
     if !own && !taking.contains(name) && String.from("safe escape force_escape upper lower capitalize title trim urlencode length first last slugify capfirst filesizeformat wordcount striptags linebreaksbr linebreaks").split(" ").contains(name) {
@@ -1103,6 +1224,20 @@ fn filtered(env: view Scope, value: view json.Value, name: view String, given: B
   if name.eq("date") {
     let format = if given { shown(argument) } else { String.from("Y-m-d") }
     return Ok(string_value(formatted(text, format)))
+  }
+  if name.eq("timesince") || name.eq("timeuntil") {
+    let moment = match seconds_of(text) {
+      Some(found) => { found }
+      None => { return Ok(string_value("")) }
+    }
+    var other = time.unix_secs()
+    if given {
+      match seconds_of(shown(argument)) {
+        Some(found) => { other = found }
+        None => { return Err("`{name}` takes a day or a moment to measure from") }
+      }
+    }
+    return Ok(string_value(span(if name.eq("timesince") { other - moment } else { moment - other })))
   }
   if name.eq("capfirst") {
     if text.is_empty() { return Ok(string_value("")) }
@@ -1355,7 +1490,7 @@ fn write(env: view Scope, x: view expressions.Expr, out: mut String) -> Result<B
     return Ok(true)
   }
   let value = eval(env, x)?
-  var raw = false
+  var raw = env.plain && !escapes(x)
   if x.kind.eq("filter") {
     if x.text.eq("safe") { raw = !escapes(x.args.at(0)) }
     if (x.text.eq("linebreaks") || x.text.eq("linebreaksbr") || x.text.eq("json_script")) && !own_filter(env, x.text) { raw = true }
@@ -1413,17 +1548,24 @@ fn shown(v: view json.Value) -> String {
 
 // ───────────────────────── rendering ─────────────────────────
 
-struct Blocks { names: List<String>, bodies: List<List<Node>> }
+struct Blocks { names: List<String>, bodies: List<List<List<Node>>> }
 
-// the blocks a child template defines, at any depth; the first definition of a name (the most derived) wins
-fn collect(nodes: view List<Node>, blocks: mut Blocks) {
+// the blocks a child template defines, at any depth; called from the most derived template to the base, so the
+// first definition of a name is the one drawn and the others are what `block.super` gives
+fn collect(nodes: view List<Node>, blocks: mut Blocks, seen: mut List<String>) {
   for i in 0..nodes.len() {
-    if nodes.at(i).kind == 4 && !blocks.names.contains(nodes.at(i).text) {
-      blocks.names.push(nodes.at(i).text.clone())
-      blocks.bodies.push(copy(nodes.at(i).body))
+    if nodes.at(i).kind == 4 && !seen.contains(nodes.at(i).text) {
+      seen.push(nodes.at(i).text.clone())
+      var at = blocks.names.index_of(nodes.at(i).text)
+      if at < 0 {
+        at = blocks.names.len()
+        blocks.names.push(nodes.at(i).text.clone())
+        blocks.bodies.push(List<List<Node>>.new())
+      }
+      blocks.bodies[at].push(copy(nodes.at(i).body))
     }
-    collect(nodes.at(i).body, blocks)
-    collect(nodes.at(i).orelse, blocks)
+    collect(nodes.at(i).body, blocks, seen)
+    collect(nodes.at(i).orelse, blocks, seen)
   }
 }
 
@@ -1435,12 +1577,37 @@ fn copy(nodes: view List<Node>) -> List<Node> {
   return move out
 }
 
+fn copy_bodies(bodies: view List<List<Node>>) -> List<List<Node>> {
+  var out = List<List<Node>>.new()
+  for i in 0..bodies.len() { out.push(copy(bodies.at(i))) }
+  return move out
+}
+
+fn copy_links(links: view List<Link>) -> List<Link> {
+  var out = List<Link>.new()
+  for i in 0..links.len() { out.push(Link { endpoint: links.at(i).endpoint.clone(), rule: links.at(i).rule.clone() }) }
+  return move out
+}
+
 fn emit(templates: view Templates, env: mut Scope, nodes: view List<Node>, blocks: view Blocks, depth: Int, out: mut String) -> Result<Bool, String> {
   if depth > 40 { return Err("templates include each other without end") }
   for i in 0..nodes.len() {
     let kind = nodes.at(i).kind
     if kind == 0 { out.push_str(nodes.at(i).text) } else if kind == 1 {
-      let tree = expressions.parse(nodes.at(i).text, true, false)?
+      let source = nodes.at(i).text.clone()
+      if env.in_block && (source.eq("block.super") || source.eq("block.super|safe")) {
+        if !env.above.is_empty() {
+          var rest = List<List<Node>>.new()
+          for k in 1..env.above.len() { rest.push(copy(env.above.at(k))) }
+          let body = copy(env.above.at(0))
+          let kept = copy_bodies(env.above)
+          env.above = move rest
+          emit(templates, env, body, blocks, depth + 1, out)?
+          env.above = move kept
+        }
+        continue
+      }
+      let tree = expressions.parse(source, true, false)?
       write(env, tree, out)?
     } else if kind == 2 {
       let value = evaluate(env, nodes.at(i).text)?
@@ -1494,7 +1661,19 @@ fn emit(templates: view Templates, env: mut Scope, nodes: view List<Node>, block
       if items.is_empty() { emit(templates, env, nodes.at(i).orelse, blocks, depth, out)? }
     } else if kind == 4 {
       let own = blocks.names.index_of(nodes.at(i).text)
-      if own >= 0 { emit(templates, env, blocks.bodies.at(own), blocks, depth + 1, out)? } else { emit(templates, env, nodes.at(i).body, blocks, depth, out)? }
+      // every definition of the name, then the one written here
+      var chain = List<List<Node>>.new()
+      if own >= 0 {
+        for k in 1..blocks.bodies.at(own).len() { chain.push(copy(blocks.bodies.at(own).at(k))) }
+        chain.push(copy(nodes.at(i).body))
+      }
+      let kept = copy_bodies(env.above)
+      let was = env.in_block
+      env.above = move chain
+      env.in_block = true
+      if own >= 0 { emit(templates, env, blocks.bodies.at(own).at(0), blocks, depth + 1, out)? } else { emit(templates, env, nodes.at(i).body, blocks, depth, out)? }
+      env.above = move kept
+      env.in_block = was
     } else if kind == 8 {
       let value = evaluate(env, nodes.at(i).text)?
       env.locals.push(json.member(nodes.at(i).name, move value))
@@ -1530,7 +1709,29 @@ fn emit(templates: view Templates, env: mut Scope, nodes: view List<Node>, block
       let found = templates.find(nodes.at(i).text)
       if found < 0 { return Err("no template '{nodes.at(i).text}'") }
       let included = parse_source(templates.sources.at(found))?
-      emit(templates, env, included, blocks, depth + 1, out)?
+      var given = List<json.Member>.new()
+      for k in 0..nodes.at(i).orelse.len() {
+        let pair = nodes.at(i).orelse.at(k)
+        given.push(json.member(pair.name, evaluate(env, pair.text)?))
+      }
+      let before = env.locals.len()
+      if nodes.at(i).name.eq("only") {
+        // nothing but what is given, in scopes of its own
+        var alone = Scope {
+          data: json.record().value(), locals: move given, links: copy_links(env.links), extras: env.extras.clone(),
+          above: List<List<Node>>.new(), in_block: false, plain: env.plain,
+        }
+        emit(templates, alone, included, blocks, depth + 1, out)?
+      } else {
+        for k in 0..given.len() { env.locals.push(json.member(given.at(k).key, given.at(k).value.clone())) }
+        emit(templates, env, included, blocks, depth + 1, out)?
+        while env.locals.len() > before { let _ = env.locals.pop() }
+      }
+    } else if kind == 9 {
+      let was = env.plain
+      env.plain = nodes.at(i).text.eq("off")
+      emit(templates, env, nodes.at(i).body, blocks, depth, out)?
+      env.plain = was
     }
   }
   return Ok(true)
@@ -1582,16 +1783,23 @@ fn built_in_tag(env: view Scope, name: view String, arguments: view String) -> R
     if token.is_empty() { return Err("`csrf_token` needs the token in the data, as `csrf_token`") }
     return Ok("<input type=\"hidden\" name=\"csrf_token\" value=\"{escape(token)}\">")
   }
+  if name.eq("now") {
+    let format = shown(evaluate(env, arguments)?)
+    if format.is_empty() { return Err("`now` takes a format: now 'd/m/Y'") }
+    return Ok(escape(written_moment(time.utc_from_unix(time.unix_secs()), format)))
+  }
   return Err("unknown tag `{name}`")
 }
 
 /// The page of template `name` with `data` (an object); `links` answer its `url_for`.
 pub fn render(templates: view Templates, name: view String, data: json.Value, links: view List<Link>) -> Result<String, String> {
-  var blocks = Blocks { names: List<String>.new(), bodies: List<List<Node>>.new() }
+  var blocks = Blocks { names: List<String>.new(), bodies: List<List<List<Node>>>.new() }
   var current = String.from(name)
-  var copies = List<Link>.new()
-  for i in 0..links.len() { copies.push(Link { endpoint: links.at(i).endpoint.clone(), rule: links.at(i).rule.clone() }) }
-  var env = Scope { data: move data, locals: List<json.Member>.new(), links: move copies, extras: templates.extras.clone() }
+  let copies = copy_links(links)
+  var env = Scope {
+    data: move data, locals: List<json.Member>.new(), links: move copies, extras: templates.extras.clone(),
+    above: List<List<Node>>.new(), in_block: false, plain: false,
+  }
   for depth in 0..20 {
     let found = templates.find(current)
     if found < 0 { return Err("no template '{current}'") }
@@ -1603,7 +1811,8 @@ pub fn render(templates: view Templates, name: view String, data: json.Value, li
       emit(templates, env, nodes, blocks, 0, out)?
       return Ok(move out)
     }
-    collect(nodes, blocks)
+    var seen = List<String>.new()
+    collect(nodes, blocks, seen)
     current = parent.clone()
   }
   return Err("templates extend each other without end")

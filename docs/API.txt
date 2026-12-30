@@ -46,8 +46,10 @@ auth: Auth.fn put(view self, request: view server.Request, answer: mut server.Re
 auth: Auth.fn sign_in(view self, request: view server.Request, answer: mut server.Response, user: view User) -> Bool
 auth: Auth.fn sign_in_keeping(view self, request: view server.Request, answer: mut server.Response, user: view User, mark: view String) -> Bool
 auth: Auth.fn sign_out(view self, request: view server.Request, answer: mut server.Response)
+auth: Auth.fn sign_value(view self, purpose: view String, value: view String) -> String
 auth: Auth.fn signature(view self, text: view String) -> String
 auth: Auth.fn take(view self, request: view server.Request, key: view String) -> String
+auth: Auth.fn unsign_value(view self, purpose: view String, token: view String, max_age: Int) -> Option<String>
 auth: Auth.fn user(view self, request: view server.Request) -> Option<User>
 auth: fn allows(permissions: view List<String>, wanted: view String) -> Bool
 auth: fn clear_expired(database: view db.Database) -> Int
@@ -106,6 +108,7 @@ db: Database.fn all(view self, model: view String) -> List<Row>
 db: Database.fn applied(view self) -> List<String>
 db: Database.fn atomic(view self, work: view fn(view Database) -> Result<Bool, String>) -> Result<Bool, String>
 db: Database.fn bulk_create(view self, model: view String, rows: view List<List<(String, String)>>) -> Result<List<Int>, String>
+db: Database.fn bulk_update(view self, model: view String, changes: view List<(Int, List<(String, String)>)>) -> Result<Int, String>
 db: Database.fn compact(view self) -> Result<Bool, String>
 db: Database.fn compact_after(view self, lines: Int)
 db: Database.fn count(view self, model: view String) -> Int
@@ -164,6 +167,9 @@ db: Op.RemoveUnique(String, String)
 db: Op.RenameField(String, String, String)
 db: Op.RenameModel(String, String)
 db: Op.Transform(String, shared fn(view Row) -> List < (String, String) >)
+db: Q.fn both(view self, other: view Q) -> Q
+db: Q.fn either(view self, other: view Q) -> Q
+db: Q.fn negate(view self) -> Q
 db: Query.fn all(view self) -> Result<List<Row>, String>
 db: Query.fn annotate_count(view self, name: view String, relation: view String) -> Query
 db: Query.fn annotate_max(view self, name: view String, relation: view String, field_name: view String) -> Query
@@ -197,6 +203,7 @@ db: Query.fn offset(view self, skip: Int) -> Query
 db: Query.fn order_by(view self, fields: view String) -> Query
 db: Query.fn page_after(view self, cursor: view String, size: Int) -> Result<CursorPage, String>
 db: Query.fn prefetch_related(view self, relation: view String) -> Query
+db: Query.fn reverse(view self) -> Query
 db: Query.fn select_related(view self, reference: view String) -> Query
 db: Query.fn sum(view self, field_name: view String) -> Result<Int, String>
 db: Query.fn sum_decimal(view self, field_name: view String) -> Result<String, String>
@@ -204,6 +211,7 @@ db: Query.fn sum_float(view self, field_name: view String) -> Result<Float, Stri
 db: Query.fn update(view self, pairs: view List<(String, String)>) -> Result<Int, String>
 db: Query.fn values(view self, field_name: view String) -> Result<List<String>, String>
 db: Query.fn values_list(view self, fields: view String) -> Result<List<List<String>>, String>
+db: Query.fn where_q(view self, condition: view Q) -> Query
 db: Row.fn flag(view self, name: view String) -> Bool
 db: Row.fn float(view self, name: view String) -> Float
 db: Row.fn int(view self, name: view String) -> Int
@@ -232,6 +240,7 @@ db: fn open(path: view String) -> Result<Database, String>
 db: fn open_shared(path: view String) -> Result<Database, String>
 db: fn open_sql(file: view String) -> Result<Database, String>
 db: fn password(name: view String) -> Field
+db: fn q(path: view String, value: view String) -> Q
 db: fn reference(name: view String, target: view String) -> Field
 db: fn test_database() -> Database
 db: fn text(name: view String) -> Field
@@ -242,6 +251,7 @@ db: struct Event
 db: struct Field
 db: struct Group
 db: struct Migration
+db: struct Q
 db: struct Query
 db: struct Row
 db: struct Saved
@@ -432,11 +442,14 @@ rest: struct Api
 rest: struct Call
 rest: struct Viewset
 security: fn apply(policy: view Policy, answer: mut server.Response)
+security: fn cache_control(answer: mut server.Response, value: view String)
 security: fn conditional(req: view server.Request, answer: mut server.Response)
 security: fn defaults() -> Policy
 security: fn host_allowed(allowed: view List<String>, req: view server.Request) -> Bool
+security: fn never_cache(answer: mut server.Response)
 security: fn plain_http(req: view server.Request, proxy_header: view String) -> Bool
 security: fn to_https(req: view server.Request, host: view String) -> server.Response
+security: fn vary(answer: mut server.Response, headers: view String)
 security: struct Policy
 sitemaps: Sitemap.fn add(mut self, path: view String)
 sitemaps: Sitemap.fn add_full(mut self, path: view String, lastmod: view String, changefreq: view String, priority: view String)
@@ -658,6 +671,7 @@ views: fn list<R>(rows: view models.QuerySet<R>, project: view fn(view R) -> jso
 yurt: App.fn allow_hosts(mut self, hosts: view List<String>)
 yurt: App.fn channel(mut self, path: view String, consumer: channels.Consumer)
 yurt: App.fn conditional_get(mut self)
+yurt: App.fn error_page(mut self, status: Int, page: shared fn(view S, view server.Request) -> Response)
 yurt: App.fn install(mut self, database: db.Database, roles: accounts.Roles, admin: autoadmin.Site)
 yurt: App.fn limit_connections(mut self, most: Int)
 yurt: App.fn limit_logins(mut self, most: Int, window_ms: Int)
@@ -667,6 +681,7 @@ yurt: App.fn password_reset(mut self, mailer: mail.Mailer, from: view String, ba
 yurt: App.fn redirect_https(mut self, host: view String, proxy_header: view String)
 yurt: App.fn require_login(mut self, prefix: view String)
 yurt: App.fn require_permission(mut self, prefix: view String, permission: view String)
+yurt: App.fn require_test(mut self, prefix: view String, test: shared fn(view auth.User) -> Bool)
 yurt: App.fn secure(mut self, policy: security.Policy)
 yurt: App.fn static_files(mut self, assets: staticfiles.Static)
 yurt: App.fn strict_passwords(mut self)
@@ -675,12 +690,16 @@ yurt: App.fn use_flatpages(mut self)
 yurt: App.fn use_redirects(mut self)
 yurt: Router.fn after_request(mut self, middleware: shared fn(view S, view server.Request, mut Response))
 yurt: Router.fn before_request(mut self, middleware: shared fn(view S, view server.Request, view Option<auth.User>) -> Option<Response>)
+yurt: Router.fn fixed_view(mut self, path: view String, name: view String, fixed: Fixed) -> Result<Int, String>
 yurt: Router.fn on(mut self, method: view String, path: view String, name: view String, handler: shared fn(view S, view Services, view Context, view server.Request) -> Response) -> Result<Int, String>
+yurt: Router.fn redirect_view(mut self, path: view String, name: view String, target: view String) -> Result<Int, String>
 yurt: Router.fn route(mut self, path: view String, name: view String, methods: List<Endpoint<S>>) -> Result<Int, String>
+yurt: Router.fn template_view(mut self, path: view String, name: view String, template_name: view String) -> Result<Int, String>
 yurt: View.fn get(view self, services: view Services, context: view Context, request: view server.Request) -> Response
 yurt: View.fn post(view self, services: view Services, context: view Context, request: view server.Request) -> Response
 yurt: fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes: Router<S>) -> App<S>
 yurt: fn as_view<S: View>() -> List<Endpoint<S>>
+yurt: fn attachment(filename: view String, content_type: Text, body: view String) -> Response
 yurt: fn endpoint<S>(method: view String, handler: shared fn(view S, view Services, view Context, view server.Request) -> Response) -> Endpoint<S>
 yurt: fn redirect(location: view String) -> Response
 yurt: fn redirect_to(services: view Services, name: view String, args: view List < (String, String) >) -> Response

@@ -1,0 +1,87 @@
+// mode: run
+// `block.super`, `include .. with .. only`, `autoescape`, `now`, date letters and the time between two moments.
+import std.json
+import templates
+
+fn page(pages: view templates.Templates, name: view String) -> String {
+  var data = json.record()
+  data.put_str("who", "<ada>")
+  data.put_str("hidden", "secret")
+  data.put_str("at", "2026-03-01 15:05:09")
+  data.put_str("later", "2026-03-03 18:05:09")
+  data.put("rows", json.parse("[\"a\",\"b\"]").unwrap())
+  match templates.render(pages, name, data.value()) {
+    Ok(text) => { return text }
+    Err(problem) => { return "error: {problem}" }
+  }
+}
+
+fn one(source: view String) -> String {
+  var pages = templates.registry()
+  pages.add("t", source)
+  pages.add("row", "[{{{{ item }}}}|{{{{ who }}}}|{{{{ hidden }}}}]")
+  return page(pages, "t")
+}
+
+test "block.super gives what the block replaces, level by level" {
+  var pages = templates.registry()
+  pages.add("base", "<{{% block a %}}base {{{{ who }}}}{{% endblock %}}>{{% block b %}}B{{% endblock %}}")
+  pages.add("middle", "{{% extends 'base' %}}{{% block a %}}middle+{{{{ block.super }}}}{{% endblock %}}")
+  pages.add("child", "{{% extends 'middle' %}}{{% block a %}}child+{{{{ block.super }}}}+{{{{ block.super }}}}{{% endblock %}}{{% block b %}}{{{{ block.super }}}}!{{% endblock %}}")
+  assert(page(pages, "child").eq("<child+middle+base &lt;ada&gt;+middle+base &lt;ada&gt;>B!"))
+  assert(page(pages, "middle").eq("<middle+base &lt;ada&gt;>B"))
+  assert(page(pages, "base").eq("<base &lt;ada&gt;>B"))
+}
+
+test "block.super in the base is empty and outside a block is an error" {
+  assert(one("{{% block a %}}x{{{{ block.super }}}}y{{% endblock %}}").eq("xy"))
+  assert(one("{{{{ block.super }}}}").starts_with("error: "))
+}
+
+test "a block the child adds inside its own keeps its super chain" {
+  var pages = templates.registry()
+  pages.add("base", "{{% block a %}}A{{% block inner %}}i{{% endblock %}}{{% endblock %}}")
+  pages.add("child", "{{% extends 'base' %}}{{% block inner %}}I{{{{ block.super }}}}{{% endblock %}}{{% block a %}}({{{{ block.super }}}}){{% endblock %}}")
+  assert(page(pages, "child").eq("(AIi)"))
+}
+
+test "include takes values, and only those with `only`" {
+  assert(one("{{% include 'row' %}}").eq("[|&lt;ada&gt;|secret]"))
+  assert(one("{{% include 'row' with item=who %}}").eq("[&lt;ada&gt;|&lt;ada&gt;|secret]"))
+  assert(one("{{% include 'row' with item='x', who='y' %}}{{{{ who }}}}").eq("[x|y|secret]&lt;ada&gt;"))
+  assert(one("{{% include 'row' with item=who only %}}").eq("[&lt;ada&gt;||]"))
+  assert(one("{{% include 'row' only %}}").eq("[||]"))
+  assert(one("{{% for r in rows %}}{{% include 'row' with item=r only %}}{{% endfor %}}").eq("[a||][b||]"))
+  assert(one("{{% include 'row' with %}}").starts_with("error: "))
+  assert(one("{{% include 'row' 'other' %}}").starts_with("error: "))
+}
+
+test "autoescape off writes values as they are, but escape still escapes" {
+  assert(one("{{% autoescape off %}}{{{{ who }}}} {{{{ who|escape }}}}{{% endautoescape %}} {{{{ who }}}}").eq("<ada> &lt;ada&gt; &lt;ada&gt;"))
+  assert(one("{{% autoescape off %}}{{% autoescape on %}}{{{{ who }}}}{{% endautoescape %}}{{{{ who }}}}{{% endautoescape %}}").eq("&lt;ada&gt;<ada>"))
+  assert(one("{{% autoescape maybe %}}{{% endautoescape %}}").starts_with("error: "))
+}
+
+test "a date is written with the letters asked for" {
+  assert(one("{{{{ at|date:'D j M Y, H:i:s' }}}}").eq("Sun 1 Mar 2026, 15:05:09"))
+  assert(one("{{{{ at|date:'l d F y g:i A' }}}}").eq("Sunday 01 March 26 3:05 PM"))
+  assert(one("{{{{ '1969-07-20'|date:'l' }}}}").eq("Sunday"))
+  assert(one("{{{{ '2000-02-29'|date:'D' }}}}").eq("Tue"))
+  assert(one("{{{{ at|date:'d \\\\d\\\\e m' }}}}").eq("01 de 03"))
+  assert(one("{{{{ who|date:'Y' }}}}").eq("&lt;ada&gt;"))
+}
+
+test "the time between two moments, in words" {
+  assert(one("{{{{ at|timesince:later }}}}").eq("2 days, 3 hours"))
+  assert(one("{{{{ later|timeuntil:at }}}}").eq("2 days, 3 hours"))
+  assert(one("{{{{ later|timesince:at }}}}").eq("0 minutes"))
+  assert(one("{{{{ '2000-01-01'|timesince:'2001-02-02' }}}}").eq("1 year, 1 month"))
+  assert(one("{{{{ who|timesince }}}}").eq(""))
+  assert(one("{{{{ '2999-01-01'|timesince }}}}").eq("0 minutes"))
+}
+
+test "now writes the current moment" {
+  assert(one("{{% now 'Y' %}}").len() == 4)
+  assert(one("{{% now 'Y' %}}") >= "2026")
+  assert(one("{{% now %}}").starts_with("error: "))
+}

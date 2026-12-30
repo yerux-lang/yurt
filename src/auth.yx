@@ -120,6 +120,9 @@ fn stored_set(store: view Stored, id: view String, name: view String, value: vie
   return store.database.update("session", row.id, pairs).is_ok()
 }
 
+// the length of the purpose keeps two different pairs from giving one text
+fn signed_text(purpose: view String, value: view String, at: Int) -> String { return "signed|{purpose.len()}:{purpose}|{at}|{value}" }
+
 fn token(auth: view Auth, id: view String) -> String { return hash.hmac_sha256(auth.csrf_key, id) }
 
 /// Whether the permissions include `wanted`: by name, by "*" or by "<model>.*" for "<model>.<anything>".
@@ -188,6 +191,36 @@ impl Auth {
   /// A signature of `text` with this application's key, for links that must not be forged. Put what the text
   /// is for in it, so that a signature cannot be used for something else.
   fn signature(view self, text: view String) -> String { return hash.hmac_sha256(self.csrf_key, "signature|{text}") }
+
+  /// `value` with the moment it was signed and a signature, as `TimestampSigner`: for links that expire and
+  /// values that go to the visitor and come back. `purpose` keeps a token of one use from serving another. The
+  /// value can be read by whoever holds the token; percent-encode it in a URL.
+  fn sign_value(view self, purpose: view String, value: view String) -> String {
+    let at = time.unix_secs()
+    return "{value}:{at}:{self.signature(signed_text(purpose, value, at))}"
+  }
+
+  /// The value of a token of `sign_value` for this `purpose`, not older than `max_age` seconds; None when it
+  /// was changed, was signed for something else or is too old.
+  fn unsign_value(view self, purpose: view String, token: view String, max_age: Int) -> Option<String> {
+    var last = -1
+    var before = -1
+    for i in 0..token.len() {
+      if token.byte(i) == 58 {
+        before = last
+        last = i
+      }
+    }
+    if before < 0 { return None }
+    let value = String.from(token.slice(0, before))
+    var at = 0
+    if !String.from(token.slice(before + 1, last)).parse_int(at) { return None }
+    let given = String.from(token.slice(last + 1, token.len()))
+    if !crypto.constant_time_eq(self.signature(signed_text(purpose, value, at)), given) { return None }
+    let age = time.unix_secs() - at
+    if age > max_age || age < -60 { return None }
+    return Some(move value)
+  }
 
   fn user(view self, request: view server.Request) -> Option<User> {
     let id = self.session_id(request)?

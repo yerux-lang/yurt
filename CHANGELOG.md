@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Templates: `{{ block.super }}`, `{% include 'x' with a=b only %}`, `{% autoescape off %}`, `{% now 'Y' %}` and the
+  filters `timesince` and `timeuntil`. `date` also writes `y M F D l G h g A a`, and `\` escapes a letter: in a
+  format of 1.7.0 those letters were written as they are, so escape them if that is what is meant.
+- `yurt.attachment` (downloads), `App.error_page` (handler404 and handler500), `App.require_test`,
+  `Router.redirect_view` and `template_view`.
+- `security.cache_control`, `never_cache` and `vary`; `Auth.sign_value` and `unsign_value`, signatures that expire.
+- `db`: conditions combined with `q(..).either(..)`, `both` and `negate`, used by `Query.where_q`; `Query.reverse`,
+  `Database.bulk_update` and the lookup `regex`.
+
 ## 1.7.0
 
 - Fixed: whatever a template did not understand drew nothing or something else without any error, such as

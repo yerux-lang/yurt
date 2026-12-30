@@ -1,5 +1,6 @@
 // Models, versioned migrations and storage. A migration declares the fields of a model; forms, the admin
 // and validation are generated from that declaration.
+import std.regex
 import std.crypto
 import std.fs
 import std.json
@@ -3027,6 +3028,21 @@ impl Database {
     return move out
   }
 
+  /// Give each row of `changes` (its id and the fields to set) its new values, in one commit: all or none.
+  /// Returns how many rows changed.
+  fn bulk_update(view self, model: view String, changes: view List<(Int, List<(String, String)>)>) -> Result<Int, String> {
+    let _ = self.atomic(|tx| {
+      for i in 0..changes.len() {
+        match tx.update(model, changes.at(i).0, changes.at(i).1) {
+          Ok(_) => {}
+          Err(errors) => { return Err("{model} {changes.at(i).0}: {validation.display(errors)}") }
+        }
+      }
+      return Ok(true)
+    })?
+    return Ok(changes.len())
+  }
+
   /// A query on `model`: chain `filter`, `exclude`, `order_by`, `limit`, `offset` and `select_related`, then
   /// ask for `all`, `first`, `get`, `count`, `values` or `sum`.
   fn query(view self, model: view String) -> Query {
@@ -3042,6 +3058,68 @@ impl Database {
 struct Clause { path: String, value: String, negated: Bool, group: Int }
 
 derive Clone for Clause
+
+/// A condition that can be combined with others, as Django's `Q`: `db.q("price__lt", "5").either(db.q("sale", "true"))`.
+/// Kept as the rows of an AND of ORs, so `Query.where_q` needs no other machinery.
+pub struct Q { terms: List<List<Clause>>, too_big: Bool }
+
+/// One lookup, as `Query.filter` takes it.
+pub fn q(path: view String, value: view String) -> Q {
+  var term = List<Clause>.new()
+  term.push(Clause { path: path.clone(), value: value.clone(), negated: false, group: 0 })
+  var terms = List<List<Clause>>.new()
+  terms.push(move term)
+  return Q { terms: move terms, too_big: false }
+}
+
+// the most alternatives a condition may turn into
+const MOST_TERMS = 256
+
+impl Q {
+  /// Both conditions (`a & b`).
+  fn both(view self, other: view Q) -> Q {
+    var terms = List<List<Clause>>.new()
+    for i in 0..self.terms.len() { terms.push(self.terms.at(i).clone()) }
+    for i in 0..other.terms.len() { terms.push(other.terms.at(i).clone()) }
+    let big = self.too_big || other.too_big || terms.len() > MOST_TERMS
+    if big { terms.clear() }
+    return Q { terms: move terms, too_big: big }
+  }
+
+  /// Either condition (`a | b`).
+  fn either(view self, other: view Q) -> Q {
+    if self.too_big || other.too_big || self.terms.len() * other.terms.len() > MOST_TERMS {
+      return Q { terms: List<List<Clause>>.new(), too_big: true }
+    }
+    var terms = List<List<Clause>>.new()
+    for i in 0..self.terms.len() {
+      for j in 0..other.terms.len() {
+        var term = self.terms.at(i).clone()
+        for k in 0..other.terms.at(j).len() { term.push(other.terms.at(j).at(k).clone()) }
+        terms.push(move term)
+      }
+    }
+    return Q { terms: move terms, too_big: false }
+  }
+
+  /// The opposite (`~a`).
+  fn negate(view self) -> Q {
+    // not (A and B) is (not A) or (not B), and the not of an OR is an AND of nots
+    var out = Q { terms: List<List<Clause>>.new(), too_big: self.too_big }
+    for i in 0..self.terms.len() {
+      var each = Q { terms: List<List<Clause>>.new(), too_big: false }
+      for k in 0..self.terms.at(i).len() {
+        var one = List<Clause>.new()
+        var clause = self.terms.at(i).at(k).clone()
+        clause.negated = !clause.negated
+        one.push(move clause)
+        each.terms.push(move one)
+      }
+      if i == 0 { out = move each } else { out = out.either(each) }
+    }
+    return move out
+  }
+}
 
 pub struct Query {
   database: Database,
@@ -3068,7 +3146,7 @@ derive Clone for Note
 pub struct CursorPage { rows: List<Row>, next: String }
 
 fn operator(word: view String) -> Bool {
-  let known = ["exact", "ne", "iexact", "contains", "icontains", "startswith", "endswith", "gt", "gte", "lt", "lte", "in", "isnull", "istartswith", "iendswith", "range", "year", "month", "day"]
+  let known = ["exact", "ne", "iexact", "contains", "icontains", "startswith", "endswith", "gt", "gte", "lt", "lte", "in", "isnull", "istartswith", "iendswith", "range", "year", "month", "day", "regex"]
   for i in 0..known.len() {
     if word.eq(String.from(known[i])) { return true }
   }
@@ -3093,6 +3171,7 @@ impl Query {
   /// Keep the rows matching `field__lookup`; the field may follow relations, as in `category__name__icontains`.
   /// Lookups: exact (the default), ne, iexact, contains, icontains, startswith, endswith, istartswith,
   /// iendswith, gt, gte, lt, lte, range ("from,to", both included), year, month and day (of a date or a moment),
+  /// regex (a pattern of `std.regex`, found anywhere unless anchored),
   /// in (values separated by commas) and isnull ("true" or "false"). Through a to-many relation, one related
   /// row that matches is enough.
   fn filter(view self, path: view String, value: view String) -> Query { return self.clause(path, value, false, 0) }
@@ -3110,6 +3189,42 @@ impl Query {
     for i in 0..choices.len() {
       next.clauses.push(Clause { path: choices.at(i).0.clone(), value: choices.at(i).1.clone(), negated: false, group: group })
     }
+    return move next
+  }
+
+  /// Keep the rows a combined condition holds for (see `Q`). A condition that would turn into more than 256
+  /// alternatives makes the query an error.
+  fn where_q(view self, condition: view Q) -> Query {
+    var next = self.copy()
+    if condition.too_big {
+      next.clauses.push(Clause { path: String.from("the condition is too large"), value: String.new(), negated: false, group: 0 })
+      return move next
+    }
+    var group = 1
+    for i in 0..next.clauses.len() {
+      if next.clauses.at(i).group >= group { group = next.clauses.at(i).group + 1 }
+    }
+    for i in 0..condition.terms.len() {
+      let term = condition.terms.at(i)
+      for k in 0..term.len() {
+        var clause = term.at(k).clone()
+        clause.group = if term.len() == 1 { 0 } else { group }
+        next.clauses.push(move clause)
+      }
+      if term.len() > 1 { group = group + 1 }
+    }
+    return move next
+  }
+
+  /// The rows in the opposite order: each `order_by` field turned around, then the id descending.
+  fn reverse(view self) -> Query {
+    var next = self.copy()
+    next.order.clear()
+    for i in 0..self.order.len() {
+      let part = self.order.at(i).clone()
+      if part.starts_with("-") { next.order.push(part.slice(1, part.len())) } else { next.order.push("-{part}") }
+    }
+    next.order.push(String.from("-id"))
     return move next
   }
 
@@ -3782,6 +3897,7 @@ fn satisfies(found: view String, lookup: view String, wanted: view String, numer
   if lookup.eq("endswith") { return found.ends_with(wanted) }
   if lookup.eq("istartswith") { return found.to_lower().starts_with(wanted.to_lower()) }
   if lookup.eq("iendswith") { return found.to_lower().ends_with(wanted.to_lower()) }
+  if lookup.eq("regex") { return regex.is_match(wanted, found) }
   if lookup.eq("year") { return part_of_day(found, 0, 4, wanted) }
   if lookup.eq("month") { return part_of_day(found, 5, 7, wanted) }
   if lookup.eq("day") { return part_of_day(found, 8, 10, wanted) }
@@ -4191,6 +4307,12 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
     if path.len() > 1 && operator(path.at(path.len() - 1)) { lookup = path.remove(path.len() - 1) }
     if !(path.len() == 1 && note_at(query.notes, path.at(0)) >= 0) { let _ = check_path(state, at, path, 0)? }
     if clause.group > groups { groups = clause.group }
+    if lookup.eq("regex") {
+      match regex.check(clause.value) {
+        Ok(_) => {}
+        Err(problem) => { return Err("{query.model}: '{clause.value}' is not a pattern: {problem}") }
+      }
+    }
     var value = clause.value.clone()
     var numeric = 0
     var target: Option<Field> = None
@@ -4216,7 +4338,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
           let parts = clause.value.split(",")
           for k in 0..parts.len() { items.push(comparable(spec, String.from(parts.at(k)))) }
           value = items.join(",")
-        } else if operator(lookup) && !lookup.eq("isnull") && !lookup.contains("contains") && !lookup.ends_with("with") {
+        } else if operator(lookup) && !lookup.eq("isnull") && !lookup.contains("contains") && !lookup.ends_with("with") && !lookup.eq("regex") {
           value = comparable(spec, clause.value)
         }
       }

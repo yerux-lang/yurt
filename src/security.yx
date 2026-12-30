@@ -108,6 +108,29 @@ pub fn to_https(req: view server.Request, host: view String) -> server.Response 
   return move answer
 }
 
+/// As `cache_control`: set the `Cache-Control` of one answer, as in "public, max-age=3600".
+pub fn cache_control(answer: mut server.Response, value: view String) { replace_header(answer, "Cache-Control", value) }
+
+/// As `never_cache`: nobody keeps this answer.
+pub fn never_cache(answer: mut server.Response) {
+  replace_header(answer, "Cache-Control", "max-age=0, no-cache, no-store, must-revalidate, private")
+  replace_header(answer, "Expires", "Thu, 01 Jan 1970 00:00:00 GMT")
+}
+
+/// As `vary_on_headers`: the answer depends on these request headers ("Cookie", "Accept-Language").
+pub fn vary(answer: mut server.Response, headers: view String) { server.add_header(answer, "Vary", headers) }
+
+// one header of that name, whatever it held before
+fn replace_header(answer: mut server.Response, name: view String, value: view String) {
+  let wanted = name.to_lower()
+  var kept = List<(String, String)>.new()
+  for i in 0..answer.headers.len() {
+    if !answer.headers.at(i).0.to_lower().eq(wanted) { kept.push(answer.headers.at(i).clone()) }
+  }
+  answer.headers = move kept
+  server.add_header(answer, name, value)
+}
+
 // whether the If-None-Match list holds `tag`, comparing weakly as RFC 9110 asks for GET
 fn listed(header: view String, tag: view String) -> Bool {
   let parts = header.split(",")

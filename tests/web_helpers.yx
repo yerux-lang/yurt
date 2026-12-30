@@ -1,0 +1,171 @@
+// mode: run
+// Error pages, access tests, redirect and template views, downloads, cache headers, signed values and queries with
+// combined conditions.
+import std.json
+import std.http.server
+import auth
+import db
+import security
+import templates
+import testing
+import yurt
+
+struct State {}
+
+fn key() -> String { return String.from("0123456789abcdef0123456789abcdef") }
+
+fn signer() -> auth.Auth { return auth.configure(key(), server.session_config()).unwrap() }
+
+test "a signed value comes back only for its purpose, unchanged and in time" {
+  let keys = signer()
+  let token = keys.sign_value("invite", "ada:1")
+  assert(keys.unsign_value("invite", token, 60).unwrap_or(String.new()).eq("ada:1"))
+  assert(keys.unsign_value("reset", token, 60).is_none())
+  assert(keys.unsign_value("invite", "eve{token}", 60).is_none())
+  assert(keys.unsign_value("invite", "nothing", 60).is_none())
+  assert(keys.unsign_value("invite", token, -1).is_none())
+}
+
+fn header(answer: view server.Response, name: view String) -> String {
+  var out = String.new()
+  for i in 0..answer.headers.len() {
+    if answer.headers.at(i).0.eq(name) { out.push_str(answer.headers.at(i).1) }
+  }
+  return move out
+}
+
+test "a download names its file, safely" {
+  let plain = yurt.attachment("report.csv", "text/csv", "a,b\n")
+  assert(header(plain, "Content-Disposition").eq("attachment; filename=\"report.csv\""))
+  let odd = yurt.attachment("a\"\r\nb.txt", "text/plain", "x")
+  assert(header(odd, "Content-Disposition").eq("attachment; filename=\"a___b.txt\"; filename*=UTF-8''a%22%0D%0Ab.txt"))
+}
+
+test "cache headers replace the ones there were" {
+  var answer = server.text(200, "x")
+  security.cache_control(answer, "public, max-age=60")
+  security.cache_control(answer, "max-age=5")
+  assert(header(answer, "Cache-Control").eq("max-age=5"))
+  security.never_cache(answer)
+  assert(header(answer, "Cache-Control").contains("no-store"))
+}
+
+fn shop() -> db.Database {
+  let database = db.memory()
+  var fields = List<db.Field>.new()
+  fields.push(db.text("name"))
+  fields.push(db.integer("price"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel("item", move fields))
+  var history = List<db.Migration>.new()
+  history.push(db.migration("0001", move ops))
+  let _ = database.migrate(history).unwrap()
+  let names = ["tea", "coffee", "cocoa", "milk"]
+  let prices = [3, 8, 5, 1]
+  for i in 0..4 {
+    var pairs = List<(String, String)>.new()
+    pairs.push((String.from("name"), String.from(names[i])))
+    pairs.push((String.from("price"), "{prices[i]}"))
+    let _ = database.insert("item", pairs).unwrap()
+  }
+  return move database
+}
+
+fn names_of(query: view db.Query) -> String {
+  match query.all() {
+    Ok(rows) => {
+      var out = List<String>.new()
+      for i in 0..rows.len() { out.push(rows.at(i).text("name")) }
+      return out.join(" ")
+    }
+    Err(problem) => { return "error: {problem}" }
+  }
+}
+
+test "conditions combine with both, either and negate" {
+  let database = shop()
+  let items = database.query("item")
+  let cheap = db.q("price__lt", "4")
+  let co = db.q("name__startswith", "co")
+  let pricey = db.q("price__gt", "6")
+  assert(names_of(items.where_q(cheap.either(pricey))).eq("tea coffee milk"))
+  assert(names_of(items.where_q(co.both(pricey).either(cheap))).eq("tea coffee milk"))
+  assert(names_of(items.where_q(co.both(pricey.negate()))).eq("cocoa"))
+  assert(names_of(items.where_q(co.both(pricey).negate())).eq("tea cocoa milk"))
+  assert(names_of(items.where_q(cheap.either(pricey).negate())).eq("cocoa"))
+  assert(names_of(items.where_q(cheap.either(pricey).negate().negate())).eq("tea coffee milk"))
+  assert(names_of(items.where_q(cheap.either(pricey)).where_q(co.either(db.q("name", "tea")))).eq("tea coffee"))
+  assert(names_of(items.filter("name__contains", "e").where_q(cheap.either(pricey))).eq("tea coffee"))
+  var wide = db.q("price", "1")
+  for i in 0..9 { wide = wide.either(db.q("price", "2").both(db.q("price", "3"))) }
+  assert(names_of(items.where_q(wide)).starts_with("error: "))
+}
+
+test "a query in reverse and by pattern" {
+  let database = shop()
+  let items = database.query("item")
+  assert(names_of(items.reverse()).eq("milk cocoa coffee tea"))
+  assert(names_of(items.order_by("price").reverse()).eq("coffee cocoa tea milk"))
+  assert(names_of(items.filter("name__regex", "^co")).eq("coffee cocoa"))
+  assert(names_of(items.filter("name__regex", "a$|lk")).eq("tea cocoa milk"))
+  assert(names_of(items.filter("name__regex", "(")).starts_with("error: "))
+}
+
+test "bulk_update is all or nothing" {
+  let database = shop()
+  var one = List<(String, String)>.new()
+  one.push((String.from("price"), String.from("9")))
+  var bad = List<(String, String)>.new()
+  bad.push((String.from("price"), String.from("dear")))
+  var changes = List<(Int, List<(String, String)>)>.new()
+  changes.push((1, one.clone()))
+  changes.push((2, move bad))
+  assert(database.bulk_update("item", changes).is_err())
+  assert(names_of(database.query("item").filter("price", "9")).eq(""))
+  changes.clear()
+  changes.push((1, one.clone()))
+  changes.push((4, move one))
+  assert(database.bulk_update("item", changes).unwrap_or(0) == 2)
+  assert(names_of(database.query("item").filter("price", "9")).eq("tea milk"))
+}
+
+fn home(state: view State, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> yurt.Response {
+  return server.text(200, "home")
+}
+
+fn api(state: view State, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> yurt.Response {
+  return server.response(404, "application/json", "{{\"detail\":\"none\"}}")
+}
+
+fn site() -> yurt.App<State> {
+  var pages = templates.registry()
+  pages.add("about", "about {{{{ topic }}}}")
+  var routes = yurt.router<State>()
+  let _ = routes.on("GET", "/", "home", |state, services, context, request| home(state, services, context, request)).unwrap()
+  let _ = routes.on("GET", "/api", "api", |state, services, context, request| api(state, services, context, request)).unwrap()
+  let _ = routes.redirect_view("/old", "old", "/").unwrap()
+  let _ = routes.template_view("/about/<str:topic>", "about", "about").unwrap()
+  var app = yurt.app(State {}, signer(), move pages, move routes)
+  app.require_test("/staff", |user| user.name.eq("root"))
+  app.error_page(404, |state, request| server.response(200, "text/html; charset=utf-8", "<h1>lost</h1>"))
+  app.error_page(405, |state, request| server.response(200, "text/html; charset=utf-8", "<h1>no</h1>"))
+  return move app
+}
+
+test "redirect and template views, tests of the user and error pages" {
+  var client = testing.client(site())
+  let moved = client.get("/old").unwrap()
+  assert(moved.status == 303)
+  assert(header(moved, "Location").eq("/"))
+  assert(client.get("/about/<b>").unwrap().body.eq("about &lt;b&gt;"))
+  assert(client.get("/staff/x").unwrap().status == 401)
+  let lost = client.get("/nowhere").unwrap()
+  assert(lost.status == 404)
+  assert(lost.body.eq("<h1>lost</h1>"))
+  assert(client.get("/api").unwrap().body.contains("detail"))
+  let refused = client.post("/", "").unwrap()
+  assert(refused.status == 405)
+  assert(refused.body.eq("<h1>no</h1>"))
+  assert(header(refused, "Allow").contains("GET"))
+  assert(client.get("/").unwrap().body.eq("home"))
+}
