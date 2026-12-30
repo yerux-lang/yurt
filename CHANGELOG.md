@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `db`: lookups `range`, `year`, `month`, `day`, `istartswith` and `iendswith`; `Query.exists`, `last`,
+  `latest`, `earliest`, `in_bulk`, `values_list` and `distinct_values`.
+- `edit.object_or_404` and `edit.list_or_404`.
+
 ## 1.5.0
 
 - `db`: field type `float` (`db.float`, `Row.float`, `Query.sum_float`); it filters, orders and indexes as a

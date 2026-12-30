@@ -3068,7 +3068,7 @@ derive Clone for Note
 pub struct CursorPage { rows: List<Row>, next: String }
 
 fn operator(word: view String) -> Bool {
-  let known = ["exact", "ne", "iexact", "contains", "icontains", "startswith", "endswith", "gt", "gte", "lt", "lte", "in", "isnull"]
+  let known = ["exact", "ne", "iexact", "contains", "icontains", "startswith", "endswith", "gt", "gte", "lt", "lte", "in", "isnull", "istartswith", "iendswith", "range", "year", "month", "day"]
   for i in 0..known.len() {
     if word.eq(String.from(known[i])) { return true }
   }
@@ -3091,7 +3091,8 @@ impl Query {
   }
 
   /// Keep the rows matching `field__lookup`; the field may follow relations, as in `category__name__icontains`.
-  /// Lookups: exact (the default), ne, iexact, contains, icontains, startswith, endswith, gt, gte, lt, lte,
+  /// Lookups: exact (the default), ne, iexact, contains, icontains, startswith, endswith, istartswith,
+  /// iendswith, gt, gte, lt, lte, range ("from,to", both included), year, month and day (of a date or a moment),
   /// in (values separated by commas) and isnull ("true" or "false"). Through a to-many relation, one related
   /// row that matches is enough.
   fn filter(view self, path: view String, value: view String) -> Query { return self.clause(path, value, false, 0) }
@@ -3288,6 +3289,75 @@ impl Query {
     if rows.is_empty() { return Err("{self.model}: no row matches") }
     if rows.len() > 1 { return Err("{self.model}: more than one row matches") }
     return Ok(rows.at(0).clone())
+  }
+
+  /// Whether `all` would give any row; unlike `count`, a query that is not valid is an error.
+  fn exists(view self) -> Result<Bool, String> {
+    var bare = self.copy()
+    bare.ahead.clear()
+    if bare.most != 0 { bare.most = 1 }
+    return Ok(!bare.all()?.is_empty())
+  }
+
+  /// The last row `all` would give.
+  fn last(view self) -> Result<Option<Row>, String> {
+    let rows = self.all()?
+    if rows.is_empty() { return Ok(None) }
+    return Ok(Some(rows.at(rows.len() - 1).clone()))
+  }
+
+  /// The row with the greatest value of `field_name`, whatever the order of the query.
+  fn latest(view self, field_name: view String) -> Result<Option<Row>, String> {
+    var next = self.copy()
+    next.order.clear()
+    return next.order_by("-{field_name}").first()
+  }
+
+  /// The row with the smallest value of `field_name`, whatever the order of the query.
+  fn earliest(view self, field_name: view String) -> Result<Option<Row>, String> {
+    var next = self.copy()
+    next.order.clear()
+    return next.order_by(field_name).first()
+  }
+
+  /// The rows of the query whose id is one of `ids`, in the order of the query.
+  fn in_bulk(view self, ids: view List<Int>) -> Result<List<Row>, String> {
+    var wanted = Set<Int>.new()
+    for i in 0..ids.len() { wanted.insert(ids.at(i)) }
+    let rows = self.all()?
+    var out = List<Row>.new()
+    for i in 0..rows.len() {
+      if wanted.contains(rows.at(i).id) { out.push(rows.at(i).clone()) }
+    }
+    return Ok(move out)
+  }
+
+  /// Several columns of the rows, named with commas between them: one list of texts for each row.
+  fn values_list(view self, fields: view String) -> Result<List<List<String>>, String> {
+    let names = fields.split(",")
+    var columns = List<List<String>>.new()
+    for i in 0..names.len() { columns.push(self.column(String.from(names.at(i).trim()))?) }
+    var out = List<List<String>>.new()
+    if columns.is_empty() { return Ok(move out) }
+    for row in 0..columns.at(0).len() {
+      var line = List<String>.new()
+      for i in 0..columns.len() { line.push(columns.at(i).at(row).clone()) }
+      out.push(move line)
+    }
+    return Ok(move out)
+  }
+
+  /// The different values of one column, in the order they first appear.
+  fn distinct_values(view self, field_name: view String) -> Result<List<String>, String> {
+    let all = self.column(field_name)?
+    var seen = Set<String>.new()
+    var out = List<String>.new()
+    for i in 0..all.len() {
+      if seen.contains(all.at(i)) { continue }
+      seen.insert(all.at(i).clone())
+      out.push(all.at(i).clone())
+    }
+    return Ok(move out)
   }
 
   /// How many rows `all` would give; 0 for a query that is not valid.
@@ -3710,6 +3780,16 @@ fn satisfies(found: view String, lookup: view String, wanted: view String, numer
   if lookup.eq("icontains") { return found.to_lower().find(wanted.to_lower()) >= 0 }
   if lookup.eq("startswith") { return found.starts_with(wanted) }
   if lookup.eq("endswith") { return found.ends_with(wanted) }
+  if lookup.eq("istartswith") { return found.to_lower().starts_with(wanted.to_lower()) }
+  if lookup.eq("iendswith") { return found.to_lower().ends_with(wanted.to_lower()) }
+  if lookup.eq("year") { return part_of_day(found, 0, 4, wanted) }
+  if lookup.eq("month") { return part_of_day(found, 5, 7, wanted) }
+  if lookup.eq("day") { return part_of_day(found, 8, 10, wanted) }
+  if lookup.eq("range") {
+    let ends = wanted.split(",")
+    if ends.len() != 2 { return false }
+    return satisfies(found, "gte", String.from(ends.at(0)), numeric) && satisfies(found, "lte", String.from(ends.at(1)), numeric)
+  }
   if lookup.eq("in") {
     let parts = wanted.split(",")
     for i in 0..parts.len() {
@@ -3741,6 +3821,15 @@ fn satisfies(found: view String, lookup: view String, wanted: view String, numer
   if lookup.eq("gte") { return order >= 0 }
   if lookup.eq("lt") { return order < 0 }
   return order <= 0
+}
+
+// whether the digits `from..to` of a stored day or moment ("YYYY-MM-DD ..") are the number `wanted`
+fn part_of_day(found: view String, from: Int, to: Int, wanted: view String) -> Bool {
+  if found.len() < 10 || found.byte(4) != 45 || found.byte(7) != 45 { return false }
+  var part = 0
+  var number = 0
+  if !String.from(found.slice(from, to)).parse_int(part) || !wanted.parse_int(number) { return false }
+  return part == number
 }
 
 struct Test { path: List<String>, lookup: String, value: String, negated: Bool, group: Int, numeric: Int }
@@ -4122,7 +4211,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
     match target {
       Some(spec) => {
         numeric = numeric_of(spec.kind)
-        if lookup.eq("in") {
+        if lookup.eq("in") || lookup.eq("range") {
           var items = List<String>.new()
           let parts = clause.value.split(",")
           for k in 0..parts.len() { items.push(comparable(spec, String.from(parts.at(k)))) }

@@ -92,3 +92,27 @@ pub fn delete_view(database: view db.Database, accounts: view auth.Auth, request
   answer.body = made.body.clone()
   return move answer
 }
+
+/// The one row of `query`, or the answer to give instead: 404 when there is none, 500 when the query is not
+/// valid or more than one row matches.
+pub fn object_or_404(query: view db.Query) -> Result<db.Row, server.Response> {
+  match query.limit(2).all() {
+    Ok(rows) => {
+      if rows.is_empty() { return Err(server.text(404, "not found")) }
+      if rows.len() > 1 { return Err(server.text(500, "server error")) }
+      return Ok(rows.at(0).clone())
+    }
+    Err(_) => { return Err(server.text(500, "server error")) }
+  }
+}
+
+/// The rows of `query`, or the answer to give instead: 404 when there is none, 500 when the query is not valid.
+pub fn list_or_404(query: view db.Query) -> Result<List<db.Row>, server.Response> {
+  match query.all() {
+    Ok(rows) => {
+      if rows.is_empty() { return Err(server.text(404, "not found")) }
+      return Ok(rows.clone())
+    }
+    Err(_) => { return Err(server.text(500, "server error")) }
+  }
+}
