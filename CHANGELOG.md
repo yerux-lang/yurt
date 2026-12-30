@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.8.0
+
 - Templates: `{{ block.super }}`, `{% include 'x' with a=b only %}`, `{% autoescape off %}`, `{% now 'Y' %}` and the
   filters `timesince` and `timeuntil`. `date` also writes `y M F D l G h g A a`, and `\` escapes a letter: in a
   format of 1.7.0 those letters were written as they are, so escape them if that is what is meant.
