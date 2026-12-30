@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.6.0
+
 - Templates: filters `floatformat`, `filesizeformat`, `truncatewords`, `wordcount`, `capfirst`, `cut`,
   `default_if_none`, `divisibleby`, `striptags`, `slice:'from:to'`, `linebreaks`, `linebreaksbr` and
   `json_script:'id'`. The last three write markup and escape what they are given, only as the last step of a
