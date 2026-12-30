@@ -8,8 +8,6 @@
   a whole: they work or the page is an error. A filter given a value it does not take is an error too.
 - Fixed: `{{ a and b|safe }}` and `{{ a|force_escape|safe }}` wrote user text without escaping it.
 
-## Unreleased
-
 ## 1.6.0
 
 - Templates: filters `floatformat`, `filesizeformat`, `truncatewords`, `wordcount`, `capfirst`, `cut`,
