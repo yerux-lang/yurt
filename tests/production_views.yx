@@ -1,0 +1,141 @@
+// mode: run
+// Model validators, check constraints and default ordering, list and detail pages, conditional and range answers,
+// and cached pages.
+import db
+import auth
+import edit
+import security
+import testing
+import templates
+import urls
+import validators
+import yurt
+import std.http.server
+
+fn plan() -> List<db.Migration> {
+  var page = List<db.Field>.new()
+  page.push(db.text("slug"))
+  page.push(db.integer("rank"))
+  page.push(db.password("secret"))
+  var ops = List<db.Op>.new()
+  ops.push(db.Op.CreateModel(String.from("page"), move page))
+  var out = List<db.Migration>.new()
+  out.push(db.migration("views_0001", move ops))
+  return move out
+}
+
+fn row(slug: view String, rank: view String) -> List<(String, String)> {
+  var out = List<(String, String)>.new()
+  out.push((String.from("slug"), slug.clone()))
+  out.push((String.from("rank"), rank.clone()))
+  out.push((String.from("secret"), String.from("a long password")))
+  return move out
+}
+
+fn lower_only(value: view String) -> Option<String> {
+  if value.eq(value.to_lower()) && !value.contains(" ") { return Option<String>.None }
+  return Some(String.from("enter a slug"))
+}
+
+fn filled() -> db.Database {
+  let database = db.test_database()
+  let _ = database.migrate(plan()).unwrap()
+  database.validator("page", "slug", |value| lower_only(value))
+  database.check_constraint("page", "the rank is 1 or more", |found| found.int("rank") >= 1)
+  database.default_order("page", "-rank")
+  assert(database.insert("page", row("one", "1")).is_ok())
+  assert(database.insert("page", row("three", "3")).is_ok())
+  assert(database.insert("page", row("two", "2")).is_ok())
+  return database.handle()
+}
+
+test "validators and check constraints refuse a row" {
+  let database = filled()
+  assert(database.insert("page", row("Not A Slug", "4")).is_err())
+  assert(database.insert("page", row("zero", "0")).is_err())
+  var change = List<(String, String)>.new()
+  change.push((String.from("rank"), String.from("-1")))
+  assert(database.update("page", 1, change).is_err())
+  assert(database.query("page").count() == 3)
+}
+
+test "the default ordering applies until another is asked for" {
+  let database = filled()
+  assert(database.query("page").values("slug").unwrap().join(",").eq("three,two,one"))
+  assert(database.query("page").order_by("slug").values("slug").unwrap().join(",").eq("one,three,two"))
+  assert(database.query("page").reverse().values("slug").unwrap().join(",").eq("one,two,three"))
+}
+
+fn request(method: view String, target: view String, name: view String, value: view String) -> server.Request {
+  var headers = List<(String, String)>.new()
+  if !name.is_empty() { headers.push((name.clone(), value.clone())) }
+  let mark = target.find("?")
+  let path = if mark < 0 { String.from(target) } else { String.from(target.slice(0, mark)) }
+  let query = if mark < 0 { String.new() } else { String.from(target.slice(mark + 1, target.len())) }
+  return server.Request { method: method.clone(), target: target.clone(), path: path.clone(), raw_path: path.clone(), query: move query, minor: 1, headers: move headers, body: String.new(), keep_alive: false }
+}
+
+fn pages() -> templates.Templates {
+  var out = templates.registry()
+  out.add("list", "{{% for p in object_list %}}{{{{ p.slug }}}}{{{{ p.secret }}}};{{% endfor %}}{{{{ page_obj.number }}}}/{{{{ page_obj.num_pages }}}}")
+  out.add("one", "{{{{ object.slug }}}}[{{{{ object.secret }}}}]")
+  return move out
+}
+
+test "list and detail pages leave passwords out" {
+  let database = filled()
+  let drawn = pages()
+  let listed = edit.list_view(database.query("page"), drawn, "list", request("GET", "/pages?page=2", "", ""), 2)
+  assert_eq(listed.body, "one;2/2")
+  assert_eq(edit.detail_view(database, drawn, "one", request("GET", "/pages/1", "", ""), "page", 1).body, "one[]")
+  assert_eq(edit.detail_view(database, drawn, "one", request("GET", "/pages/9", "", ""), "page", 9).status, 404)
+}
+
+test "condition answers 304 and 412" {
+  let date = security.http_date(784111777)
+  assert_eq(date, "Sun, 06 Nov 1994 08:49:37 GMT")
+  assert(security.condition(request("GET", "/", "if-none-match", "\"a\""), "\"a\"", 0).unwrap_or(server.empty(200)).status == 304)
+  assert(security.condition(request("GET", "/", "if-none-match", "\"b\""), "\"a\"", 0).is_none())
+  assert(security.condition(request("PUT", "/", "if-match", "\"b\""), "\"a\"", 0).unwrap_or(server.empty(200)).status == 412)
+  assert(security.condition(request("GET", "/", "if-modified-since", date), "", 784111777).is_some())
+  assert(security.condition(request("GET", "/", "if-modified-since", date), "", 784111778).is_none())
+  assert(security.condition(request("DELETE", "/", "if-unmodified-since", date), "", 784111778).unwrap_or(server.empty(200)).status == 412)
+}
+
+fn part(range: view String) -> server.Response {
+  var answer = server.response(200, "text/plain", String.from("0123456789"))
+  security.ranged(request("GET", "/", "range", range), answer)
+  return move answer
+}
+
+test "a range gives that part" {
+  assert_eq(part("bytes=2-4").body, "234")
+  assert_eq(part("bytes=7-").body, "789")
+  assert_eq(part("bytes=-3").body, "789")
+  assert_eq(part("bytes=2-4").status, 206)
+  assert_eq(part("bytes=10-").status, 416)
+  assert_eq(part("bytes=0-1,3-4").body, "0123456789")
+  assert_eq(part("bytes=x-").status, 200)
+}
+
+struct Site { served: Atomic<Int> }
+
+fn counted(state: view Site, services: view yurt.Services, context: view yurt.Context, request: view server.Request) -> server.Response {
+  state.served.add(1)
+  return server.text(200, "drawn {state.served.load()}")
+}
+
+test "a cached page is drawn once for visitors without cookies" {
+  var routes = yurt.router<Site>()
+  assert(routes.on("GET", "/news/", "news", counted).is_ok())
+  assert(routes.on("GET", "/other/", "other", counted).is_ok())
+  let sessions = auth.configure("a test key of at least thirty-two bytes", server.session_config()).unwrap()
+  var app = yurt.app(Site { served: Atomic<Int>.new(0) }, move sessions, templates.registry(), move routes)
+  app.cache_page("/news/", 60)
+  var browser = testing.client(move app)
+  assert_eq(browser.get(String.from("/news/")).unwrap().body, "drawn 1")
+  assert_eq(browser.get(String.from("/news/")).unwrap().body, "drawn 1")
+  assert_eq(browser.get(String.from("/news/?a=1")).unwrap().body, "drawn 2")
+  assert_eq(browser.get(String.from("/other/")).unwrap().body, "drawn 3")
+  assert_eq(browser.get(String.from("/other/")).unwrap().body, "drawn 4")
+}

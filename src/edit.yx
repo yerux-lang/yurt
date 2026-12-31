@@ -6,6 +6,9 @@ import forms
 import yurt
 import std.http.server
 import std.validation
+import std.json
+import paginator
+import templates
 import template_engine as template
 
 fn page(status: Int, title: view String, body: view String) -> server.Response {
@@ -115,4 +118,76 @@ pub fn list_or_404(query: view db.Query) -> Result<List<db.Row>, server.Response
     }
     Err(_) => { return Err(server.text(500, "server error")) }
   }
+}
+
+// a row as template data; password hashes never reach a page
+fn shown_row(row: view db.Row, fields: view List<db.Field>) -> json.Value {
+  var out = json.record()
+  out.put_int("id", row.id)
+  for i in 0..row.names.len() {
+    let name = row.names.at(i).clone()
+    var secret = false
+    for k in 0..fields.len() {
+      if fields.at(k).name.eq(name) {
+        match fields.at(k).kind {
+          db.Kind.Password => { secret = true }
+          _ => {}
+        }
+      }
+    }
+    if !secret { out.put_str(name, row.values.at(i)) }
+  }
+  return out.value()
+}
+
+/// As `ListView` with `paginate_by`: a GET draws `template_name` with `object_list` (the rows of `query`, `per_page`
+/// at a time, the page asked with `?page=`), `is_paginated` and `page_obj` (number, num_pages, count, has_next,
+/// has_previous, next_page_number, previous_page_number). `per_page` 0 gives every row. Password fields are left
+/// out.
+pub fn list_view(query: view db.Query, pages: view templates.Templates, template_name: view String, request: view server.Request, per_page: Int) -> server.Response {
+  if !request.method.eq("GET") && !request.method.eq("HEAD") { return server.text(405, "method not allowed") }
+  let rows = match query.all() {
+    Ok(found) => { move found }
+    Err(_) => { return server.text(500, "server error") }
+  }
+  let size = if per_page > 0 { per_page } else if rows.is_empty() { 1 } else { rows.len() }
+  var total = rows.len() / size
+  if rows.len() % size != 0 { total = total + 1 }
+  if total < 1 { total = 1 }
+  var asked = String.new()
+  let pairs = match server.query_pairs(request) {
+    Ok(found) => { move found }
+    Err(problem) => { return server.text(400, "bad query") }
+  }
+  for i in 0..pairs.len() { if pairs.at(i).0.eq("page") { asked = pairs.at(i).1.clone() } }
+  let shown = paginator.page(rows, size, if asked.is_empty() { 1 } else { paginator.number(asked, total) })
+  let fields = query.database.fields(query.model)
+  var list = List<json.Value>.new()
+  for i in 0..shown.items.len() { list.push(shown_row(shown.items.at(i), fields)) }
+  var page_of = json.record()
+  page_of.put_int("number", shown.number)
+  page_of.put_int("num_pages", shown.pages)
+  page_of.put_int("count", shown.total)
+  page_of.put_bool("has_next", shown.number < shown.pages)
+  page_of.put_bool("has_previous", shown.number > 1)
+  page_of.put_int("next_page_number", shown.number + 1)
+  page_of.put_int("previous_page_number", shown.number - 1)
+  var data = json.record()
+  data.put("object_list", json.Value.Arr(move list))
+  data.put_bool("is_paginated", shown.pages > 1)
+  data.put("page_obj", page_of.value())
+  return templates.html(pages, template_name, data.value())
+}
+
+/// As `DetailView`: a GET draws `template_name` with `object`, the row `id` of `model`; 404 when there is none.
+/// Password fields are left out.
+pub fn detail_view(database: view db.Database, pages: view templates.Templates, template_name: view String, request: view server.Request, model: view String, id: Int) -> server.Response {
+  if !request.method.eq("GET") && !request.method.eq("HEAD") { return server.text(405, "method not allowed") }
+  let row = match database.get(model, id) {
+    Some(found) => { move found }
+    None => { return server.text(404, "not found") }
+  }
+  var data = json.record()
+  data.put("object", shown_row(row, database.fields(model)))
+  return templates.html(pages, template_name, data.value())
 }

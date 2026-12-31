@@ -96,3 +96,52 @@ test "an object or the answer 404" {
     Err(answer) => { assert(answer.status == 404) }
   }
 }
+
+fn all_names(rows: view List<db.Row>) -> String {
+  var out = List<String>.new()
+  for i in 0..rows.len() { out.push(rows.at(i).text("name")) }
+  return out.join(",")
+}
+
+test "iregex, only and defer_fields" {
+  let all = filled().query("event")
+  assert(names(all.filter("name__iregex", "^(ALPHA|Beta)$")).eq("Alpha,beta"))
+  assert(names(all.filter("name__iregex", "PH[A-Z]$")).eq("Alpha"))
+  assert(all.filter("name__iregex", "(").all().is_err())
+  let kept = all.only("name").all().unwrap()
+  assert(kept.at(0).text("name").eq("Alpha") && kept.at(0).text("seats").eq("") && kept.at(0).id == 1)
+  let dropped = all.defer_fields("name, day").all().unwrap()
+  assert(dropped.at(0).text("name").eq("") && dropped.at(0).text("seats").eq("10"))
+  assert(names(all.only("seats")).eq("Alpha,beta,Gamma,Delta"))
+}
+
+test "union, intersection and difference" {
+  let database = filled()
+  let all = database.query("event")
+  let big = all.filter("seats__gte", "30")
+  let early = all.filter("day__year", "2026")
+  assert(all_names(big.union(early).unwrap()).eq("beta,Delta,Gamma"))
+  assert(all_names(big.intersection(early).unwrap()).eq("beta"))
+  assert(all_names(big.difference(early).unwrap()).eq("Delta"))
+}
+
+test "iterator reads in chunks and update_with computes from each row" {
+  let database = filled()
+  let all = database.query("event").order_by("-seats")
+  let seen = Atomic<Int>.new(0)
+  assert(all.iterator(1, |_row| {
+    seen.add(1)
+    return Ok(true)
+  }).unwrap() == 4)
+  assert(seen.load() == 4)
+  assert(all.limit(2).offset(1).iterator(3, |_row| Ok(true)).unwrap() == 2)
+  assert(all.iterator(2, |_row| Ok(false)).unwrap() == 1)
+  assert(all.iterator(0, |_row| Ok(true)).is_err())
+  let changed = all.filter("seats__lt", "30").update_with(|row| {
+    var pairs = List<(String, String)>.new()
+    pairs.push((String.from("seats"), "{row.int("seats") * 3}"))
+    return move pairs
+  }).unwrap()
+  assert(changed == 2)
+  assert(database.query("event").sum("seats").unwrap() == 150)
+}

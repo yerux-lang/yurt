@@ -1,0 +1,69 @@
+// mode: run
+// The tags static, regroup, ifchanged, spaceless, filter, templatetag, widthratio, lorem and load, and the filters
+// escapejs, urlize, dictsort, unordered_list and the rest.
+import std.json
+import templates
+
+fn draw(source: view String) -> String {
+  var pages = templates.registry()
+  pages.add("t", source)
+  var data = json.record()
+  data.put_str("evil", "<'b'>")
+  data.put_str("mail", "go to http://a.test/?x=1&y=2, www.b.test (ann@c.test) <x>")
+  data.put("cities", json.parse("[{{\"name\":\"Cali\",\"c\":\"co\"}},{{\"name\":\"Bogota\",\"c\":\"co\"}},{{\"name\":\"Lima\",\"c\":\"pe\"}}]").unwrap())
+  data.put("tree", json.parse("[\"a\",[\"<b>\"],\"c\"]").unwrap())
+  data.put("repeated", json.parse("[1,1,2,2,1]").unwrap())
+  match templates.render(pages, "t", data.value()) {
+    Ok(page) => { return move page }
+    Err(problem) => { return "error: {problem}" }
+  }
+}
+
+fn same(source: view String, wanted: view String) {
+  let got = draw(source)
+  if !got.eq(wanted) {
+    print("got: {got}")
+    assert(false)
+  }
+}
+
+test "regroup and ifchanged work over runs" {
+  same("{{% regroup cities by c as countries %}}{{% for g in countries %}}{{{{ g.grouper }}}}:{{% for x in g.list %}}{{{{ x.name }}}};{{% endfor %}}{{% endfor %}}", "co:Cali;Bogota;pe:Lima;")
+  same("{{% for n in repeated %}}{{% ifchanged %}}{{{{ n }}}}{{% else %}}.{{% endifchanged %}}{{% endfor %}}", "1.2.1")
+  same("{{% for n in repeated %}}{{% ifchanged n %}}<{{{{ n }}}}>{{% endifchanged %}}{{% endfor %}}", "<1><2><1>")
+  same("{{% for k in '12' %}}{{% for n in repeated %}}{{% ifchanged %}}{{{{ n }}}}{{% endifchanged %}}{{% endfor %}}|{{% endfor %}}", "121|121|")
+}
+
+test "spaceless, filter, templatetag, widthratio, lorem, static and load" {
+  same("{{% spaceless %}} <p>\n  <a>x y</a>\n </p> {{% endspaceless %}}", "<p><a>x y</a></p>")
+  same("{{% filter upper %}}hi {{{{ evil }}}}{{% endfilter %}}", "HI &LT;&#39;B&#39;&GT;")
+  assert(draw("{{% filter cut %}}x{{% endfilter %}}").starts_with("error: "))
+  same("{{% templatetag openblock %}}{{% templatetag closevariable %}}", "{{%}}}}")
+  same("{{% widthratio 175 200 100 %}}|{{% widthratio 1 0 100 %}}", "88|0")
+  same("{{% lorem 3 w %}}", "lorem ipsum dolor")
+  assert(draw("{{% lorem 1 p %}}").starts_with("<p>Lorem ipsum"))
+  same("{{% load static %}}{{% static 'css/a b.css' %}}", "/static/css/a%20b.css")
+}
+
+test "escaping filters never pass markup of the data" {
+  same("{{{{ evil|escapejs }}}}", "\\u003C\\u0027b\\u0027\\u003E")
+  same("{{{{ evil|addslashes }}}}", "&lt;\\&#39;b\\&#39;&gt;")
+  same("{{{{ mail|urlize }}}}", "go to <a href=\"http://a.test/?x=1&amp;y=2\" rel=\"nofollow\">http://a.test/?x=1&amp;y=2</a>, <a href=\"https://www.b.test\" rel=\"nofollow\">www.b.test</a> (<a href=\"mailto:ann@c.test\">ann@c.test</a>) &lt;x&gt;")
+  same("{{{{ 'http://long.test/path'|urlizetrunc:9 }}}}", "<a href=\"http://long.test/path\" rel=\"nofollow\">http://l…</a>")
+  same("{{{{ tree|unordered_list }}}}", "<li>a\n<ul>\n<li>&lt;b&gt;</li>\n</ul>\n</li>\n<li>c</li>")
+  same("{{{{ 'a b&\"'|iriencode }}}}", "a%20b&amp;%22")
+}
+
+test "text and number filters" {
+  same("[{{{{ 'ab'|center:5 }}}}][{{{{ 'ab'|ljust:4 }}}}][{{{{ 'ab'|rjust:4 }}}}]", "[  ab ][ab  ][  ab]")
+  same("{{{{ 'uno dos tres cuatro'|wordwrap:8 }}}}", "uno dos\ntres\ncuatro")
+  same("{{{{ 'x\ny'|linenumbers }}}}", "1. x\n2. y")
+  same("{{{{ 1234|get_digit:2 }}}} {{{{ 'ab'|make_list|join:'-' }}}} {{{{ 'abc'|length_is:3 }}}}", "3 a-b true")
+  same("{{{{ 7|stringformat:'05d' }}}} {{{{ '2.5'|stringformat:'.2f' }}}}", "00007 2.50")
+  same("{{% for c in cities|dictsort:'name' %}}{{{{ c.name }}}} {{% endfor %}}", "Bogota Cali Lima ")
+  same("{{% for c in cities|dictsortreversed:'name' %}}{{{{ c.name }}}} {{% endfor %}}", "Lima Cali Bogota ")
+  same("{{{{ '13:05'|time }}}} {{{{ '13:05:09'|time:'g:i a' }}}}", "13:05 1:05 p.m.")
+  same("{{{{ '2026-01-01 12:00:00'|date:'w N t L z W o b f P S' }}}}", "4 Jan. 31 false 1 1 2026 jan 12 noon st")
+  same("{{{{ '2024-12-30'|date:'W o L' }}}}", "1 2025 true")
+  assert(!draw("{{{{ cities|random }}}}").starts_with("error"))
+}

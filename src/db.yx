@@ -372,6 +372,12 @@ struct Callback { run: shared fn(view Event) -> Option<String> }
 
 struct Hook { signal: Int, model: String, run: Shared<Callback> }
 
+struct ValueRule { run: shared fn(view String) -> Option<String> }
+struct RowRule { run: shared fn(view Row) -> Bool }
+
+// a validator of `field`, a check constraint (`row`) or, with neither, the default ordering of `model` (`text`)
+struct Rule { model: String, field: String, text: String, value: Option<Shared<ValueRule>>, row: Option<Shared<RowRule>> }
+
 struct Planned { values: List<String>, names: List<String>, id: Int, next_id: Int }
 
 derive Clone for Stored
@@ -386,6 +392,8 @@ struct Core {
   path: String,
   rounds: Int,
   hooks: Locked<List<Hook>>,
+  /// validators, check constraints and default orderings the application registered
+  rules: Locked<List<Rule>>,
   /// changes in `<path>.wal` that the snapshot does not have yet
   logged: Atomic<Int>,
   compact_after: Atomic<Int>,
@@ -462,6 +470,7 @@ fn core_locked(state: State, path: view String, rounds: Int, owner: Option<filel
       path: path.clone(),
       rounds: rounds,
       hooks: Locked.new(List<Hook>.new()),
+      rules: Locked.new(List<Rule>.new()),
       logged: Atomic<Int>.new(0),
       compact_after: Atomic<Int>.new(1000),
       torn: Atomic<Bool>.new(false),
@@ -487,6 +496,7 @@ fn draft_of(state: State, rounds: Int) -> Database {
       path: String.new(),
       rounds: rounds,
       hooks: Locked.new(List<Hook>.new()),
+      rules: Locked.new(List<Rule>.new()),
       logged: Atomic<Int>.new(0),
       compact_after: Atomic<Int>.new(1000),
       torn: Atomic<Bool>.new(false),
@@ -598,6 +608,7 @@ fn with_mirror(database: view Database, mirror: Shared<Locked<orm.Store>>) -> Sh
     path: String.new(),
     rounds: database.core.get().rounds,
     hooks: Locked.new(List<Hook>.new()),
+      rules: Locked.new(List<Rule>.new()),
     logged: Atomic<Int>.new(0),
     compact_after: Atomic<Int>.new(1000),
     torn: Atomic<Bool>.new(false),
@@ -640,6 +651,7 @@ pub fn open_stored(target: view String, load: shared fn(view String) -> Result<I
     path: String.new(),
     rounds: 600000,
     hooks: Locked.new(List<Hook>.new()),
+      rules: Locked.new(List<Rule>.new()),
     logged: Atomic<Int>.new(0),
     compact_after: Atomic<Int>.new(1000),
     torn: Atomic<Bool>.new(false),
@@ -2542,6 +2554,43 @@ impl Database {
     })
   }
 
+  /// A validator of one field, as `validators=[..]` of a Django model field: `run` is given each value about to be
+  /// saved (not an empty one) and refuses it with a message. A password field gives it the password as typed.
+  /// `database.validator("page", "slug", ..)` with a function of `validators` makes a slug, URL or address field.
+  /// Register it at startup.
+  fn validator(view self, model: view String, field_name: view String, run: shared fn(view String) -> Option<String>) {
+    let kept = Shared.new(ValueRule { run: move run })
+    let name = model.clone()
+    let column = field_name.clone()
+    self.core.get().rules.with(|rules| {
+      rules.push(Rule { model: name.clone(), field: column.clone(), text: String.new(), value: Some(kept.clone()), row: None })
+      return 0
+    })
+  }
+
+  /// A `CheckConstraint`: a row of `model` is saved only when `holds` is true of it as it would be stored;
+  /// otherwise `message` is the error of the form. Rows written by deletions (`set_null`) and by migrations are not
+  /// checked.
+  fn check_constraint(view self, model: view String, message: view String, holds: shared fn(view Row) -> Bool) {
+    let kept = Shared.new(RowRule { run: move holds })
+    let name = model.clone()
+    let words = message.clone()
+    self.core.get().rules.with(|rules| {
+      rules.push(Rule { model: name.clone(), field: String.new(), text: words.clone(), value: None, row: Some(kept.clone()) })
+      return 0
+    })
+  }
+
+  /// `Meta.ordering`: the order of `query(model)` when it asks for none ("-day,name"). `order_by` replaces it.
+  fn default_order(view self, model: view String, fields: view String) {
+    let name = model.clone()
+    let order = fields.clone()
+    self.core.get().rules.with(|rules| {
+      rules.push(Rule { model: name.clone(), field: String.new(), text: order.clone(), value: None, row: None })
+      return 0
+    })
+  }
+
   /// Fold the log into the snapshot now.
   // `open_shared`: read the files under the lock, and rewrite those of an old format
   fn compact_if_old(view self) -> Result<Bool, String> {
@@ -2905,6 +2954,12 @@ fn save_row(core: view Shared<Core>, model: view String, id: Int, pairs: view Li
   let rounds = core.get().rounds
   let planned = core.get().state.with(|state| plan_write(state, model, id, pairs, hashed, rounds))?
   let row = Row { id: planned.id, names: planned.names.clone(), values: planned.values.clone(), linked: List<Linked>.new() }
+  let broken = broken_rules(core, model, row, fields, pairs)
+  if !broken.is_empty() {
+    var errors = validation.new()
+    for i in 0..broken.len() { validation.add(errors, broken.at(i).0, broken.at(i).1) }
+    return Err(move errors)
+  }
   var event = Event { model: model.clone(), id: id, created: id == 0, row: move row, database: Database { core: core.clone() }, relation: String.new() }
   match notify(core, 0, event) {
     Some(problem) => { return Err(single("form", problem)) }
@@ -2927,6 +2982,66 @@ fn save_row(core: view Shared<Core>, model: view String, id: Int, pairs: view Li
   tidy(core)
   event.id = planned.id
   return Ok(move event)
+}
+
+// (field or "form", message) for every validator and constraint the row does not pass
+fn broken_rules(core: view Shared<Core>, model: view String, row: view Row, fields: view List<Field>, pairs: view List<(String, String)>) -> List<(String, String)> {
+  let name = model.clone()
+  let found = core.get().rules.with(|rules| {
+    var values = List<(String, Shared<ValueRule>)>.new()
+    var checks = List<(String, Shared<RowRule>)>.new()
+    for i in 0..rules.len() {
+      if !rules.at(i).model.eq(name) { continue }
+      match rules.at(i).value { Some(rule) => { values.push((rules.at(i).field.clone(), rule.clone())) } None => {} }
+      match rules.at(i).row { Some(rule) => { checks.push((rules.at(i).text.clone(), rule.clone())) } None => {} }
+    }
+    return (move values, move checks)
+  })
+  var out = List<(String, String)>.new()
+  for i in 0..found.0.len() {
+    let column = found.0.at(i).0.clone()
+    var value = row.text(column)
+    let at = field_index(fields, column)
+    if at >= 0 {
+      match fields.at(at).kind {
+        Kind.Password => {
+          value = String.new()
+          for k in 0..pairs.len() { if pairs.at(k).0.eq(column) { value = pairs.at(k).1.clone() } }
+        }
+        _ => {}
+      }
+    }
+    if value.is_empty() { continue }
+    let rule = found.0.at(i).1.clone()
+    match rule.get().run(value) {
+      Some(problem) => { out.push((column.clone(), problem.clone())) }
+      None => {}
+    }
+  }
+  if !out.is_empty() { return move out }
+  for i in 0..found.1.len() {
+    let rule = found.1.at(i).1.clone()
+    if !rule.get().run(row) { out.push((String.from("form"), found.1.at(i).0.clone())) }
+  }
+  return move out
+}
+
+fn default_ordering(core: view Shared<Core>, model: view String) -> List<String> {
+  let name = model.clone()
+  let written = core.get().rules.with(|rules| {
+    var order = String.new()
+    for i in 0..rules.len() {
+      if rules.at(i).model.eq(name) && rules.at(i).value.is_none() && rules.at(i).row.is_none() { order = rules.at(i).text.clone() }
+    }
+    return move order
+  })
+  var out = List<String>.new()
+  let parts = written.split(",")
+  for i in 0..parts.len() {
+    let part = parts.at(i).trim()
+    if !part.is_empty() { out.push(String.from(part)) }
+  }
+  return move out
 }
 
 // `id` 0 inserts.
@@ -3046,9 +3161,12 @@ impl Database {
   /// A query on `model`: chain `filter`, `exclude`, `order_by`, `limit`, `offset` and `select_related`, then
   /// ask for `all`, `first`, `get`, `count`, `values` or `sum`.
   fn query(view self, model: view String) -> Query {
+    let order = default_ordering(self.core, model)
+    let implicit = !order.is_empty()
     return Query {
-      database: self.handle(), model: model.clone(), clauses: List<Clause>.new(), order: List<String>.new(),
+      database: self.handle(), model: model.clone(), clauses: List<Clause>.new(), order: move order, implicit: implicit,
       related: List<String>.new(), most: -1, skip: 0, from: String.new(), notes: List<Note>.new(), ahead: List<String>.new(),
+      kept: List<String>.new(), dropped: List<String>.new(),
     }
   }
 }
@@ -3126,6 +3244,8 @@ pub struct Query {
   model: String,
   clauses: List<Clause>,
   order: List<String>,
+  /// `order` is the model's default, which `order_by` replaces
+  implicit: Bool,
   related: List<String>,
   most: Int,
   skip: Int,
@@ -3135,6 +3255,9 @@ pub struct Query {
   notes: List<Note>,
   /// the relations `prefetch_related` asked for
   ahead: List<String>,
+  /// the fields `only` keeps, all when empty, and the ones `defer_fields` leaves out
+  kept: List<String>,
+  dropped: List<String>,
 }
 
 /// An annotation: `kind` is count, sum, min or max of `field` over the rows `path` reaches.
@@ -3145,8 +3268,48 @@ derive Clone for Note
 /// One page of a query and the cursor of the next one, "" on the last page.
 pub struct CursorPage { rows: List<Row>, next: String }
 
+fn named_fields(list: view String) -> List<String> {
+  var out = List<String>.new()
+  let parts = list.split(",")
+  for i in 0..parts.len() {
+    let name = parts.at(i).trim()
+    if !name.is_empty() { out.push(String.from(name)) }
+  }
+  return move out
+}
+
+// the row with the fields a query asks for
+fn projected(row: view Row, kept: view List<String>, dropped: view List<String>) -> Row {
+  var out = row.clone()
+  if kept.is_empty() && dropped.is_empty() { return move out }
+  var names = List<String>.new()
+  var values = List<String>.new()
+  for i in 0..out.names.len() {
+    let name = out.names.at(i).clone()
+    if (!kept.is_empty() && !kept.contains(name) && !name.eq("id")) || (dropped.contains(name) && !name.eq("id")) { continue }
+    names.push(name.clone())
+    values.push(out.values.at(i).clone())
+  }
+  out.names = move names
+  out.values = move values
+  return move out
+}
+
+// a pattern with its letters in lower case, the escapes such as `\W` left as they are
+fn lower_pattern(pattern: view String) -> String {
+  var out = String.new()
+  var escaped = false
+  for i in 0..pattern.len() {
+    var b = pattern.byte(i)
+    if !escaped && b >= 65 && b <= 90 { b = b + 32 }
+    escaped = !escaped && b == 92
+    out.push_byte(b)
+  }
+  return move out
+}
+
 fn operator(word: view String) -> Bool {
-  let known = ["exact", "ne", "iexact", "contains", "icontains", "startswith", "endswith", "gt", "gte", "lt", "lte", "in", "isnull", "istartswith", "iendswith", "range", "year", "month", "day", "regex"]
+  let known = ["exact", "ne", "iexact", "contains", "icontains", "startswith", "endswith", "gt", "gte", "lt", "lte", "in", "isnull", "istartswith", "iendswith", "range", "year", "month", "day", "regex", "iregex"]
   for i in 0..known.len() {
     if word.eq(String.from(known[i])) { return true }
   }
@@ -3157,8 +3320,8 @@ impl Query {
   fn copy(view self) -> Query {
     return Query {
       database: self.database.handle(), model: self.model.clone(), clauses: self.clauses.clone(),
-      order: self.order.clone(), related: self.related.clone(), most: self.most, skip: self.skip, from: self.from.clone(),
-      notes: self.notes.clone(), ahead: self.ahead.clone(),
+      order: self.order.clone(), implicit: self.implicit, related: self.related.clone(), most: self.most, skip: self.skip, from: self.from.clone(),
+      notes: self.notes.clone(), ahead: self.ahead.clone(), kept: self.kept.clone(), dropped: self.dropped.clone(),
     }
   }
 
@@ -3171,7 +3334,7 @@ impl Query {
   /// Keep the rows matching `field__lookup`; the field may follow relations, as in `category__name__icontains`.
   /// Lookups: exact (the default), ne, iexact, contains, icontains, startswith, endswith, istartswith,
   /// iendswith, gt, gte, lt, lte, range ("from,to", both included), year, month and day (of a date or a moment),
-  /// regex (a pattern of `std.regex`, found anywhere unless anchored),
+  /// regex and iregex (a pattern of `std.regex`, found anywhere unless anchored; iregex without regard to case),
   /// in (values separated by commas) and isnull ("true" or "false"). Through a to-many relation, one related
   /// row that matches is enough.
   fn filter(view self, path: view String, value: view String) -> Query { return self.clause(path, value, false, 0) }
@@ -3231,6 +3394,10 @@ impl Query {
   /// Sort by comma separated fields, `-` for descending; earlier ones weigh more. Ties keep the id order.
   fn order_by(view self, fields: view String) -> Query {
     var next = self.copy()
+    if next.implicit {
+      next.order.clear()
+      next.implicit = false
+    }
     let parts = fields.split(",")
     for i in 0..parts.len() { next.order.push(String.from(parts.at(i).trim())) }
     return move next
@@ -3318,6 +3485,8 @@ impl Query {
     let _ = self.database.atomic(|tx| {
       var again = self.copy()
       again.database = tx.handle()
+      again.kept.clear()
+      again.dropped.clear()
       let fields = tx.fields(self.model)
       let column = field_index(fields, field_name)
       if column < 0 { return Err("{self.model} has no field '{field_name}'") }
@@ -3363,8 +3532,108 @@ impl Query {
     catch_up(self.database.core)
     let found = self.database.core.get().state.with(|state| run_query(state, self))?
     var rows = List<Row>.new()
-    for i in 0..found.len() { rows.push(found.at(i).row.clone()) }
+    for i in 0..found.len() { rows.push(projected(found.at(i).row, self.kept, self.dropped)) }
     return Ok(move rows)
+  }
+
+  /// Rows with `fields` (comma separated) and the id, nothing else.
+  fn only(view self, fields: view String) -> Query {
+    var next = self.copy()
+    next.kept = named_fields(fields)
+    return move next
+  }
+
+  /// Rows without `fields` (comma separated); Django's `defer`, a word the language keeps for itself. The id stays.
+  fn defer_fields(view self, fields: view String) -> Query {
+    var next = self.copy()
+    let more = named_fields(fields)
+    for i in 0..more.len() { next.dropped.push(more.at(i).clone()) }
+    return move next
+  }
+
+  /// The rows of either query, each once, in the order of the first and then of the second. Both are of one model.
+  fn union(view self, other: view Query) -> Result<List<Row>, String> {
+    self.same_model(other)?
+    var out = self.all()?
+    var seen = Set<Int>.new()
+    for i in 0..out.len() { seen.insert(out.at(i).id) }
+    let more = other.all()?
+    for i in 0..more.len() {
+      if !seen.contains(more.at(i).id) { out.push(more.at(i).clone()) }
+    }
+    return Ok(move out)
+  }
+
+  /// The rows of this query that the other also gives, in the order of this one.
+  fn intersection(view self, other: view Query) -> Result<List<Row>, String> { return self.combined(other, true) }
+
+  /// The rows of this query that the other does not give.
+  fn difference(view self, other: view Query) -> Result<List<Row>, String> { return self.combined(other, false) }
+
+  fn combined(view self, other: view Query, wanted: Bool) -> Result<List<Row>, String> {
+    self.same_model(other)?
+    var there = Set<Int>.new()
+    let theirs = other.all()?
+    for i in 0..theirs.len() { there.insert(theirs.at(i).id) }
+    let mine = self.all()?
+    var out = List<Row>.new()
+    for i in 0..mine.len() {
+      if there.contains(mine.at(i).id) == wanted { out.push(mine.at(i).clone()) }
+    }
+    return Ok(move out)
+  }
+
+  fn same_model(view self, other: view Query) -> Result<Bool, String> {
+    if !self.model.eq(other.model) { return Err("{self.model} rows cannot be combined with {other.model} rows") }
+    return Ok(true)
+  }
+
+  /// Hands the rows to `visit` one at a time, reading `chunk` of them from the database at once, until it gives
+  /// false. Returns how many it saw. Rows written while it goes are seen if they sort after the last one read.
+  fn iterator(view self, chunk: Int, visit: view fn(view Row) -> Result<Bool, String>) -> Result<Int, String> {
+    var cursor = String.new()
+    var skip = self.skip
+    var seen = 0
+    while self.most < 0 || seen < self.most {
+      let page = self.page_after(cursor, chunk)?
+      for i in 0..page.rows.len() {
+        if skip > 0 {
+          skip = skip - 1
+          continue
+        }
+        if self.most >= 0 && seen >= self.most { return Ok(seen) }
+        seen = seen + 1
+        if !visit(page.rows.at(i))? { return Ok(seen) }
+      }
+      if page.next.is_empty() { break }
+      cursor = page.next.clone()
+    }
+    return Ok(seen)
+  }
+
+  /// Writes to each row what `change` makes of it, as `update` with `F` expressions: the rows are read and written
+  /// in one commit, so that no change made meanwhile is lost. Returns how many rows changed.
+  fn update_with(view self, change: shared fn(view Row) -> List<(String, String)>) -> Result<Int, String> {
+    let changed = Atomic<Int>.new(0)
+    let _ = self.database.atomic(|tx| {
+      var again = self.copy()
+      again.database = tx.handle()
+      again.kept.clear()
+      again.dropped.clear()
+      let rows = again.all()?
+      var written = 0
+      for i in 0..rows.len() {
+        let pairs = change(rows.at(i))
+        if pairs.is_empty() { continue }
+        match tx.update(self.model, rows.at(i).id, pairs) {
+          Ok(_) => { written = written + 1 }
+          Err(errors) => { return Err("{self.model} {rows.at(i).id}: {validation.display(errors)}") }
+        }
+      }
+      changed.store(written)
+      return Ok(true)
+    })?
+    return Ok(changed.load())
   }
 
   /// Cursor pagination: up to `size` rows after the position `cursor` names ("" for the first page), in the
@@ -3387,7 +3656,7 @@ impl Query {
         page.next = encode_cursor(self.order, last.keys, last.row.id)
         break
       }
-      page.rows.push(found.at(i).row.clone())
+      page.rows.push(projected(found.at(i).row, self.kept, self.dropped))
     }
     return Ok(move page)
   }
@@ -3487,7 +3756,10 @@ impl Query {
 
   /// One column of the rows.
   fn values(view self, field_name: view String) -> Result<List<String>, String> {
-    let rows = self.all()?
+    var whole = self.copy()
+    whole.kept.clear()
+    whole.dropped.clear()
+    let rows = whole.all()?
     var out = List<String>.new()
     for i in 0..rows.len() { out.push(rows.at(i).text(field_name)) }
     return Ok(move out)
@@ -3549,7 +3821,10 @@ impl Query {
 
   // like `values`, refusing a name the rows do not have
   fn column(view self, field_name: view String) -> Result<List<String>, String> {
-    let rows = self.all()?
+    var whole = self.copy()
+    whole.kept.clear()
+    whole.dropped.clear()
+    let rows = whole.all()?
     var out = List<String>.new()
     for i in 0..rows.len() {
       if field_name.eq("id") { out.push("{rows.at(i).id}") } else {
@@ -3590,7 +3865,10 @@ impl Query {
   /// The rows gathered by their value of `field_name`, in the order the values appear; ask each group for its
   /// `count`, `sum` or `average`.
   fn group_by(view self, field_name: view String) -> Result<List<Group>, String> {
-    let rows = self.all()?
+    var whole = self.copy()
+    whole.kept.clear()
+    whole.dropped.clear()
+    let rows = whole.all()?
     let keys = self.column(field_name)?
     var places = Map<String, Int>.new()
     var groups = List<Group>.new()
@@ -3898,6 +4176,7 @@ fn satisfies(found: view String, lookup: view String, wanted: view String, numer
   if lookup.eq("istartswith") { return found.to_lower().starts_with(wanted.to_lower()) }
   if lookup.eq("iendswith") { return found.to_lower().ends_with(wanted.to_lower()) }
   if lookup.eq("regex") { return regex.is_match(wanted, found) }
+  if lookup.eq("iregex") { return regex.is_match(lower_pattern(wanted), found.to_lower()) }
   if lookup.eq("year") { return part_of_day(found, 0, 4, wanted) }
   if lookup.eq("month") { return part_of_day(found, 5, 7, wanted) }
   if lookup.eq("day") { return part_of_day(found, 8, 10, wanted) }
@@ -4313,6 +4592,12 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
         Err(problem) => { return Err("{query.model}: '{clause.value}' is not a pattern: {problem}") }
       }
     }
+    if lookup.eq("iregex") {
+      match regex.check(lower_pattern(clause.value)) {
+        Ok(_) => {}
+        Err(problem) => { return Err("{query.model}: '{clause.value}' is not a pattern: {problem}") }
+      }
+    }
     var value = clause.value.clone()
     var numeric = 0
     var target: Option<Field> = None
@@ -4338,7 +4623,7 @@ fn run_query(state: view State, query: view Query) -> Result<List<Sorted>, Strin
           let parts = clause.value.split(",")
           for k in 0..parts.len() { items.push(comparable(spec, String.from(parts.at(k)))) }
           value = items.join(",")
-        } else if operator(lookup) && !lookup.eq("isnull") && !lookup.contains("contains") && !lookup.ends_with("with") && !lookup.eq("regex") {
+        } else if operator(lookup) && !lookup.eq("isnull") && !lookup.contains("contains") && !lookup.ends_with("with") && !lookup.eq("regex") && !lookup.eq("iregex") {
           value = comparable(spec, clause.value)
         }
       }

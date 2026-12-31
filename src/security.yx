@@ -1,6 +1,7 @@
 // The response headers of Django's SecurityMiddleware, XFrameOptionsMiddleware and CSP settings.
 import std.hash
 import std.http.server
+import std.time
 
 pub struct Policy {
   /// `X-Content-Type-Options: nosniff`
@@ -172,4 +173,170 @@ pub fn conditional(req: view server.Request, answer: mut server.Response) {
     }
     None => {}
   }
+}
+
+const DAYS: Text = "Sun Mon Tue Wed Thu Fri Sat"
+const MONTHS: Text = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec"
+
+/// A time (seconds since 1970) as an HTTP header writes it: "Sun, 06 Nov 1994 08:49:37 GMT".
+pub fn http_date(seconds: Int) -> String {
+  let at = time.utc_from_unix(seconds)
+  // 1970-01-01 was a Thursday
+  let weekday = ((seconds / 86400 + 4) % 7 + 7) % 7
+  let days = String.from(DAYS).split(" ")
+  let months = String.from(MONTHS).split(" ")
+  let day = if at.day < 10 { "0{at.day}" } else { "{at.day}" }
+  let hour = if at.hour < 10 { "0{at.hour}" } else { "{at.hour}" }
+  let minute = if at.minute < 10 { "0{at.minute}" } else { "{at.minute}" }
+  let second = if at.second < 10 { "0{at.second}" } else { "{at.second}" }
+  return "{days.at(weekday)}, {day} {months.at(at.month - 1)} {at.year} {hour}:{minute}:{second} GMT"
+}
+
+fn number_of(text: view String) -> Int {
+  var out = 0
+  if text.is_empty() || text.len() > 9 { return -1 }
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b < 48 || b > 57 { return -1 }
+    out = out * 10 + b - 48
+  }
+  return out
+}
+
+// the seconds of a date written as `http_date` writes it, None for anything else
+fn read_date(text: view String) -> Option<Int> {
+  if text.len() != 29 || !text.ends_with(" GMT") { return Option<Int>.None }
+  let day = number_of(String.from(text.slice(5, 7)))
+  let month = String.from(MONTHS).split(" ").index_of(String.from(text.slice(8, 11))) + 1
+  let year = number_of(String.from(text.slice(12, 16)))
+  let hour = number_of(String.from(text.slice(17, 19)))
+  let minute = number_of(String.from(text.slice(20, 22)))
+  let second = number_of(String.from(text.slice(23, 25)))
+  if day < 1 || day > 31 || month < 1 || year < 1970 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 { return Option<Int>.None }
+  let y = if month <= 2 { year - 1 } else { year }
+  let era = y / 400
+  let of_era = y - era * 400
+  let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+  let days = era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+  return Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+/// As the `condition` decorator, before a view does its work: `etag` is the current entity tag of what the address
+/// shows (with its quotes, "" for none) and `modified` when it last changed (seconds since 1970, 0 for unknown).
+/// Some(answer) when the view need not run: a 304 for a visitor that has this version, a 412 for a change asked
+/// over another version (`If-Match`, `If-Unmodified-Since`). Give the answer of the view the same validators with
+/// `validated`.
+pub fn condition(req: view server.Request, etag: view String, modified: Int) -> Option<server.Response> {
+  let safe = req.method.eq("GET") || req.method.eq("HEAD")
+  var failed = false
+  match server.header(req, "if-match") {
+    // only a strong tag matches here
+    Some(sent) => {
+      var found = String.from(sent.trim()).eq("*") && !etag.is_empty()
+      let parts = sent.split(",")
+      for i in 0..parts.len() { if !etag.is_empty() && !etag.starts_with("W/") && etag.eq(String.from(parts.at(i).trim())) { found = true } }
+      failed = !found
+    }
+    None => {
+      match server.header(req, "if-unmodified-since") {
+        Some(sent) => {
+          match read_date(sent) {
+            Some(since) => { failed = modified > since }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  if failed { return Some(server.empty(412)) }
+  var unchanged = false
+  match server.header(req, "if-none-match") {
+    Some(sent) => {
+      var tag = String.from(etag)
+      if tag.starts_with("W/") { tag = String.from(tag.slice(2, tag.len())) }
+      let matched = !tag.is_empty() && listed(sent, tag)
+      if matched && !safe { return Some(server.empty(412)) }
+      unchanged = matched
+    }
+    None => {
+      if safe && modified > 0 {
+        match server.header(req, "if-modified-since") {
+          Some(sent) => {
+            match read_date(sent) {
+              Some(since) => { unchanged = modified <= since }
+              None => {}
+            }
+          }
+          None => {}
+        }
+      }
+    }
+  }
+  if !unchanged { return Option<server.Response>.None }
+  var answer = server.empty(304)
+  validated(answer, etag, modified)
+  return Some(move answer)
+}
+
+/// Set `ETag` and `Last-Modified` on an answer, as the `etag` and `last_modified` decorators.
+pub fn validated(answer: mut server.Response, etag: view String, modified: Int) {
+  if !etag.is_empty() { replace_header(answer, "ETag", etag) }
+  if modified > 0 { replace_header(answer, "Last-Modified", http_date(modified)) }
+}
+
+/// Answers a `Range: bytes=..` request with that part of a 200 (206), as for a download resumed or a video sought:
+/// 416 when it starts past the end. Several ranges at once, and `If-Range` with another tag, get the whole answer.
+pub fn ranged(req: view server.Request, answer: mut server.Response) {
+  if !req.method.eq("GET") || answer.status != 200 { return }
+  replace_header(answer, "Accept-Ranges", "bytes")
+  let wanted = match server.header(req, "range") {
+    Some(found) => { move found }
+    None => { return }
+  }
+  match server.header(req, "if-range") {
+    Some(tag) => {
+      var same = false
+      for i in 0..answer.headers.len() {
+        if answer.headers.at(i).0.to_lower().eq("etag") && answer.headers.at(i).1.eq(tag) && !tag.starts_with("W/") { same = true }
+      }
+      if !same { return }
+    }
+    None => {}
+  }
+  if !wanted.starts_with("bytes=") || wanted.contains(",") { return }
+  let spec = String.from(wanted.slice(6, wanted.len()).trim())
+  let dash = spec.find("-")
+  if dash < 0 { return }
+  let size = answer.body.len()
+  let left = String.from(spec.slice(0, dash))
+  let right = String.from(spec.slice(dash + 1, spec.len()))
+  var from = 0
+  var to = size - 1
+  if left.is_empty() {
+    // the last `right` bytes
+    let count = number_of(right)
+    if count < 0 { return }
+    from = if count >= size { 0 } else { size - count }
+    if count == 0 { from = size }
+  } else {
+    from = number_of(left)
+    if from < 0 { return }
+    if !right.is_empty() {
+      let last = number_of(right)
+      if last < from { return }
+      if last < to { to = last }
+    }
+  }
+  if from >= size {
+    answer.status = 416
+    answer.body = String.new()
+    replace_header(answer, "Content-Range", "bytes */{size}")
+    return
+  }
+  var part = String.new()
+  for i in from..to + 1 { part.push_byte(answer.body.byte(i)) }
+  answer.status = 206
+  answer.body = move part
+  replace_header(answer, "Content-Range", "bytes {from}-{to}/{size}")
 }

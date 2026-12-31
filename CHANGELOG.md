@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Templates: the tags `static`, `regroup`, `ifchanged`, `spaceless`, `filter`, `templatetag`, `widthratio`, `lorem`,
+  `load` and `debug`; the filters `escapejs`, `urlize`, `urlizetrunc`, `iriencode`, `dictsort`, `dictsortreversed`,
+  `unordered_list`, `random`, `linenumbers`, `addslashes`, `center`, `ljust`, `rjust`, `wordwrap`, `make_list`,
+  `get_digit`, `stringformat`, `length_is` and `time`; more letters for `date`.
+- Queries: `only`, `defer_fields`, `union`, `intersection`, `difference`, `iterator`, `update_with` and the lookup
+  `iregex`.
+- Models: `Database.validator`, `check_constraint` and `default_order`.
+- Views: `edit.list_view` and `detail_view` over templates, `App.cache_page`, `security.condition`, `validated`,
+  `http_date` and `ranged`.
+
 ## 1.8.0
 
 - Templates: `{{ block.super }}`, `{% include 'x' with a=b only %}`, `{% autoescape off %}`, `{% now 'Y' %}` and the

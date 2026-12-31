@@ -109,9 +109,11 @@ db: Database.fn applied(view self) -> List<String>
 db: Database.fn atomic(view self, work: view fn(view Database) -> Result<Bool, String>) -> Result<Bool, String>
 db: Database.fn bulk_create(view self, model: view String, rows: view List<List<(String, String)>>) -> Result<List<Int>, String>
 db: Database.fn bulk_update(view self, model: view String, changes: view List<(Int, List<(String, String)>)>) -> Result<Int, String>
+db: Database.fn check_constraint(view self, model: view String, message: view String, holds: shared fn(view Row) -> Bool)
 db: Database.fn compact(view self) -> Result<Bool, String>
 db: Database.fn compact_after(view self, lines: Int)
 db: Database.fn count(view self, model: view String) -> Int
+db: Database.fn default_order(view self, model: view String, fields: view String)
 db: Database.fn delete(view self, model: view String, id: Int) -> Result<Bool, String>
 db: Database.fn dump(view self) -> String
 db: Database.fn fields(view self, model: view String) -> List<Field>
@@ -140,6 +142,7 @@ db: Database.fn uniques(view self, model: view String) -> List<String>
 db: Database.fn unlink(view self, owner: view String, name: view String, id: Int, target: Int) -> Result<Bool, String>
 db: Database.fn update(view self, model: view String, id: Int, pairs: view List < (String, String) >) -> Result<Int, validation.Errors>
 db: Database.fn update_or_create(view self, model: view String, lookup: view List<(String, String)>, defaults: view List<(String, String)>) -> Result<Saved, String>
+db: Database.fn validator(view self, model: view String, field_name: view String, run: shared fn(view String) -> Option<String>)
 db: Field.fn auto_now(view self) -> Field
 db: Field.fn auto_now_add(view self) -> Field
 db: Field.fn cascade(view self) -> Field
@@ -177,8 +180,11 @@ db: Query.fn annotate_min(view self, name: view String, relation: view String, f
 db: Query.fn annotate_sum(view self, name: view String, relation: view String, field_name: view String) -> Query
 db: Query.fn average(view self, field_name: view String) -> Result<Option<Float>, String>
 db: Query.fn column(view self, field_name: view String) -> Result<List<String>, String>
+db: Query.fn combined(view self, other: view Query, wanted: Bool) -> Result<List<Row>, String>
 db: Query.fn count(view self) -> Int
+db: Query.fn defer_fields(view self, fields: view String) -> Query
 db: Query.fn delete(view self) -> Result<Int, String>
+db: Query.fn difference(view self, other: view Query) -> Result<List<Row>, String>
 db: Query.fn distinct_values(view self, field_name: view String) -> Result<List<String>, String>
 db: Query.fn earliest(view self, field_name: view String) -> Result<Option<Row>, String>
 db: Query.fn exclude(view self, path: view String, value: view String) -> Query
@@ -192,6 +198,8 @@ db: Query.fn group_count(view self, group: view String) -> Result<List<(String, 
 db: Query.fn group_sum(view self, group: view String, field_name: view String) -> Result<List<(String, Int)>, String>
 db: Query.fn in_bulk(view self, ids: view List<Int>) -> Result<List<Row>, String>
 db: Query.fn increment(view self, field_name: view String, delta: Int) -> Result<Int, String>
+db: Query.fn intersection(view self, other: view Query) -> Result<List<Row>, String>
+db: Query.fn iterator(view self, chunk: Int, visit: view fn(view Row) -> Result<Bool, String>) -> Result<Int, String>
 db: Query.fn last(view self) -> Result<Option<Row>, String>
 db: Query.fn latest(view self, field_name: view String) -> Result<Option<Row>, String>
 db: Query.fn limit(view self, most: Int) -> Query
@@ -200,15 +208,19 @@ db: Query.fn min(view self, field_name: view String) -> Result<Option<Int>, Stri
 db: Query.fn note(view self, name: view String, relation: view String, kind: view String, field_name: view String) -> Query
 db: Query.fn numbers(view self, field_name: view String) -> Result<List<Int>, String>
 db: Query.fn offset(view self, skip: Int) -> Query
+db: Query.fn only(view self, fields: view String) -> Query
 db: Query.fn order_by(view self, fields: view String) -> Query
 db: Query.fn page_after(view self, cursor: view String, size: Int) -> Result<CursorPage, String>
 db: Query.fn prefetch_related(view self, relation: view String) -> Query
 db: Query.fn reverse(view self) -> Query
+db: Query.fn same_model(view self, other: view Query) -> Result<Bool, String>
 db: Query.fn select_related(view self, reference: view String) -> Query
 db: Query.fn sum(view self, field_name: view String) -> Result<Int, String>
 db: Query.fn sum_decimal(view self, field_name: view String) -> Result<String, String>
 db: Query.fn sum_float(view self, field_name: view String) -> Result<Float, String>
+db: Query.fn union(view self, other: view Query) -> Result<List<Row>, String>
 db: Query.fn update(view self, pairs: view List<(String, String)>) -> Result<Int, String>
+db: Query.fn update_with(view self, change: shared fn(view Row) -> List<(String, String)>) -> Result<Int, String>
 db: Query.fn values(view self, field_name: view String) -> Result<List<String>, String>
 db: Query.fn values_list(view self, fields: view String) -> Result<List<List<String>>, String>
 db: Query.fn where_q(view self, condition: view Q) -> Query
@@ -257,7 +269,9 @@ db: struct Row
 db: struct Saved
 edit: fn create_view(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, include: view List<String>, done: view String) -> server.Response
 edit: fn delete_view(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, id: Int, done: view String) -> server.Response
+edit: fn detail_view(database: view db.Database, pages: view templates.Templates, template_name: view String, request: view server.Request, model: view String, id: Int) -> server.Response
 edit: fn list_or_404(query: view db.Query) -> Result<List<db.Row>, server.Response>
+edit: fn list_view(query: view db.Query, pages: view templates.Templates, template_name: view String, request: view server.Request, per_page: Int) -> server.Response
 edit: fn object_or_404(query: view db.Query) -> Result<db.Row, server.Response>
 edit: fn update_view(database: view db.Database, accounts: view auth.Auth, request: view server.Request, model: view String, id: Int, include: view List<String>, done: view String) -> server.Response
 feeds: Feed.fn add(mut self, entry: Item)
@@ -443,12 +457,16 @@ rest: struct Call
 rest: struct Viewset
 security: fn apply(policy: view Policy, answer: mut server.Response)
 security: fn cache_control(answer: mut server.Response, value: view String)
+security: fn condition(req: view server.Request, etag: view String, modified: Int) -> Option<server.Response>
 security: fn conditional(req: view server.Request, answer: mut server.Response)
 security: fn defaults() -> Policy
 security: fn host_allowed(allowed: view List<String>, req: view server.Request) -> Bool
+security: fn http_date(seconds: Int) -> String
 security: fn never_cache(answer: mut server.Response)
 security: fn plain_http(req: view server.Request, proxy_header: view String) -> Bool
+security: fn ranged(req: view server.Request, answer: mut server.Response)
 security: fn to_https(req: view server.Request, host: view String) -> server.Response
+security: fn validated(answer: mut server.Response, etag: view String, modified: Int)
 security: fn vary(answer: mut server.Response, headers: view String)
 security: struct Policy
 sitemaps: Sitemap.fn add(mut self, path: view String)
@@ -605,7 +623,9 @@ template_engine: Templates.fn add(mut self, name: view String, source: view Stri
 template_engine: Templates.fn filter(mut self, name: view String, run: shared fn(view String, view String) -> String) -> Bool
 template_engine: Templates.fn has_custom(view self, name: view String) -> Bool
 template_engine: Templates.fn html_tag(mut self, name: view String, run: shared fn(view List<String>) -> String) -> Bool
+template_engine: Templates.fn static_address(view self, name: view String) -> String
 template_engine: Templates.fn tag(mut self, name: view String, run: shared fn(view List<String>) -> String) -> Bool
+template_engine: Templates.fn use_static(mut self, files: view staticfiles.Static)
 template_engine: fn escape(s: view String) -> String
 template_engine: fn quote(s: view String) -> String
 template_engine: fn render(templates: view Templates, name: view String, data: json.Value, links: view List<Link>) -> Result<String, String>
@@ -669,6 +689,7 @@ validators: fn validate(errors: mut validation.Errors, field: view String, value
 views: fn detail<R: Clone>(rows: view models.QuerySet<R>, project: view fn(view R) -> json.Value) -> server.Response
 views: fn list<R>(rows: view models.QuerySet<R>, project: view fn(view R) -> json.Value) -> server.Response
 yurt: App.fn allow_hosts(mut self, hosts: view List<String>)
+yurt: App.fn cache_page(mut self, prefix: view String, seconds: Int)
 yurt: App.fn channel(mut self, path: view String, consumer: channels.Consumer)
 yurt: App.fn conditional_get(mut self)
 yurt: App.fn error_page(mut self, status: Int, page: shared fn(view S, view server.Request) -> Response)

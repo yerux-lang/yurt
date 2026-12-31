@@ -16,6 +16,7 @@ import urls
 import std.json
 import std.http.server
 import std.net
+import std.time
 import std.websocket
 
 pub type Response = server.Response
@@ -183,6 +184,37 @@ pub struct App<S> {
   https: Option<(String, String)>,
   /// answer a GET with an ETag and a 304 when the visitor has the page
   etags: Bool,
+  /// the addresses `cache_page` keeps the answers of (path prefix, milliseconds), and what it keeps
+  cached: List<(String, Int)>,
+  pages_kept: Shared<Locked<Map<String, KeptPage>>>,
+}
+
+struct KeptPage { headers: List<(String, String)>, body: String, expires_ms: Int }
+
+derive Clone for KeptPage
+
+const MOST_PAGES = 1000
+const MOST_PAGE_BYTES = 1048576
+
+// the key a request's page is kept under, "" when it must not be kept: only visitors that send neither cookies nor
+// credentials share pages
+fn page_key(req: view server.Request) -> String {
+  if !req.method.eq("GET") || server.header(req, "cookie").is_some() || server.header(req, "authorization").is_some() { return String.new() }
+  return "{server.header(req, "host").unwrap_or(String.new())} {req.target}"
+}
+
+// whether an answer is the same for every such visitor
+fn shareable(answer: view Response) -> Bool {
+  if answer.status != 200 || answer.body.len() > MOST_PAGE_BYTES { return false }
+  for i in 0..answer.headers.len() {
+    let name = answer.headers.at(i).0.to_lower()
+    if name.eq("set-cookie") || name.eq("vary") { return false }
+    if name.eq("cache-control") {
+      let value = answer.headers.at(i).1.to_lower()
+      if value.contains("private") || value.contains("no-store") || value.contains("no-cache") { return false }
+    }
+  }
+  return true
 }
 
 fn first_options() -> accounts.Options {
@@ -204,6 +236,7 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
     account_options: first_options(),
     apis: List<rest.Api>.new(), sockets: List<(String, channels.Consumer)>.new(), most_sockets: 32, moved: false, pages: false,
     hosts: List<String>.new(), https: None, etags: false,
+    cached: List<(String, Int)>.new(), pages_kept: Shared.new(Locked.new(Map<String, KeptPage>.new())),
   }
 }
 
@@ -362,7 +395,44 @@ fn serve_request<S>(app: view App<S>, req: view server.Request) -> Response {
       return rest.handle(api, app.services.database, app.roles, app.services.accounts, app.services.channels, user, req)
     }
   }
-  return dispatch(app, req, move user)
+  var keep_ms = 0
+  for i in 0..app.cached.len() {
+    if covered(app.cached.at(i).0, req.raw_path) { keep_ms = app.cached.at(i).1 }
+  }
+  let key = if keep_ms > 0 { page_key(req) } else { String.new() }
+  if key.is_empty() { return dispatch(app, req, move user) }
+  let now = time.monotonic_ns() / 1000000
+  let wanted = key.clone()
+  let found = app.pages_kept.get().with(|kept| {
+    let at = kept.find(wanted)
+    if at < 0 || kept.vals.at(at).expires_ms <= now { return Option<KeptPage>.None }
+    return Some(kept.vals.at(at).clone())
+  })
+  match found {
+    Some(page) => {
+      var answer = server.empty(200)
+      answer.headers = page.headers.clone()
+      answer.body = page.body.clone()
+      return move answer
+    }
+    None => {}
+  }
+  let answer = dispatch(app, req, move user)
+  if shareable(answer) {
+    let page = KeptPage { headers: answer.headers.clone(), body: answer.body.clone(), expires_ms: now + keep_ms }
+    app.pages_kept.get().with(|kept| {
+      // full: start over rather than grow without end
+      if kept.len() >= MOST_PAGES && kept.find(wanted) < 0 {
+        while kept.len() > 0 {
+          let first = kept.keys.at(0).clone()
+          let _ = kept.remove(first)
+        }
+      }
+      kept.insert(wanted.clone(), page.clone())
+      return 0
+    })
+  }
+  return move answer
 }
 
 impl < S > App<S> {
@@ -386,6 +456,13 @@ impl < S > App<S> {
   fn error_page(mut self, status: Int, page: shared fn(view S, view server.Request) -> Response) {
     self.statuses.push(status)
     self.error_pages.push(move page)
+  }
+
+  /// As `cache_page`: keep for `seconds` the 200 answers to GETs under `prefix` and give them again without running
+  /// the view. The login and permission rules are checked first. A request with cookies or `Authorization`, and an
+  /// answer that sets a cookie, has `Vary` or forbids it in `Cache-Control`, is never kept.
+  fn cache_page(mut self, prefix: view String, seconds: Int) {
+    if seconds > 0 && seconds <= 31536000 { self.cached.push((prefix.clone(), seconds * 1000)) }
   }
 
   /// Serve static files, before the routes and the request hooks.

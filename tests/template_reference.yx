@@ -111,7 +111,7 @@ test "reference syntax, group 4" {
   wrong = wrong + check("{{{{ xs|join('-') }}}}", "", true)
   wrong = wrong + check("{{% include 'none' %}}", "", true)
   wrong = wrong + check("{{% url 'x' %}}", "", true)
-  wrong = wrong + check("{{% load static %}}", "", true)
+  wrong = wrong + check("{{% load static %}}", "", false)
   wrong = wrong + check("{{{{ u|linebreaksbr }}}}", "&lt;i&gt;", false)
   wrong = wrong + check("{{{{ t and u|safe }}}}", "&lt;i&gt;", false)
   wrong = wrong + check("{{{{ u|default:'x'|safe }}}}", "<i>", false)
