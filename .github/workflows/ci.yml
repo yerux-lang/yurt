@@ -6,8 +6,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    # a whole run takes about 75 minutes; stop one that hangs
-    timeout-minutes: 180
+    # check.sh in four parts, one per machine; stop one that hangs
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     env:
       YERUX_VERSION: ${{ vars.YERUX_VERSION || '3.11.0' }}
     steps:
@@ -20,4 +24,6 @@ jobs:
       - name: Install SQLite runtime for the optional Polls adapter
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-0
       - name: Test the package and examples
+        env:
+          YURT_CHECK_SHARD: ${{ matrix.part }}/4
         run: bash check.sh
