@@ -80,8 +80,16 @@ cache: Cache.fn incr(view self, key: view String, delta: Int) -> Option<Int>
 cache: Cache.fn set(view self, key: view String, value: view String, ttl_ms: Int)
 cache: Cache.fn set_many(view self, pairs: view List<(String, String)>, ttl_ms: Int)
 cache: Cache.fn touch(view self, key: view String, ttl_ms: Int) -> Bool
+cache: FileCache.fn clear(view self)
+cache: FileCache.fn delete(view self, key: view String) -> Bool
+cache: FileCache.fn file(view self, key: view String) -> String
+cache: FileCache.fn get(view self, key: view String) -> Option<String>
+cache: FileCache.fn has_key(view self, key: view String) -> Bool
+cache: FileCache.fn set(view self, key: view String, value: view String, ttl_ms: Int) -> Result<Bool, String>
 cache: fn cache(max_entries: Int) -> Cache
+cache: fn file_cache(directory: view String) -> Result<FileCache, String>
 cache: struct Cache
+cache: struct FileCache
 channels: Connection.fn join(view self, group: view String)
 channels: Connection.fn leave(view self, group: view String)
 channels: Connection.fn publish(view self, group: view String, message: view String) -> Int
@@ -156,7 +164,7 @@ db: Field.fn with_default(view self, value: view String) -> Field
 db: Group.fn average(view self, field_name: view String) -> Result<Option<Float>, String>
 db: Group.fn count(view self) -> Int
 db: Group.fn sum(view self, field_name: view String) -> Result<Int, String>
-db: Kind = Text, LongText, Integer, Boolean, Email, Choice, Reference, Password, Date, DateTime, Decimal, Uuid, Json, Float
+db: Kind = Text, LongText, Integer, Boolean, Email, Choice, Reference, Password, Date, DateTime, Decimal, Uuid, Json, Float, Url, Slug, IpAddress, Time, Duration, Binary
 db: Op.AddField(String, Field)
 db: Op.AddIndex(String, String)
 db: Op.AddUnique(String, String)
@@ -234,15 +242,18 @@ db: Signal = PreSave, PostSave, PreDelete, PostDelete, LinksChanged, PostMigrate
 db: enum Kind
 db: enum Op
 db: enum Signal
+db: fn binary(name: view String) -> Field
 db: fn boolean(name: view String) -> Field
 db: fn check_value(spec: view Field, input: view String) -> Result<String, String>
 db: fn choice(name: view String, choices: List<String>) -> Field
 db: fn date(name: view String) -> Field
 db: fn datetime(name: view String) -> Field
 db: fn decimal(name: view String, digits: Int, places: Int) -> Field
+db: fn duration(name: view String) -> Field
 db: fn email(name: view String) -> Field
 db: fn float(name: view String) -> Field
 db: fn integer(name: view String) -> Field
+db: fn ip_address(name: view String) -> Field
 db: fn json_data(name: view String) -> Field
 db: fn long_text(name: view String) -> Field
 db: fn memory() -> Database
@@ -254,8 +265,11 @@ db: fn open_sql(file: view String) -> Result<Database, String>
 db: fn password(name: view String) -> Field
 db: fn q(path: view String, value: view String) -> Q
 db: fn reference(name: view String, target: view String) -> Field
+db: fn slug(name: view String) -> Field
 db: fn test_database() -> Database
 db: fn text(name: view String) -> Field
+db: fn time_of_day(name: view String) -> Field
+db: fn url(name: view String) -> Field
 db: fn uuid(name: view String) -> Field
 db: struct CursorPage
 db: struct Database
@@ -319,6 +333,7 @@ history: fn migration() -> db.Migration
 history: fn record(database: view db.Database, user: view String, model: view String, row_id: Int, action: view String, note: view String) -> Result<Bool, String>
 i18n: Catalog.fn add(mut self, language: view String, key: view String, text: view String)
 i18n: Catalog.fn format(view self, language: view String, key: view String, values: view List<(String, String)>) -> String
+i18n: Catalog.fn language_of(view self, req: view server.Request) -> String
 i18n: Catalog.fn load(mut self, language: view String, source: view String) -> Result<Bool, String>
 i18n: Catalog.fn negotiate(view self, accept: view String) -> String
 i18n: Catalog.fn plural(view self, language: view String, key: view String, count: Int) -> String
@@ -353,6 +368,10 @@ mail: Backend.SmtpTls(String, Int, String, String)
 mail: Mailer.fn handle(view self) -> Mailer
 mail: Mailer.fn outbox(view self) -> List<String>
 mail: Mailer.fn send(view self, mail: view Message) -> Result<Bool, String>
+mail: Mailer.fn send_all(view self, mails: view List<Message>) -> Result<Int, String>
+mail: Message.fn add_bcc(mut self, address: view String)
+mail: Message.fn add_cc(mut self, address: view String)
+mail: Message.fn add_reply_to(mut self, address: view String)
 mail: Message.fn attach(mut self, name: view String, media_type: view String, data: view String)
 mail: enum Backend
 mail: fn mailer(backend: Backend) -> Mailer
@@ -648,6 +667,9 @@ testing: Client.fn set_header(mut self, name: view String, value: view String)
 testing: Client.fn submit(mut self, target: view String, pairs: view List<(String, String)>) -> Result<server.Response, String>
 testing: Client.fn upload(mut self, form_page: view String, target: view String, pairs: view List<(String, String)>, field: view String, filename: view String, data: view String) -> Result<server.Response, String>
 testing: Client.fn use_cookie(mut self, cookie: view String)
+testing: fn assert_contains(answer: view server.Response, text: view String)
+testing: fn assert_not_contains(answer: view server.Response, text: view String)
+testing: fn assert_redirects(answer: view server.Response, location: view String)
 testing: fn client<S>(site: yurt.App<S>) -> Client<S>
 testing: fn csrf_token(answer: view server.Response) -> Option<String>
 testing: fn header(answer: view server.Response, name: view String) -> Option<String>
@@ -663,6 +685,7 @@ urls: Urls.fn resolve(view self, raw_path: view String) -> Option<Resolution>
 urls: Urls.fn reverse(view self, name: view String, args: view List < (String, String) >) -> Result<String, String>
 urls: Urls.fn url(view self, name: view String) -> Result<String, String>
 urls: fn conf() -> Urls
+urls: fn matched(name: view String, params: view List<(String, String)>) -> Resolution
 urls: struct Resolution
 urls: struct Urls
 validators: Rule.Decimal(Int)
@@ -689,16 +712,19 @@ validators: fn validate(errors: mut validation.Errors, field: view String, value
 views: fn detail<R: Clone>(rows: view models.QuerySet<R>, project: view fn(view R) -> json.Value) -> server.Response
 views: fn list<R>(rows: view models.QuerySet<R>, project: view fn(view R) -> json.Value) -> server.Response
 yurt: App.fn allow_hosts(mut self, hosts: view List<String>)
+yurt: App.fn append_slash(mut self)
 yurt: App.fn cache_page(mut self, prefix: view String, seconds: Int)
 yurt: App.fn channel(mut self, path: view String, consumer: channels.Consumer)
 yurt: App.fn conditional_get(mut self)
 yurt: App.fn error_page(mut self, status: Int, page: shared fn(view S, view server.Request) -> Response)
+yurt: App.fn gzip(mut self)
 yurt: App.fn install(mut self, database: db.Database, roles: accounts.Roles, admin: autoadmin.Site)
 yurt: App.fn limit_connections(mut self, most: Int)
 yurt: App.fn limit_logins(mut self, most: Int, window_ms: Int)
 yurt: App.fn mount(mut self, api: rest.Api)
 yurt: App.fn on_auth(mut self, receiver: shared fn(view accounts.AuthEvent))
 yurt: App.fn password_reset(mut self, mailer: mail.Mailer, from: view String, base: view String, minutes: Int)
+yurt: App.fn re_path(mut self, method: view String, pattern: view String, handler: shared fn(view S, view Services, view Context, view server.Request) -> Response) -> Result<Int, String>
 yurt: App.fn redirect_https(mut self, host: view String, proxy_header: view String)
 yurt: App.fn require_login(mut self, prefix: view String)
 yurt: App.fn require_permission(mut self, prefix: view String, permission: view String)
@@ -708,6 +734,7 @@ yurt: App.fn static_files(mut self, assets: staticfiles.Static)
 yurt: App.fn strict_passwords(mut self)
 yurt: App.fn use_database(mut self, database: db.Database)
 yurt: App.fn use_flatpages(mut self)
+yurt: App.fn use_locale(mut self, catalog: i18n.Catalog)
 yurt: App.fn use_redirects(mut self)
 yurt: Router.fn after_request(mut self, middleware: shared fn(view S, view server.Request, mut Response))
 yurt: Router.fn before_request(mut self, middleware: shared fn(view S, view server.Request, view Option<auth.User>) -> Option<Response>)

@@ -15,7 +15,7 @@ import std.text as stext
 import sqlorm as orm
 import formats
 
-pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password, Date, DateTime, Decimal, Uuid, Json, Float }
+pub enum Kind { Text, LongText, Integer, Boolean, Email, Choice, Reference, Password, Date, DateTime, Decimal, Uuid, Json, Float, Url, Slug, IpAddress, Time, Duration, Binary }
 
 derive Clone for Kind
 
@@ -131,6 +131,147 @@ pub fn uuid(name: view String) -> Field { return field(name, Kind.Uuid, 36) }
 /// A JSON document, stored as the text given.
 pub fn json_data(name: view String) -> Field { return field(name, Kind.Json, 20000) }
 
+/// An `http` or `https` address, as `URLField`.
+pub fn url(name: view String) -> Field { return field(name, Kind.Url, 200) }
+
+/// Letters, digits, `-` and `_`, as `SlugField`.
+pub fn slug(name: view String) -> Field { return field(name, Kind.Slug, 50) }
+
+/// An IPv4 or IPv6 address, as `GenericIPAddressField`; IPv6 is stored in lower case.
+pub fn ip_address(name: view String) -> Field { return field(name, Kind.IpAddress, 45) }
+
+/// A time of day, as `TimeField`: "HH:MM" or "HH:MM:SS", stored with its seconds.
+pub fn time_of_day(name: view String) -> Field { return field(name, Kind.Time, 8) }
+
+/// A length of time, as `DurationField`: "HH:MM:SS", "DAYS HH:MM:SS" or a number of seconds, zero or more. Stored
+/// as "DDDDDD HH:MM:SS", which orders as the lengths do.
+pub fn duration(name: view String) -> Field { return field(name, Kind.Duration, 20) }
+
+/// Bytes written in base64, as `BinaryField`; `max_length` bounds the base64 text.
+pub fn binary(name: view String) -> Field { return field(name, Kind.Binary, 20000) }
+
+fn all_in(value: view String, extra: view String) -> Bool {
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+    if extra.find(value.slice(i, i + 1)) < 0 { return false }
+  }
+  return true
+}
+
+fn web_address(value: view String) -> Bool {
+  let lower = value.to_lower()
+  var rest = String.new()
+  if lower.starts_with("http://") { rest = String.from(value.slice(7, value.len())) }
+  if lower.starts_with("https://") { rest = String.from(value.slice(8, value.len())) }
+  if rest.is_empty() { return false }
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if b <= 32 || b == 127 || b == 34 || b == 60 || b == 62 { return false }
+  }
+  var end = rest.len()
+  for mark in ["/", "?", "#"] {
+    let at = rest.find(mark)
+    if at >= 0 && at < end { end = at }
+  }
+  let host = String.from(rest.slice(0, end))
+  return !host.is_empty() && !host.starts_with(":") && !host.starts_with(".")
+}
+
+fn ipv4(value: view String) -> Bool {
+  let parts = value.split(".")
+  if parts.len() != 4 { return false }
+  for i in 0..parts.len() {
+    let part = String.from(parts.at(i))
+    var number = 0
+    if !unsigned(part) || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) || !part.parse_int(number) || number > 255 { return false }
+  }
+  return true
+}
+
+// groups of 1 to 4 hexadecimal digits, one "::" at most, an IPv4 address allowed at the end
+fn ipv6(value: view String) -> Bool {
+  let gap = value.find("::")
+  if gap >= 0 && value.slice(gap + 1, value.len()).find("::") >= 0 { return false }
+  if value.find(":") < 0 { return false }
+  let parts = value.split(":")
+  var groups = 0
+  for i in 0..parts.len() {
+    let part = String.from(parts.at(i))
+    if part.is_empty() {
+      // only the "::" may leave a part empty
+      if gap < 0 { return false }
+      continue
+    }
+    if i == parts.len() - 1 && part.find(".") >= 0 {
+      if !ipv4(part) { return false }
+      groups = groups + 2
+      continue
+    }
+    if part.len() > 4 { return false }
+    for k in 0..part.len() {
+      let b = part.byte(k)
+      if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)) { return false }
+    }
+    groups = groups + 1
+  }
+  if (value.starts_with(":") && !value.starts_with("::")) || (value.ends_with(":") && !value.ends_with("::")) { return false }
+  if gap >= 0 { return groups <= 7 }
+  return groups == 8
+}
+
+// digits alone: `digits` also takes a sign
+fn unsigned(value: view String) -> Bool { return digits(value) && !value.starts_with("-") && !value.starts_with("+") }
+
+fn padded(number: Int, width: Int) -> String {
+  var out = "{number}"
+  while out.len() < width { out = "0{out}" }
+  return move out
+}
+
+// "HH:MM" or "HH:MM:SS" as seconds after midnight
+fn clock(value: view String) -> Option<Int> {
+  let parts = value.split(":")
+  if parts.len() < 2 || parts.len() > 3 { return None }
+  var total = 0
+  for i in 0..3 {
+    var number = 0
+    if i < parts.len() {
+      let part = String.from(parts.at(i))
+      if part.len() != 2 || !unsigned(part) || !part.parse_int(number) { return None }
+    }
+    if (i == 0 && number > 23) || number > 59 { return None }
+    total = total * 60 + number
+  }
+  return Some(total)
+}
+
+fn clock_text(seconds: Int) -> String {
+  return "{padded(seconds / 3600, 2)}:{padded(seconds / 60 % 60, 2)}:{padded(seconds % 60, 2)}"
+}
+
+fn length_of_time(value: view String) -> Option<String> {
+  var total = 0
+  if unsigned(value) {
+    if value.len() > 11 || !value.parse_int(total) { return None }
+  } else {
+    var days = 0
+    var rest = value.clone()
+    let space = value.find(" ")
+    if space >= 0 {
+      let first = String.from(value.slice(0, space))
+      if !unsigned(first) || first.len() > 6 || !first.parse_int(days) { return None }
+      rest = String.from(value.slice(space + 1, value.len()))
+    }
+    match clock(rest) {
+      Some(seconds) => { total = days * 86400 + seconds }
+      None => { return None }
+    }
+  }
+  if total / 86400 > 999999 { return None }
+  return Some("{padded(total / 86400, 6)} {clock_text(total % 86400)}")
+}
+
 // the text a date, moment, decimal, UUID or JSON field stores for `value`; other kinds are not changed
 fn canonical(spec: view Field, value: view String) -> Result<String, String> {
   match spec.kind {
@@ -155,6 +296,26 @@ fn canonical(spec: view Field, value: view String) -> Result<String, String> {
       }
     }
     Kind.Json => { if json.parse(value).is_err() { return Err("enter valid JSON") } }
+    Kind.Url => { if !web_address(value) { return Err("enter a web address, as https://example.org") } }
+    Kind.Slug => { if !all_in(value, "-_") { return Err("use letters, digits, hyphens and underscores") } }
+    Kind.IpAddress => {
+      if ipv4(value) { return Ok(value.clone()) }
+      if ipv6(value) { return Ok(value.to_lower()) }
+      return Err("enter an IPv4 or IPv6 address")
+    }
+    Kind.Time => {
+      match clock(value) {
+        Some(seconds) => { return Ok(clock_text(seconds)) }
+        None => { return Err("enter a time as HH:MM or HH:MM:SS") }
+      }
+    }
+    Kind.Duration => {
+      match length_of_time(value) {
+        Some(found) => { return Ok(move found) }
+        None => { return Err("enter a duration as HH:MM:SS, DAYS HH:MM:SS or seconds") }
+      }
+    }
+    Kind.Binary => { if base64.decode(value).is_err() { return Err("enter base64") } }
     _ => {}
   }
   return Ok(value.clone())
@@ -1685,6 +1846,12 @@ fn kind_name(kind: view Kind) -> Text {
     Kind.Uuid => { return "uuid" }
     Kind.Json => { return "json" }
     Kind.Float => { return "float" }
+    Kind.Url => { return "url" }
+    Kind.Slug => { return "slug" }
+    Kind.IpAddress => { return "ip" }
+    Kind.Time => { return "time" }
+    Kind.Duration => { return "duration" }
+    Kind.Binary => { return "binary" }
   }
 }
 
@@ -1703,6 +1870,12 @@ fn kind_named(name: view String) -> Option<Kind> {
   if name.eq("uuid") { return Some(Kind.Uuid) }
   if name.eq("json") { return Some(Kind.Json) }
   if name.eq("float") { return Some(Kind.Float) }
+  if name.eq("url") { return Some(Kind.Url) }
+  if name.eq("slug") { return Some(Kind.Slug) }
+  if name.eq("ip") { return Some(Kind.IpAddress) }
+  if name.eq("time") { return Some(Kind.Time) }
+  if name.eq("duration") { return Some(Kind.Duration) }
+  if name.eq("binary") { return Some(Kind.Binary) }
   return None
 }
 

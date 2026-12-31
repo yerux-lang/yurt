@@ -13,7 +13,10 @@ import staticfiles
 import templates
 import template_engine as template
 import urls
+import std.compress
 import std.json
+import std.regex
+import i18n
 import std.http.server
 import std.net
 import std.time
@@ -185,6 +188,15 @@ pub struct App<S> {
   /// answer a GET with an ETag and a 304 when the visitor has the page
   etags: Bool,
   /// the addresses `cache_page` keeps the answers of (path prefix, milliseconds), and what it keeps
+  /// answer "/path" with a 301 to "/path/" when only the latter has a route
+  slashes: Bool,
+  /// compress answers for visitors that take gzip
+  zipped: Bool,
+  /// say the language of each answer, from this catalog
+  locale: Option<i18n.Catalog>,
+  /// (method, anchored pattern) of the `re_path` routes and, at the same place, their views
+  expressions: List<(String, String)>,
+  expression_views: List<shared fn(view S, view Services, view Context, view server.Request) -> Response>,
   cached: List<(String, Int)>,
   pages_kept: Shared<Locked<Map<String, KeptPage>>>,
 }
@@ -236,6 +248,8 @@ pub fn app<S>(state: S, sessions: auth.Auth, pages: templates.Templates, routes:
     account_options: first_options(),
     apis: List<rest.Api>.new(), sockets: List<(String, channels.Consumer)>.new(), most_sockets: 32, moved: false, pages: false,
     hosts: List<String>.new(), https: None, etags: false,
+    slashes: false, zipped: false, locale: None, expressions: List<(String, String)>.new(),
+    expression_views: List<shared fn(view S, view Services, view Context, view server.Request) -> Response>.new(),
     cached: List<(String, Int)>.new(), pages_kept: Shared.new(Locked.new(Map<String, KeptPage>.new())),
   }
 }
@@ -260,7 +274,7 @@ fn call<S>(endpoint: view Endpoint<S>, app: view App<S>, context: view Context, 
 fn dispatch<S>(app: view App<S>, req: view server.Request, user: Option<auth.User>) -> Response {
   let hit = match app.services.urls.resolve(req.raw_path) {
     Some(found) => { move found }
-    None => { return server.text(404, "no such route") }
+    None => { return expression(app, req, move user) }
   }
   var rule = String.new()
   for g in 0..app.routes.rules.len() {
@@ -302,6 +316,63 @@ fn dispatch<S>(app: view App<S>, req: view server.Request, user: Option<auth.Use
   var answer = server.empty(405)
   server.add_header(answer, "Allow", allow.join(", "))
   return move answer
+}
+
+// the `re_path` routes, tried in the order they were added
+fn expression<S>(app: view App<S>, req: view server.Request, user: Option<auth.User>) -> Response {
+  let path = server.url_decode(req.raw_path, false).unwrap_or(String.new())
+  var allow = List<String>.new()
+  for i in 0..app.expressions.len() {
+    let found = regex.captures(app.expressions.at(i).1, path)
+    if found.is_empty() || !found.at(0).eq(path) { continue }
+    let method = app.expressions.at(i).0.clone()
+    if method.eq(req.method) || (method.eq("GET") && req.method.eq("HEAD")) {
+      var params = List<(String, String)>.new()
+      for k in 1..found.len() { params.push(("{k}", found.at(k).clone())) }
+      let context = Context { route: urls.matched(app.expressions.at(i).1, params), user: move user }
+      let view_of = app.expression_views.at(i)
+      return view_of(app.state, app.services, context, req)
+    }
+    allow.push(move method)
+  }
+  if allow.is_empty() { return server.text(404, "no such route") }
+  var answer = server.empty(405)
+  server.add_header(answer, "Allow", allow.join(", "))
+  return move answer
+}
+
+// whether `Accept-Encoding` takes gzip
+fn takes_gzip(req: view server.Request) -> Bool {
+  let offered = server.header(req, "accept-encoding").unwrap_or(String.new()).to_lower().split(",")
+  for i in 0..offered.len() {
+    let parts = offered.at(i).split(";")
+    if !parts.at(0).trim().eq("gzip") { continue }
+    if parts.len() < 2 { return true }
+    let weight = String.from(parts.at(1).trim())
+    return !(weight.eq("q=0") || weight.eq("q=0.0") || weight.eq("q=0.00") || weight.eq("q=0.000"))
+  }
+  return false
+}
+
+fn compressed(req: view server.Request, answer: mut Response) {
+  if answer.status != 200 || answer.body.len() < 200 { return }
+  for i in 0..answer.headers.len() {
+    if answer.headers.at(i).0.to_lower().eq("content-encoding") { return }
+  }
+  server.add_header(answer, "Vary", "Accept-Encoding")
+  if !takes_gzip(req) { return }
+  let packed = compress.gzip(answer.body)
+  if packed.len() >= answer.body.len() { return }
+  answer.body = move packed
+  server.add_header(answer, "Content-Encoding", "gzip")
+  // the tag was that of the bytes before compressing: it is only weakly the same now
+  for i in 0..answer.headers.len() {
+    let tag = answer.headers.at(i).1.clone()
+    if answer.headers.at(i).0.to_lower().eq("etag") && !tag.starts_with("W/") {
+      let name = answer.headers.at(i).0.clone()
+      answer.headers.set(i, (move name, "W/{tag}"))
+    }
+  }
 }
 
 fn current_user<S>(app: view App<S>, req: view server.Request) -> Option<auth.User> {
@@ -464,6 +535,28 @@ impl < S > App<S> {
   fn cache_page(mut self, prefix: view String, seconds: Int) {
     if seconds > 0 && seconds <= 31536000 { self.cached.push((prefix.clone(), seconds * 1000)) }
   }
+
+  /// As `re_path`: `method` requests for a path that the regular expression `pattern` matches whole, when no
+  /// route of the router does. The view reads the groups with `context.route.param("1")`, `"2"`... The access
+  /// rules of the path apply as to any other.
+  fn re_path(mut self, method: view String, pattern: view String, handler: shared fn(view S, view Services, view Context, view server.Request) -> Response) -> Result<Int, String> {
+    let _ = regex.check(pattern)?
+    self.expressions.push((method.clone(), pattern.clone()))
+    self.expression_views.push(move handler)
+    return Ok(self.expressions.len())
+  }
+
+  /// As `APPEND_SLASH`: a GET or HEAD of a path without a route, whose path with "/" added has one, is sent there
+  /// (301, with its query).
+  fn append_slash(mut self) { self.slashes = true }
+
+  /// As `GZipMiddleware`: compress 200 answers of 200 bytes or more for visitors that accept gzip. Do not turn it
+  /// on for pages that show a secret next to text the visitor sends (the BREACH attack).
+  fn gzip(mut self) { self.zipped = true }
+
+  /// As `LocaleMiddleware`: every answer says its `Content-Language`, the one `catalog.language_of(request)`
+  /// gives, which is what a view uses for its texts.
+  fn use_locale(mut self, catalog: i18n.Catalog) { self.locale = Some(move catalog) }
 
   /// Serve static files, before the routes and the request hooks.
   fn static_files(mut self, assets: staticfiles.Static) { self.assets = move assets }
@@ -633,6 +726,14 @@ impl < S > server.Handler for App<S> {
     if at >= 0 { return refused_socket(self, req, at) }
     var answer = serve_request(self, req)
     if answer.status == 404 { fall_back(self, req, answer) }
+    if self.slashes && answer.status == 404 && !req.path.ends_with("/") && (req.method.eq("GET") || req.method.eq("HEAD")) {
+      if self.services.urls.resolve("{req.raw_path}/").is_some() {
+        var target = "{req.raw_path}/"
+        if !req.query.is_empty() { target.push_str("?{req.query}") }
+        answer = redirect(target)
+        answer.status = 301
+      }
+    }
     error_page_for(self, req, answer)
     for i in 0..self.routes.after.len() {
       let middleware = self.routes.after.at(self.routes.after.len() - i - 1)
@@ -643,6 +744,14 @@ impl < S > server.Handler for App<S> {
     }
     if self.etags { security.conditional(req, answer) }
     security.apply(self.headers, answer)
+    match self.locale {
+      Some(catalog) => {
+        server.add_header(answer, "Content-Language", catalog.language_of(req))
+        server.add_header(answer, "Vary", "Accept-Language, Cookie")
+      }
+      None => {}
+    }
+    if self.zipped { compressed(req, answer) }
     return move answer
   }
 }

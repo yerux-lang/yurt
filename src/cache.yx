@@ -1,4 +1,8 @@
 // A per-process cache with expiry, as Django's local-memory backend.
+import std.fs
+import std.hash
+import std.path
+import std.process
 import std.time
 
 struct Item { value: String, expires_ms: Int }
@@ -45,6 +49,63 @@ fn put(items: mut Map<String, Item>, key: view String, value: view String, expir
 fn deadline(ttl_ms: Int, now: Int) -> Int {
   if ttl_ms <= 0 { return 0 }
   return now + ttl_ms
+}
+
+/// As the file based cache of Django: one file for each key below `directory`, so the values outlive the process
+/// and processes of one machine share them. The directory must be private to the application.
+pub struct FileCache { directory: String }
+
+pub fn file_cache(directory: view String) -> Result<FileCache, String> {
+  let _ = fs.create_dir_all(directory).map_err(|problem| problem.message.clone())?
+  return Ok(FileCache { directory: directory.clone() })
+}
+
+impl FileCache {
+  fn file(view self, key: view String) -> String { return path.join(self.directory, "{hash.sha256(key)}.cache") }
+
+  fn get(view self, key: view String) -> Option<String> {
+    let file = self.file(key)
+    let kept = match fs.read_to_string(file) {
+      Ok(found) => { move found }
+      Err(_) => { return None }
+    }
+    let end = kept.find("\n")
+    var expires = 0
+    if end < 0 || !kept.slice(0, end).parse_int(expires) { return None }
+    if expires != 0 && expires <= time.unix_millis() {
+      let _ = fs.remove_file(file)
+      return None
+    }
+    return Some(String.from(kept.slice(end + 1, kept.len())))
+  }
+
+  /// Keep `value` for `ttl_ms` milliseconds; 0 keeps it until it is deleted. The file is written aside and renamed,
+  /// so a reader sees the old value or the new one.
+  fn set(view self, key: view String, value: view String, ttl_ms: Int) -> Result<Bool, String> {
+    var expires = 0
+    if ttl_ms > 0 { expires = time.unix_millis() + ttl_ms }
+    let file = self.file(key)
+    let aside = "{file}.{process.id()}.tmp"
+    let _ = fs.write(aside, "{expires}\n{value}").map_err(|problem| problem.message.clone())?
+    let _ = fs.rename(aside, file).map_err(|problem| problem.message.clone())?
+    return Ok(true)
+  }
+
+  fn has_key(view self, key: view String) -> Bool { return self.get(key).is_some() }
+
+  fn delete(view self, key: view String) -> Bool { return fs.remove_file(self.file(key)).is_ok() }
+
+  /// Remove every entry of the cache, and nothing else in the directory.
+  fn clear(view self) {
+    match fs.read_dir(self.directory) {
+      Ok(names) => {
+        for i in 0..names.len() {
+          if names.at(i).ends_with(".cache") { let _ = fs.remove_file(path.join(self.directory, names.at(i))) }
+        }
+      }
+      Err(_) => {}
+    }
+  }
 }
 
 impl Cache {

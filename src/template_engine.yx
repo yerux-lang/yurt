@@ -1207,9 +1207,44 @@ fn span(seconds: Int) -> String {
 
 // `name` or `name:argument` applied to `value`: upper, lower, capitalize, title, trim, length, default, truncate,
 // join, first, last, urlencode, yesno, pluralize, add and safe (which `emit` reads)
+// "-1234567.5" as "-1,234,567.5"; anything that is not a number stays as it is
+fn with_commas(text: view String) -> String {
+  var from = 0
+  if text.starts_with("-") { from = 1 }
+  var end = from
+  while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 { end = end + 1 }
+  if end == from || (end < text.len() && text.byte(end) != 46) { return text.clone() }
+  var out = String.from(text.slice(0, from))
+  for i in from..end {
+    if i > from && (end - i) % 3 == 0 { out.push_str(",") }
+    out.push_byte(text.byte(i))
+  }
+  out.push_str(text.slice(end, text.len()))
+  return move out
+}
+
+// as `intword`: a million and more in words with one decimal ("1.2 million"), smaller ones as they are
+fn large_number(number: Int) -> String {
+  let size = if number < 0 { 0 - number } else { number }
+  var unit = 1000000
+  var word = "million"
+  if size >= 1000000000 { unit = 1000000000; word = "billion" }
+  if size >= 1000000000000 { unit = 1000000000000; word = "trillion" }
+  if size < 1000000 || size / unit >= 1000000 { return "{number}" }
+  let tenths = (size + unit / 20) / (unit / 10)
+  let sign = if number < 0 { "-" } else { "" }
+  return "{sign}{tenths / 10}.{tenths % 10} {word}"
+}
+
+// the day a moment is in, counted from 1970 (UTC)
+fn day_of(seconds: Int) -> Int {
+  if seconds < 0 { return (seconds - 86399) / 86400 }
+  return seconds / 86400
+}
+
 fn filtered(env: view Scope, value: view json.Value, name: view String, given: Bool, argument: json.Value) -> Result<json.Value, String> {
   if given {
-    let taking = String.from("default truncate join yesno pluralize add date default_if_none floatformat truncatewords cut divisibleby json_script slice timesince timeuntil").split(" ")
+    let taking = String.from("default truncate join yesno pluralize add date default_if_none floatformat truncatewords cut divisibleby json_script slice timesince timeuntil naturalday naturaltime").split(" ")
     var own = false
     for i in 0..env.extras.len() { if env.extras.at(i).name.eq(name) && env.extras.at(i).filter.is_some() { own = true } }
     if !own && !taking.contains(name) && String.from("safe escape force_escape upper lower capitalize title trim urlencode length first last slugify capfirst filesizeformat wordcount striptags linebreaksbr linebreaks").split(" ").contains(name) {
@@ -1337,6 +1372,61 @@ fn filtered(env: view Scope, value: view json.Value, name: view String, given: B
       }
     }
     return Ok(string_value(span(if name.eq("timesince") { other - moment } else { moment - other })))
+  }
+  if name.eq("intcomma") { return Ok(string_value(with_commas(text))) }
+  if name.eq("ordinal") || name.eq("apnumber") || name.eq("intword") {
+    var number = 0
+    if !text.parse_int(number) { return Ok(string_value(text)) }
+    if name.eq("ordinal") {
+      if number < 0 { return Ok(string_value(text)) }
+      var ending = "th"
+      if number % 100 < 11 || number % 100 > 13 {
+        if number % 10 == 1 { ending = "st" }
+        if number % 10 == 2 { ending = "nd" }
+        if number % 10 == 3 { ending = "rd" }
+      }
+      return Ok(string_value("{number}{ending}"))
+    }
+    if name.eq("apnumber") {
+      let words = String.from("one two three four five six seven eight nine").split(" ")
+      if number < 1 || number > 9 { return Ok(string_value(text)) }
+      return Ok(string_value(String.from(words.at(number - 1))))
+    }
+    return Ok(string_value(large_number(number)))
+  }
+  if name.eq("naturalday") {
+    let moment = match seconds_of(text) {
+      Some(found) => { found }
+      None => { return Ok(string_value(text)) }
+    }
+    var other = time.unix_secs()
+    if given {
+      match seconds_of(shown(argument)) {
+        Some(found) => { other = found }
+        None => { return Err("`naturalday` takes a day or a moment as today") }
+      }
+    }
+    let apart = day_of(moment) - day_of(other)
+    if apart == 0 { return Ok(string_value("today")) }
+    if apart == 1 { return Ok(string_value("tomorrow")) }
+    if apart == -1 { return Ok(string_value("yesterday")) }
+    return Ok(string_value(text))
+  }
+  if name.eq("naturaltime") {
+    let moment = match seconds_of(text) {
+      Some(found) => { found }
+      None => { return Ok(string_value(text)) }
+    }
+    var other = time.unix_secs()
+    if given {
+      match seconds_of(shown(argument)) {
+        Some(found) => { other = found }
+        None => { return Err("`naturaltime` takes a day or a moment as now") }
+      }
+    }
+    if moment == other { return Ok(string_value("now")) }
+    if moment < other { return Ok(string_value("{span(other - moment)} ago")) }
+    return Ok(string_value("{span(moment - other)} from now"))
   }
   if name.eq("capfirst") {
     if text.is_empty() { return Ok(string_value("")) }

@@ -13,6 +13,11 @@ derive Clone for Urls
 
 pub struct Resolution { index: Int, name: String, params: List < (String, String) > }
 
+/// The resolution of a path matched by other means than a pattern of `Urls`.
+pub fn matched(name: view String, params: view List<(String, String)>) -> Resolution {
+  return Resolution { index: -1, name: name.clone(), params: params.clone() }
+}
+
 pub fn conf() -> Urls { return Urls { patterns: List<Pattern>.new() } }
 
 // The empty segment after a terminal slash is significant. Split the raw path

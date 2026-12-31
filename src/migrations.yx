@@ -63,6 +63,12 @@ fn kind_word(kind: view db.Kind) -> Text {
     db.Kind.Decimal => { return "decimal" }
     db.Kind.Uuid => { return "uuid" }
     db.Kind.Json => { return "json_data" }
+    db.Kind.Url => { return "url" }
+    db.Kind.Slug => { return "slug" }
+    db.Kind.IpAddress => { return "ip_address" }
+    db.Kind.Time => { return "time_of_day" }
+    db.Kind.Duration => { return "duration" }
+    db.Kind.Binary => { return "binary" }
     db.Kind.Float => { return "float" }
   }
 }
@@ -83,6 +89,12 @@ fn plain(spec: view db.Field) -> db.Field {
     db.Kind.Decimal => { return db.decimal(spec.name, spec.digits, spec.places) }
     db.Kind.Uuid => { return db.uuid(spec.name) }
     db.Kind.Json => { return db.json_data(spec.name) }
+    db.Kind.Url => { return db.url(spec.name) }
+    db.Kind.Slug => { return db.slug(spec.name) }
+    db.Kind.IpAddress => { return db.ip_address(spec.name) }
+    db.Kind.Time => { return db.time_of_day(spec.name) }
+    db.Kind.Duration => { return db.duration(spec.name) }
+    db.Kind.Binary => { return db.binary(spec.name) }
     db.Kind.Float => { return db.float(spec.name) }
   }
 }

@@ -1,5 +1,6 @@
 // Message catalogues: translation, plurals and the choice of language from `Accept-Language`.
 import std.json
+import std.http.server
 
 pub struct Catalog { fallback: String, languages: List<String>, messages: Map<String, String> }
 
@@ -79,6 +80,14 @@ impl Catalog {
   }
 
   /// The best catalogue language for an `Accept-Language` value; `es-CO` falls back to `es`.
+  /// The language of a request, as `LocaleMiddleware` picks it: the cookie `django_language` when the catalog has
+  /// that language, else the best of `Accept-Language`, else the fallback.
+  fn language_of(view self, req: view server.Request) -> String {
+    let chosen = server.cookie(req, "django_language").unwrap_or(String.new())
+    if self.languages.contains(chosen) { return move chosen }
+    return self.negotiate(server.header(req, "accept-language").unwrap_or(String.new()))
+  }
+
   fn negotiate(view self, accept: view String) -> String {
     var best = self.fallback.clone()
     var best_weight = 0

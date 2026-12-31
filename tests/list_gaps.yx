@@ -1,0 +1,163 @@
+// More field kinds, mail copies, humanize filters, a file cache and the request options of the application.
+import std.compress
+import std.fs
+import std.http.server
+import std.json
+import std.time
+import auth
+import cache
+import db
+import i18n
+import mail
+import manage
+import templates
+import testing
+import yurt
+
+struct State {}
+
+fn key() -> String { return String.from("0123456789abcdef0123456789abcdef") }
+
+fn good(spec: db.Field, input: view String) -> String { return db.check_value(spec, input).unwrap_or(String.from("refused")) }
+
+test "address, slug, IP, time, duration and binary fields" {
+  assert(good(db.url("u"), "https://example.org/a?b=1").eq("https://example.org/a?b=1"))
+  for bad in ["example.org", "ftp://x", "http://", "https://a b", "javascript:alert(1)"] { assert(good(db.url("u"), String.from(bad)).eq("refused")) }
+  assert(good(db.slug("s"), "one-two_3").eq("one-two_3"))
+  assert(good(db.slug("s"), "no spaces").eq("refused"))
+  assert(good(db.ip_address("i"), "192.168.0.1").eq("192.168.0.1"))
+  assert(good(db.ip_address("i"), "2001:DB8::1").eq("2001:db8::1"))
+  assert(good(db.ip_address("i"), "::").eq("::"))
+  assert(good(db.ip_address("i"), "::ffff:10.0.0.1").eq("::ffff:10.0.0.1"))
+  for bad in ["256.1.1.1", "01.2.3.4", "1.2.3", "1::2::3", "12345::", ":1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "g::1"] { assert(good(db.ip_address("i"), String.from(bad)).eq("refused")) }
+  assert(good(db.time_of_day("t"), "09:05").eq("09:05:00"))
+  assert(good(db.time_of_day("t"), "24:00").eq("refused"))
+  assert(good(db.duration("d"), "90061").eq("000001 01:01:01"))
+  assert(good(db.duration("d"), "2 03:04:05").eq("000002 03:04:05"))
+  assert(good(db.duration("d"), "-1").eq("refused"))
+  assert(good(db.binary("b"), "aGVsbG8=").eq("aGVsbG8="))
+  assert(good(db.binary("b"), "not base64!").eq("refused"))
+  var made = List<db.Op>.new()
+  var fields = List<db.Field>.new()
+  fields.push(db.url("home"))
+  fields.push(db.duration("length"))
+  made.push(db.Op.CreateModel(String.from("clip"), move fields))
+  var plan = List<db.Migration>.new()
+  plan.push(db.migration("0001", move made))
+  let database = db.memory()
+  assert(database.migrate(plan).is_ok())
+  var none = List<String>.new()
+  none.push(String.from("showmigrations"))
+  assert_eq(manage.run(database, plan, none), 0)
+}
+
+test "copies and replies of a message, several messages, and a cache on disk" {
+  let box = mail.mailer(mail.Backend.Memory)
+  var one = mail.message("a@example.org", "b@example.org", "Hello", "text")
+  one.add_cc("c@example.org")
+  one.add_bcc("hidden@example.org")
+  one.add_reply_to("r@example.org")
+  var all = List<mail.Message>.new()
+  all.push(move one)
+  all.push(mail.message("a@example.org", "d@example.org", "Again", "text"))
+  assert_eq(box.send_all(all).unwrap(), 2)
+  let kept_mail = box.outbox()
+  let sent = kept_mail.at(0).clone()
+  assert(sent.contains("Cc: c@example.org\r\n") && sent.contains("Reply-To: r@example.org\r\n"))
+  assert(!sent.contains("hidden@example.org"))
+  var broken = mail.message("a@example.org", "b@example.org", "x", "y")
+  broken.add_bcc("no\r\naddress")
+  assert(box.send(broken).is_err())
+
+  let directory = "/tmp/yurt-list-gaps-cache"
+  let kept = cache.file_cache(directory).unwrap()
+  kept.clear()
+  assert(kept.set("key", "line one\nline two", 0).is_ok())
+  assert(cache.file_cache(directory).unwrap().get("key").unwrap().eq("line one\nline two"))
+  assert(kept.set("short", "x", 1).is_ok())
+  let _ = fs.write("{directory}/other.txt", "mine").unwrap()
+  time.sleep_ms(20)
+  assert(!kept.has_key("short"))
+  assert(kept.delete("key") && kept.get("key").is_none())
+  kept.clear()
+  assert(fs.exists("{directory}/other.txt"))
+}
+
+fn drawn(source: view String, value: view String) -> String {
+  var pages = templates.registry()
+  pages.add("t", source)
+  var data = json.record()
+  data.put_str("v", value)
+  return templates.render(pages, "t", data.value()).unwrap_or(String.from("error"))
+}
+
+test "humanize filters" {
+  assert(drawn("{{{{ v|naturaltime:'2024-03-10 12:00:00' }}}}", "2024-03-10 09:00:00").ends_with(" ago"))
+  assert(drawn("{{{{ v|naturaltime:'2024-03-10 12:00:00' }}}}", "2024-03-10 15:00:00").ends_with(" from now"))
+  assert(drawn("{{{{ v|naturaltime:'2024-03-10 12:00:00' }}}}", "2024-03-10 12:00:00").eq("now"))
+  assert(drawn("{{{{ v|intcomma }}}}", "-1234567.5").eq("-1,234,567.5"))
+  assert(drawn("{{{{ v|intcomma }}}}", "12").eq("12"))
+  assert(drawn("{{{{ v|ordinal }}}} ", "22").eq("22nd "))
+  assert(drawn("{{{{ v|ordinal }}}}", "112").eq("112th"))
+  assert(drawn("{{{{ v|apnumber }}}}", "7").eq("seven"))
+  assert(drawn("{{{{ v|apnumber }}}}", "10").eq("10"))
+  assert(drawn("{{{{ v|intword }}}}", "1250000").eq("1.3 million"))
+  assert(drawn("{{{{ v|intword }}}}", "3000000000").eq("3.0 billion"))
+  assert(drawn("{{{{ v|naturalday:'2024-03-10' }}}}", "2024-03-11").eq("tomorrow"))
+  assert(drawn("{{{{ v|naturalday:'2024-03-10' }}}}", "2024-03-09").eq("yesterday"))
+  assert(drawn("{{{{ v|naturalday:'2024-03-10' }}}}", "2024-05-01").eq("2024-05-01"))
+}
+
+fn long_page(_s: view State, _v: view yurt.Services, _c: view yurt.Context, _r: view server.Request) -> server.Response {
+  var body = String.new()
+  for _ in 0..100 { body.push_str("the same words ") }
+  return server.text(200, body)
+}
+
+fn year(_s: view State, _v: view yurt.Services, context: view yurt.Context, _r: view server.Request) -> server.Response {
+  return server.text(200, context.route.param("1").unwrap_or(String.new()))
+}
+
+fn site() -> yurt.App<State> {
+  var routes = yurt.router<State>()
+  routes.on("GET", "/long/", "long", long_page).unwrap()
+  var words = i18n.catalog("en")
+  words.add("en", "hi", "Hi")
+  words.add("es", "hi", "Hola")
+  let signer = auth.configure(key(), server.session_config()).unwrap()
+  var app = yurt.app(State {}, move signer, templates.registry(), move routes)
+  assert(app.re_path("GET", "^/year/([0-9][0-9][0-9][0-9])/$", year).is_ok())
+  assert(app.re_path("GET", "^/bad/([0-9]+", year).is_err())
+  app.append_slash()
+  app.gzip()
+  app.conditional_get()
+  app.use_locale(move words)
+  return move app
+}
+
+test "expression routes, appended slash, gzip and the language" {
+  var client = testing.client(site())
+  testing.assert_contains(client.get("/year/2024/").unwrap(), "2024")
+  assert_eq(client.get("/year/24/").unwrap().status, 404)
+  assert_eq(client.post("/year/2024/", "").unwrap().status, 405)
+  testing.assert_redirects(client.get("/long?page=2").unwrap(), "/long/?page=2")
+  assert_eq(client.get("/nothing").unwrap().status, 404)
+  let plain = client.get("/long/").unwrap()
+  testing.assert_contains(plain, "the same words")
+  testing.assert_not_contains(plain, "other words")
+  assert(testing.header(plain, "Content-Encoding").is_none())
+  assert(testing.header(plain, "Content-Language").unwrap().eq("en"))
+  client.set_header("Accept-Encoding", "br, gzip")
+  client.set_header("Accept-Language", "es-ES,es;q=0.9")
+  let packed = client.get("/long/").unwrap()
+  assert(testing.header(packed, "Content-Encoding").unwrap().eq("gzip"))
+  assert(testing.header(packed, "Content-Language").unwrap().eq("es"))
+  assert(packed.body.len() < plain.body.len() && compress.gunzip(packed.body).unwrap().eq(plain.body))
+  let tag = testing.header(packed, "ETag").unwrap()
+  assert(tag.starts_with("W/"))
+  client.set_header("If-None-Match", tag)
+  assert_eq(client.get("/long/").unwrap().status, 304)
+  client.set_header("Accept-Encoding", "gzip;q=0")
+  client.set_header("If-None-Match", "")
+  assert(testing.header(client.get("/long/").unwrap(), "Content-Encoding").is_none())
+}

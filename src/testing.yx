@@ -15,6 +15,26 @@ pub fn header(answer: view server.Response, name: view String) -> Option<String>
   return None
 }
 
+/// As `assertContains`: the answer has status 200 and `text` in its body; panics, which fails a test, otherwise.
+pub fn assert_contains(answer: view server.Response, text: view String) {
+  if answer.status != 200 { panic("the status is {answer.status}, not 200") }
+  if !answer.body.contains(text) { panic("the page does not contain: {text}") }
+}
+
+/// As `assertNotContains`: status 200 and no `text` in the body.
+pub fn assert_not_contains(answer: view server.Response, text: view String) {
+  if answer.status != 200 { panic("the status is {answer.status}, not 200") }
+  if answer.body.contains(text) { panic("the page contains: {text}") }
+}
+
+/// As `assertRedirects`: a redirect (301, 302, 303, 307 or 308) to `location`.
+pub fn assert_redirects(answer: view server.Response, location: view String) {
+  let status = answer.status
+  if !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) { panic("not a redirect: {status}") }
+  let found = header(answer, "Location").unwrap_or(String.new())
+  if !found.eq(location) { panic("redirected to {found}, not {location}") }
+}
+
 impl < S > Client<S> {
   /// Send `Authorization: Token <token>` from now on, "" to stop.
   fn authorize(mut self, token: view String) { self.token = token.clone() }

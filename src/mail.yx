@@ -7,7 +7,7 @@ import std.path
 import std.time
 import std.tls
 
-pub struct Message { from: String, to: List<String>, subject: String, text: String, html: String, attachments: List<Attachment> }
+pub struct Message { from: String, to: List<String>, subject: String, text: String, html: String, attachments: List<Attachment>, cc: List<String>, bcc: List<String>, reply_to: List<String> }
 
 struct Attachment { name: String, media_type: String, data: String }
 
@@ -16,12 +16,21 @@ derive Clone for Attachment
 pub fn message(from: view String, to: view String, subject: view String, text: view String) -> Message {
   var recipients = List<String>.new()
   recipients.push(to.clone())
-  return Message { from: from.clone(), to: move recipients, subject: subject.clone(), text: text.clone(), html: String.new(), attachments: List<Attachment>.new() }
+  return Message { from: from.clone(), to: move recipients, subject: subject.clone(), text: text.clone(), html: String.new(), attachments: List<Attachment>.new(), cc: List<String>.new(), bcc: List<String>.new(), reply_to: List<String>.new() }
 }
 
 impl Message {
   /// Add a file to the message, as `EmailMessage.attach`: `data` are its bytes, `media_type` its type
   /// ("application/pdf"). The name may have accents. `render` refuses a name or type that could add headers.
+  /// A visible copy, as `cc=`.
+  fn add_cc(mut self, address: view String) { self.cc.push(address.clone()) }
+
+  /// A hidden copy, as `bcc=`: the relay is told of it and the message is not.
+  fn add_bcc(mut self, address: view String) { self.bcc.push(address.clone()) }
+
+  /// Where answers go, as `reply_to=`.
+  fn add_reply_to(mut self, address: view String) { self.reply_to.push(address.clone()) }
+
   fn attach(mut self, name: view String, media_type: view String, data: view String) {
     self.attachments.push(Attachment { name: name.clone(), media_type: media_type.clone(), data: data.clone() })
   }
@@ -170,6 +179,13 @@ fn boundary_text() -> Result<String, String> {
   }
 }
 
+fn addresses(list: view List<String>) -> Bool {
+  for i in 0..list.len() {
+    if !address(list.at(i)) { return false }
+  }
+  return true
+}
+
 /// The message as it goes on the wire. Refuses addresses and subjects that could add headers.
 pub fn render(mail: view Message) -> Result<String, String> {
   if !address(mail.from) { return Err("invalid sender address") }
@@ -177,12 +193,15 @@ pub fn render(mail: view Message) -> Result<String, String> {
   for i in 0..mail.to.len() {
     if !address(mail.to.at(i)) { return Err("invalid recipient address") }
   }
+  if !addresses(mail.cc) || !addresses(mail.bcc) || !addresses(mail.reply_to) { return Err("invalid recipient address") }
   if !one_line(mail.subject) { return Err("the subject has a line break or a control character") }
   for i in 0..mail.attachments.len() {
     if !safe_name(mail.attachments.at(i).name) { return Err("an attachment has a name that is empty, too long or has a path, quote or control character") }
     if !safe_type(mail.attachments.at(i).media_type) { return Err("an attachment has an invalid media type") }
   }
   var out = "Date: {date()}\r\nFrom: {mail.from}\r\nTo: {mail.to.join(", ")}\r\nSubject: {encoded_words(mail.subject)}\r\nMIME-Version: 1.0\r\n"
+  if !mail.cc.is_empty() { out.push_str("Cc: {mail.cc.join(", ")}\r\n") }
+  if !mail.reply_to.is_empty() { out.push_str("Reply-To: {mail.reply_to.join(", ")}\r\n") }
   var content = "Content-Type: text/plain; charset=utf-8\r\n\r\n{crlf(mail.text)}\r\n"
   if !mail.html.is_empty() {
     let boundary = boundary_text()?
@@ -317,7 +336,10 @@ fn deliver(host: view String, port: Int, secure: Bool, tls_name: view String, ca
   stream = command(move stream, "EHLO localhost", "250")?
   if !username.is_empty() { stream = authenticate(move stream, username, password)? }
   stream = command(move stream, "MAIL FROM:<{mail.from}>", "250")?
-  for i in 0..mail.to.len() { stream = command(move stream, "RCPT TO:<{mail.to.at(i)}>", "250")? }
+  var wanted = mail.to.clone()
+  for i in 0..mail.cc.len() { wanted.push(mail.cc.at(i).clone()) }
+  for i in 0..mail.bcc.len() { wanted.push(mail.bcc.at(i).clone()) }
+  for i in 0..wanted.len() { stream = command(move stream, "RCPT TO:<{wanted.at(i)}>", "250")? }
   stream = command(move stream, "DATA", "354")?
   // a line that starts with a dot gets another one
   var data = wire.replace("\r\n.", "\r\n..")
@@ -379,6 +401,18 @@ impl Mailer {
       }
     }
     return Ok(true)
+  }
+
+  /// As `send_mass_mail`: send each message, in order; how many went. It stops at the first that fails and says
+  /// which it was (those before it have been sent).
+  fn send_all(view self, mails: view List<Message>) -> Result<Int, String> {
+    for i in 0..mails.len() {
+      match self.send(mails.at(i)) {
+        Ok(_) => {}
+        Err(problem) => { return Err("message {i + 1} of {mails.len()}: {problem}") }
+      }
+    }
+    return Ok(mails.len())
   }
 
   /// What the `Memory` backend has kept.
