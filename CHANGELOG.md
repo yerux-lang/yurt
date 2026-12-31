@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.10.0
+
 - Fields: `db.url`, `db.slug`, `db.ip_address`, `db.time_of_day`, `db.duration` and `db.binary`.
 - Applications: `re_path`, `append_slash`, `gzip` and `use_locale` with `Catalog.language_of`.
 - Mail: `add_cc`, `add_bcc`, `add_reply_to` and `send_all`.

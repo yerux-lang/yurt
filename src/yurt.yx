@@ -726,7 +726,8 @@ impl < S > server.Handler for App<S> {
     if at >= 0 { return refused_socket(self, req, at) }
     var answer = serve_request(self, req)
     if answer.status == 404 { fall_back(self, req, answer) }
-    if self.slashes && answer.status == 404 && !req.path.ends_with("/") && (req.method.eq("GET") || req.method.eq("HEAD")) {
+    // `//host` and `/\\host` would send the browser to another site
+    if self.slashes && answer.status == 404 && !req.path.ends_with("/") && !req.raw_path.starts_with("//") && !req.raw_path.contains("\\") && (req.method.eq("GET") || req.method.eq("HEAD")) {
       if self.services.urls.resolve("{req.raw_path}/").is_some() {
         var target = "{req.raw_path}/"
         if !req.query.is_empty() { target.push_str("?{req.query}") }
