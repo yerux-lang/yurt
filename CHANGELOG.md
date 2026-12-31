@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.9.0
+
 - Templates: the tags `static`, `regroup`, `ifchanged`, `spaceless`, `filter`, `templatetag`, `widthratio`, `lorem`,
   `load` and `debug`; the filters `escapejs`, `urlize`, `urlizetrunc`, `iriencode`, `dictsort`, `dictsortreversed`,
   `unordered_list`, `random`, `linenumbers`, `addslashes`, `center`, `ljust`, `rjust`, `wordwrap`, `make_list`,
